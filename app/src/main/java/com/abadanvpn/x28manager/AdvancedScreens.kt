@@ -73,7 +73,7 @@ private val SUPPORT_MODES = mapOf(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun NetworkModeCard(client: ModemClient) {
+internal fun NetworkModeCard(client: ModemClient) {
     val scope = rememberCoroutineScope()
     var loaded by remember { mutableStateOf(false) }
     var support by remember { mutableStateOf("1C") }
@@ -201,7 +201,7 @@ private fun bandsToHex(bands: Set<Int>): String {
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun BandLockCard(client: ModemClient) {
+internal fun BandLockCard(client: ModemClient) {
     val scope = rememberCoroutineScope()
     var loaded by remember { mutableStateOf(false) }
     var lock4g by remember { mutableStateOf(false) }
@@ -337,7 +337,7 @@ private fun BandLockCard(client: ModemClient) {
 // ------------------------------------------------------------ PCI lock
 
 @Composable
-private fun PciLockCard(client: ModemClient) {
+internal fun PciLockCard(client: ModemClient) {
     val scope = rememberCoroutineScope()
     var loaded by remember { mutableStateOf(false) }
     var pciSwitch by remember { mutableStateOf(false) }
@@ -480,7 +480,7 @@ private data class PortRule(
 )
 
 @Composable
-private fun PortForwardCard(client: ModemClient) {
+internal fun PortForwardCard(client: ModemClient) {
     val scope = rememberCoroutineScope()
     val rules = remember { mutableStateListOf<PortRule>() }
     var loaded by remember { mutableStateOf(false) }
@@ -700,7 +700,7 @@ private fun PortRuleEditDialog(
 // ------------------------------------------------------------ DMZ / UPnP
 
 @Composable
-private fun DmzCard(client: ModemClient) {
+internal fun DmzCard(client: ModemClient) {
     val scope = rememberCoroutineScope()
     var loaded by remember { mutableStateOf(false) }
     var dmzSwitch by remember { mutableStateOf(false) }
@@ -792,7 +792,7 @@ private fun DmzCard(client: ModemClient) {
 }
 
 @Composable
-private fun UpnpCard(client: ModemClient) {
+internal fun UpnpCard(client: ModemClient) {
     val scope = rememberCoroutineScope()
     var loaded by remember { mutableStateOf(false) }
     var upnpSwitch by remember { mutableStateOf(false) }

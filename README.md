@@ -20,30 +20,38 @@ for it. There is no server, no account and no tracking.
 
 ## Features
 
-- **Dashboard** — network type and operator, signal level ring,
-  RSRP/RSSI/RSRQ/SINR (including 5G values), PCI, frequency, SIM status,
-  uptime, firmware version, auto-refresh every 10 seconds
-- **Wi-Fi** — 2.4 GHz and 5 GHz settings: on/off, SSID broadcast, name,
-  password
-- **APN** — list, default selection, add/edit/delete, MTU, IP type, NAT
-- **SMS & USSD** — inbox/outbox, send, delete, mark read; USSD with
-  operator replies and session cancel
-- **Home & DHCP** — DHCP server settings, fixed IP reservation (for
-  example for a PS5), modem firewall on/off and level
-- **Advanced** — network mode (2G/3G/4G/5G, TDD/FDD), 4G/5G band lock,
-  PCI (tower) lock with neighbor scan, port forwarding, DMZ, UPnP
-- **Filters** — IP/port, URL and MAC filter rules
-- **Parental control** — master switch, per-device time limits, blocked
-  sites, per-device speed limits
-- **VPN & System** — L2TP/PPTP VPN client, panel password change,
-  config backup download, factory reset (double confirmation)
-- **Network & System** — mobile data on/off, reboot, connected devices
-- **Diagnostics** — a copyable/shareable report with IMEI, MAC addresses,
-  tokens and session IDs masked, for troubleshooting
-- Persian (RTL) and English (LTR) UI, Vazirmatn font, dark glass UI
+The menu follows the modem panel's own order — Dashboard, System Status,
+Internet, Wi-Fi, Device, USSD, SMS, Phonebook, Firewall, Parental
+Control, Management — in a hamburger drawer, in Persian (RTL) and
+English (LTR). Essentially every panel section is included:
+
+- **Dashboard & System Status** — live signal ring, RSRP/RSSI/RSRQ/SINR,
+  PCI/frequency, operator, SIM, uptime, firmware, connected devices,
+  neighbor cells, calibration and diagnostics (masked report)
+- **Internet** — network mode (2G/3G/4G/5G, TDD/FDD), roaming/flight/CA,
+  APN list and settings, SIM PIN/PUK, SIM switch, traffic limit and
+  usage, PLMN scan/select, mobile data on/off
+- **Wi-Fi** — 2.4/5 GHz primary and extra SSIDs, security, advanced
+  radio settings, power control, WPS, MAC blacklist/whitelist, QR text,
+  schedule, NFC
+- **Device** — DHCP and IP reservation, VLAN, static routing,
+  temperature, auto sleep, VPN and tunnels (L2TP/PPTP, GRE, L2TPv3,
+  VXLAN, 5G slice), voice, TR-069/TR-369, portal, SNMP, IP passthrough,
+  multi-WAN, DDNS, band lock, PCI lock, SIM unlock, eSIM, MESH, antenna
+- **USSD, SMS, Phonebook** — USSD with replies, SMS inbox/outbox/send,
+  phonebook entries
+- **Firewall** — switch and level, DMZ, UPnP, port forwarding, IP/port,
+  URL and MAC filters, IP-MAC binding, DDoS, speed limit, game
+  acceleration, remote web access, ACL, static ARP, default policies
+- **Parental Control** — master switch, time limits, blocked sites,
+  per-device speed limits
+- **Management** — username and password, config backup, system
+  switches (ADB/SSH/telnet/logs/lights), time and DST, scheduled
+  reboot, logs, FOTA/auto-upgrade, AT commands, diagnosis tools, reboot
 
 Every setting change asks for confirmation first and re-reads the value
-from the modem after applying.
+from the modem after applying. Dangerous sections show explicit
+warnings.
 
 ## Requirements and limits
 

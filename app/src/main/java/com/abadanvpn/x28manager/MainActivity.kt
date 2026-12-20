@@ -8,6 +8,7 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
@@ -16,6 +17,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -183,24 +185,24 @@ internal fun AppBackground(content: @Composable () -> Unit) {
 
 @Composable
 internal fun LanguageToggle(store: SecureStore) {
-    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        FilterChip(
-            selected = !Lang.en,
-            onClick = { Lang.en = false; store.english = false },
-            label = { Text("فارسی") },
-            colors = FilterChipDefaults.filterChipColors(
-                selectedContainerColor = Color(0xFF2563EB),
-                selectedLabelColor = Color.White
-            )
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Text(
+            "FA",
+            color = if (!Lang.en) Accent else Muted,
+            fontWeight = if (!Lang.en) FontWeight.Bold else FontWeight.Normal,
+            fontSize = 15.sp,
+            modifier = Modifier.clickable { Lang.en = false; store.english = false }
         )
-        FilterChip(
-            selected = Lang.en,
-            onClick = { Lang.en = true; store.english = true },
-            label = { Text("English") },
-            colors = FilterChipDefaults.filterChipColors(
-                selectedContainerColor = Color(0xFF2563EB),
-                selectedLabelColor = Color.White
-            )
+        Text("|", color = Muted, fontSize = 13.sp)
+        Text(
+            "EN",
+            color = if (Lang.en) Accent else Muted,
+            fontWeight = if (Lang.en) FontWeight.Bold else FontWeight.Normal,
+            fontSize = 15.sp,
+            modifier = Modifier.clickable { Lang.en = true; store.english = true }
         )
     }
 }
@@ -221,6 +223,9 @@ private fun AppContent(store: SecureStore) {
     var error by remember { mutableStateOf<String?>(null) }
     var client by remember { mutableStateOf<ModemClient?>(null) }
     var tab by remember { mutableStateOf(0) }
+    var subTab by remember { mutableStateOf(0) }
+    var drawerOpen by remember { mutableStateOf(false) }
+    var expandedGroup by remember { mutableStateOf(0) }
     var autoRefresh by remember { mutableStateOf(true) }
     var lastRefresh by remember { mutableStateOf("") }
     val results = remember { mutableStateMapOf<Int, CmdResult>() }
@@ -373,12 +378,27 @@ private fun AppContent(store: SecureStore) {
                 color = Muted, fontSize = 13.sp
             )
             Spacer(Modifier.height(8.dp))
-            Text(tr("نسخه ۰٫۶٫۲ — پوشش کامل پنل"), color = Muted, fontSize = 12.sp)
+            Text(tr("نسخه %s — پوشش کامل پنل").format(if (Lang.en) "0.7.8" else "۰٫۷٫۸"), color = Muted, fontSize = 12.sp)
         }
         return
     }
 
     val activeClient = client!!
+    val groups = listOf(
+        tr("داشبورد") to listOf(tr("داشبورد")),
+        tr("وضعیت سیستم") to listOf(tr("اطلاعات شبکه"), tr("دستگاه‌ها"), tr("دکل‌های همسایه"), tr("کالیبراسیون"), tr("تشخیص")),
+        tr("اینترنت") to listOf(tr("تنظیمات شبکه"), "APN", tr("سیم‌کارت"), tr("ترافیک"), tr("اپراتور و PLMN"), tr("دیتای موبایل")),
+        tr("وای‌فای") to listOf(tr("اصلی"), tr("SSID اضافی"), tr("پیشرفته"), tr("WPS و لیست مک"), tr("پوشش و زمان‌بندی")),
+        tr("دستگاه") to listOf(tr("DHCP و رزرو"), tr("VLAN و مسیریابی"), tr("دما و خواب خودکار"), tr("VPN و تونل"), tr("صدا"), tr("TR069 و TR369"), tr("پورتال و SNMP و تبادل"), tr("IP Passthrough و چند WAN"), tr("پیشرفته"), tr("آنلاک سیم و eSIM"), tr("MESH و آنتن")),
+        "USSD" to listOf("USSD"),
+        tr("پیامک") to listOf(tr("پیامک")),
+        tr("دفترچه تلفن") to listOf(tr("دفترچه تلفن")),
+        tr("فایروال") to listOf(tr("کلید و DMZ و UPnP"), tr("فیلترها"), tr("پیشرفته فایروال")),
+        tr("والدین") to listOf(tr("کنترل والدین")),
+        tr("مدیریت") to listOf(tr("تنظیمات سیستم"), tr("زمان و DST"), tr("زمان‌بندی"), tr("لاگ"), tr("به‌روزرسانی"), tr("دستور AT"), tr("ابزار تشخیص"), tr("ری‌استارت"))
+    )
+    androidx.compose.runtime.key(Lang.en) {
+    Box(modifier = Modifier.fillMaxSize()) {
     Column(modifier = Modifier.fillMaxSize()) {
         Column(
             modifier = Modifier
@@ -391,6 +411,17 @@ private fun AppContent(store: SecureStore) {
                     fontSize = 22.sp, fontWeight = FontWeight.Bold,
                     color = Color.White, modifier = Modifier.weight(1f)
                 )
+                LanguageToggle(store)
+                TextButton(
+                    onClick = {
+                        scope.launch {
+                            loading = true
+                            fetchAll(activeClient)
+                            loading = false
+                        }
+                    },
+                    enabled = !loading
+                ) { Text("↻", fontSize = 22.sp, color = Accent) }
                 TextButton(onClick = {
                     scope.launch {
                         withContext(Dispatchers.IO) { activeClient.logout() }
@@ -408,52 +439,32 @@ private fun AppContent(store: SecureStore) {
                     },
                 color = Muted, fontSize = 12.sp, maxLines = 1
             )
-            Spacer(Modifier.height(10.dp))
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                LanguageToggle(store)
-                OutlinedButton(
-                    onClick = {
-                        scope.launch {
-                            loading = true
-                            fetchAll(activeClient)
-                            loading = false
-                        }
-                    },
-                    enabled = !loading
-                ) { Text(tr("تازه‌سازی")) }
-            }
         }
 
         Row(
+            verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+                .background(Color(0x99131E3A), RoundedCornerShape(16.dp))
+                .padding(horizontal = 8.dp, vertical = 4.dp)
         ) {
-            listOf(
-                tr("داشبورد"), tr("وای‌فای"), "APN", tr("پیامک و USSD"),
-                tr("خانه و DHCP"), tr("پیشرفته"), tr("فیلترها"), tr("والدین"),
-                tr("VPN و سیستم"), tr("شبکه و سیستم"), tr("اطلاعات"), tr("تشخیص")
-            ).forEachIndexed { index, title ->
-                FilterChip(
-                    selected = tab == index,
-                    onClick = { tab = index },
-                    label = { Text(tr(title)) },
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = Color(0xFF2563EB),
-                        selectedLabelColor = Color.White,
-                        containerColor = Color(0x99131E3A)
-                    )
+            TextButton(onClick = { expandedGroup = tab; drawerOpen = true }) {
+                Text("☰", fontSize = 22.sp, color = Accent)
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(groups[tab].first, color = Muted, fontSize = 12.sp)
+                Text(
+                    groups[tab].second[subTab],
+                    color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold
                 )
             }
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Switch(checked = autoRefresh, onCheckedChange = { autoRefresh = it })
-                Text(tr("به‌روزرسانی خودکار"), fontSize = 13.sp)
+                Text(tr("به‌روزرسانی خودکار"), color = Muted, fontSize = 10.sp)
             }
         }
+        Spacer(Modifier.height(8.dp))
 
         if (loading && results.isEmpty()) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -464,37 +475,182 @@ private fun AppContent(store: SecureStore) {
 
         Column(
             modifier = Modifier
-                .fillMaxSize()
+                .weight(1f)
                 .verticalScroll(rememberScrollState())
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            when (tab) {
-                0 -> DashboardTab(results)
-                1 -> WifiSettingsTab(activeClient)
-                2 -> ApnTab(activeClient)
-                3 -> SmsUssdTab(activeClient)
-                4 -> DhcpFirewallTab(activeClient)
-                5 -> AdvancedTab(activeClient)
-                6 -> FiltersTab(activeClient)
-                7 -> ParentalTab(activeClient)
-                8 -> VpnSystemTab(activeClient) {
-                    client = null
-                    results.clear()
-                    error = tr("نشست بسته شد؛ دوباره وارد شو.")
+            when (tab to subTab) {
+                0 to 0 -> { DashboardTab(results); StatusExtrasCard(activeClient, results) }
+                1 to 0 -> InfoTab(results)
+                1 to 1 -> DevicesTab(results)
+                1 to 2 -> NeighborCard(activeClient)
+                1 to 3 -> CalibrationCard(activeClient)
+                1 to 4 -> DiagnosticsTab(context, ip, activeClient.level, results)
+                2 to 0 -> { NetworkModeCard(activeClient); NetworkExtrasCard(activeClient) }
+                2 to 1 -> ApnTab(activeClient)
+                2 to 2 -> { SimPinCard(activeClient); SimSwitchCard(activeClient); DisplaySolutionCard(activeClient); UeConfigCard(activeClient) }
+                2 to 3 -> TrafficCard(activeClient)
+                2 to 4 -> PlmnCard(activeClient)
+                2 to 5 -> NetworkSystemTab(activeClient, results, showReboot = false) {}
+                3 to 0 -> { WifiSettingsTab(activeClient); WifiQrCard(activeClient) }
+                3 to 1 -> {
+                    AuxSsidCard(activeClient, 2, 1, tr("SSID اضافی ۱ — ۲٫۴ گیگاهرتز"))
+                    AuxSsidCard(activeClient, 2, 2, tr("SSID اضافی ۲ — ۲٫۴ گیگاهرتز"))
+                    AuxSsidCard(activeClient, 2, 3, tr("SSID اضافی ۳ — ۲٫۴ گیگاهرتز"))
+                    AuxSsidCard(activeClient, 211, 1, tr("SSID اضافی ۱ — ۵ گیگاهرتز"))
+                    AuxSsidCard(activeClient, 211, 2, tr("SSID اضافی ۲ — ۵ گیگاهرتز"))
+                    AuxSsidCard(activeClient, 211, 3, tr("SSID اضافی ۳ — ۵ گیگاهرتز"))
                 }
-                9 -> NetworkSystemTab(activeClient, results) {
+                3 to 2 -> {
+                    WifiAdvancedCard(activeClient, 230, tr("وای‌فای پیشرفته ۲٫۴ گیگاهرتز"), false)
+                    WifiAdvancedCard(activeClient, 231, tr("وای‌فای پیشرفته ۵ گیگاهرتز"), true)
+                    TpcCard(activeClient)
+                }
+                3 to 3 -> {
+                    WpsCard(activeClient, 0, tr("WPS — ۲٫۴ گیگاهرتز"))
+                    WpsCard(activeClient, 1, tr("WPS — ۵ گیگاهرتز"))
+                    WifiMacListCard(activeClient, "1", tr("لیست سیاه/سفید مک — ۲٫۴ گیگاهرتز"))
+                    WifiMacListCard(activeClient, "0", tr("لیست سیاه/سفید مک — ۵ گیگاهرتز"))
+                }
+                3 to 4 -> { WifiPowerCard(activeClient); WifiScheduleCard(activeClient); NfcCard(activeClient) }
+                4 to 0 -> { DhcpCard(activeClient); ReservationCard(activeClient) }
+                4 to 1 -> { VlanCard(activeClient); RouteCard(activeClient) }
+                4 to 2 -> { TemperatureCard(activeClient); AutoSleepCard(activeClient) }
+                4 to 3 -> { VpnCard(activeClient); GreCard(activeClient); L2tpv3Card(activeClient); VxlanCard(activeClient); SliceCard(activeClient) }
+                4 to 4 -> VoiceCard(activeClient)
+                4 to 5 -> { Tr069Card(activeClient); Tr369Card(activeClient) }
+                4 to 6 -> { PortalCard(activeClient); SnmpCard(activeClient); ExchangeCard(activeClient) }
+                4 to 7 -> { IpPassthroughCard(activeClient); MultiWanCard(activeClient); NetChangeCard(activeClient) }
+                4 to 8 -> {
+                    DdnsCard(activeClient); BandLockCard(activeClient); PciLockCard(activeClient)
+                    AlgCard(activeClient); ArpAgingCard(activeClient)
+                    NrThresholdCard(activeClient); WanLinkDetectCard(activeClient)
+                }
+                4 to 9 -> { SimUnlockCard(activeClient); EsimCard(activeClient) }
+                4 to 10 -> { MeshCard(activeClient); AntennaCard(activeClient) }
+                5 to 0 -> UssdCard(activeClient)
+                6 to 0 -> SmsUssdTab(activeClient, showUssd = false)
+                7 to 0 -> PhonebookTab(activeClient)
+                8 to 0 -> {
+                    FirewallSwitchCard(activeClient); DmzCard(activeClient)
+                    UpnpCard(activeClient); PortForwardCard(activeClient)
+                }
+                8 to 1 -> FiltersTab(activeClient)
+                8 to 2 -> {
+                    IpMacBindingCard(activeClient); DdosCard(activeClient); SpeedLimitCard(activeClient)
+                    GameAccelCard(activeClient); RemoteWebCard(activeClient); AccessControlCard(activeClient)
+                    AclCard(activeClient); StaticArpCard(activeClient); DefaultFilterCard(activeClient)
+                }
+                9 to 0 -> ParentalTab(activeClient)
+                10 to 0 -> {
+                    UsernameCard(activeClient)
+                    ChangePasswordCard(activeClient) {
+                        client = null
+                        results.clear()
+                        error = tr("نشست بسته شد؛ دوباره وارد شو.")
+                    }
+                    ConfigBackupCard(activeClient)
+                    SystemSwitchesCard(activeClient)
+                    FactoryResetCard(activeClient) {
+                        client = null
+                        results.clear()
+                        error = tr("نشست بسته شد؛ دوباره وارد شو.")
+                    }
+                }
+                10 to 1 -> { TimeCard(activeClient); DstCard(activeClient); SfpCard(activeClient) }
+                10 to 2 -> ScheduleRebootCard(activeClient)
+                10 to 3 -> LogsCard(activeClient)
+                10 to 4 -> { FotaCard(activeClient); AutoUpgradeCard(activeClient); FirmwareNoteCard() }
+                10 to 5 -> AtCommandCard(activeClient)
+                10 to 6 -> { DiagnosisCard(activeClient); SelfCheckCard(activeClient) }
+                10 to 7 -> NetworkSystemTab(activeClient, results, showData = false) {
                     client = null
                     results.clear()
                     error = tr("مودم در حال ری‌استارت است؛ حدود دو دقیقه صبر کن و دوباره وارد شو.")
                 }
-                10 -> InfoTab(results)
-                else -> DiagnosticsTab(context, ip, activeClient.level, results)
+                else -> DashboardTab(results)
             }
             Spacer(Modifier.height(24.dp))
         }
     }
+    if (drawerOpen) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color(0x99000000))
+                .clickable { drawerOpen = false }
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .fillMaxWidth(0.82f)
+                    .background(Color(0xFF0A1128))
+                    .clickable(enabled = false) {}
+                    .verticalScroll(rememberScrollState())
+                    .padding(16.dp)
+            ) {
+                Text(
+                    "X28Pro Panel", color = Color.White,
+                    fontSize = 20.sp, fontWeight = FontWeight.Bold
+                )
+                Text(ip, color = Muted, fontSize = 13.sp)
+                Spacer(Modifier.height(16.dp))
+                groups.forEachIndexed { groupIndex, (groupTitle, subs) ->
+                    val expanded = expandedGroup == groupIndex
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(
+                                if (tab == groupIndex) Color(0x332563EB)
+                                else Color.Transparent,
+                                RoundedCornerShape(12.dp)
+                            )
+                            .clickable {
+                                expandedGroup = if (expanded) -1 else groupIndex
+                            }
+                            .padding(horizontal = 12.dp, vertical = 12.dp)
+                    ) {
+                        Text(
+                            groupTitle, modifier = Modifier.weight(1f),
+                            color = Color.White, fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(if (expanded) "▾" else "◂", color = Accent, fontSize = 16.sp)
+                    }
+                    if (expanded) {
+                        subs.forEachIndexed { subIndex, subTitle ->
+                            val selected = tab == groupIndex && subTab == subIndex
+                            Text(
+                                subTitle,
+                                color = if (selected) Color.White else Muted,
+                                fontSize = 15.sp,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 12.dp)
+                                    .background(
+                                        if (selected) Color(0xFF2563EB)
+                                        else Color.Transparent,
+                                        RoundedCornerShape(10.dp)
+                                    )
+                                    .clickable {
+                                        tab = groupIndex
+                                        subTab = subIndex
+                                        drawerOpen = false
+                                    }
+                                    .padding(horizontal = 14.dp, vertical = 10.dp)
+                            )
+                        }
+                        Spacer(Modifier.height(6.dp))
+                    }
+                }
+            }
+        }
+    }
 }
+}
+    }
 
 private fun levelName(level: String): String = when (level) {
     "1" -> "سوپرادمین"

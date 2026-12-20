@@ -205,14 +205,14 @@ private fun GenericRuleEditDialog(
     }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(title) },
+        title = { Text(tr(title)) },
         text = {
             Column {
                 fields.forEachIndexed { index, field ->
                     OutlinedTextField(
                         value = values[index],
                         onValueChange = { values[index] = it },
-                        label = { Text(field.label) },
+                        label = { Text(tr(field.label)) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -409,7 +409,7 @@ internal fun VpnSystemTab(
 }
 
 @Composable
-private fun VpnCard(client: ModemClient) {
+internal fun VpnCard(client: ModemClient) {
     val scope = rememberCoroutineScope()
     var loaded by remember { mutableStateOf(false) }
     var vpnSwitch by remember { mutableStateOf(false) }
@@ -571,7 +571,7 @@ private fun VpnCard(client: ModemClient) {
 }
 
 @Composable
-private fun ChangePasswordCard(
+internal fun ChangePasswordCard(
     client: ModemClient,
     onLoggedOut: () -> Unit
 ) {
@@ -676,7 +676,7 @@ private fun ChangePasswordCard(
 }
 
 @Composable
-private fun ConfigBackupCard(client: ModemClient) {
+internal fun ConfigBackupCard(client: ModemClient) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var status by remember { mutableStateOf<String?>(null) }
@@ -741,7 +741,7 @@ private fun saveAndShareConfig(context: Context, bytes: ByteArray): File? {
 }
 
 @Composable
-private fun FactoryResetCard(
+internal fun FactoryResetCard(
     client: ModemClient,
     onLoggedOut: () -> Unit
 ) {

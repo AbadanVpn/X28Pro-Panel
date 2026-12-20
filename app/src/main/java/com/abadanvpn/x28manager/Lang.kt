@@ -9,7 +9,7 @@ object Lang {
     var en by mutableStateOf(false)
 }
 
-fun tr(fa: String): String = if (Lang.en) EN[fa] ?: fa else fa
+fun tr(fa: String): String = if (Lang.en) EN[fa] ?: EN_EXTRA[fa] ?: fa else fa
 
 private val EN: Map<String, String> = mapOf(
     " • پیش‌فرض" to " • default",

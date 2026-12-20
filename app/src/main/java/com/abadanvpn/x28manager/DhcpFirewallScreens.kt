@@ -46,7 +46,7 @@ internal fun DhcpFirewallTab(client: ModemClient) {
 }
 
 @Composable
-private fun DhcpCard(client: ModemClient) {
+internal fun DhcpCard(client: ModemClient) {
     val scope = rememberCoroutineScope()
     var loaded by remember { mutableStateOf(false) }
     var raw by remember { mutableStateOf<JSONObject?>(null) }
@@ -183,7 +183,7 @@ private fun DhcpCard(client: ModemClient) {
 }
 
 @Composable
-private fun ReservationCard(client: ModemClient) {
+internal fun ReservationCard(client: ModemClient) {
     val scope = rememberCoroutineScope()
     val reservations = remember { mutableStateListOf<Reservation>() }
     var ipBand by remember { mutableStateOf(JSONArray()) }
@@ -392,7 +392,7 @@ private fun ReservationEditDialog(
 }
 
 @Composable
-private fun FirewallSwitchCard(client: ModemClient) {
+internal fun FirewallSwitchCard(client: ModemClient) {
     val scope = rememberCoroutineScope()
     var loaded by remember { mutableStateOf(false) }
     var fwSwitch by remember { mutableStateOf(false) }

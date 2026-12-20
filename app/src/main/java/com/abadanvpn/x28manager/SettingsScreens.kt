@@ -59,7 +59,7 @@ internal fun ConfirmDialog(
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(title) },
+        title = { Text(tr(title)) },
         text = { Text(text) },
         confirmButton = {
             Button(onClick = onConfirm) { Text(confirmLabel) }
@@ -363,7 +363,7 @@ internal fun ApnTab(client: ModemClient) {
                     FilterChip(
                         selected = ipType == value,
                         onClick = { ipType = value },
-                        label = { Text(label) }
+                        label = { Text(tr(label)) }
                     )
                 }
         }
@@ -570,7 +570,7 @@ private fun parseSmsList(json: JSONObject?): List<SmsItem> {
 }
 
 @Composable
-internal fun SmsUssdTab(client: ModemClient) {
+internal fun SmsUssdTab(client: ModemClient, showUssd: Boolean = true) {
     val scope = rememberCoroutineScope()
     var box by remember { mutableStateOf(0) } // 0 inbox, 1 outbox
     val messages = remember { mutableStateListOf<SmsItem>() }
@@ -708,7 +708,7 @@ internal fun SmsUssdTab(client: ModemClient) {
         ) { Text(tr("ارسال پیامک")) }
     }
 
-    UssdCard(client)
+    if (showUssd) UssdCard(client)
 
     deleteTarget?.let { sms ->
         ConfirmDialog(
@@ -754,7 +754,7 @@ private fun decodeUssdMessage(raw: String): String {
 }
 
 @Composable
-private fun UssdCard(client: ModemClient) {
+internal fun UssdCard(client: ModemClient) {
     val scope = rememberCoroutineScope()
     var code by remember { mutableStateOf("") }
     var reply by remember { mutableStateOf("") }
@@ -873,6 +873,8 @@ private fun UssdCard(client: ModemClient) {
 internal fun NetworkSystemTab(
     client: ModemClient,
     results: Map<Int, CmdResult>,
+    showReboot: Boolean = true,
+    showData: Boolean = true,
     onRebooted: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
@@ -902,7 +904,7 @@ internal fun NetworkSystemTab(
 
     LaunchedEffect(Unit) { load() }
 
-    SectionCard(tr("اینترنت سیم‌کارت")) {
+    if (showData) SectionCard(tr("اینترنت سیم‌کارت")) {
         StatusLine(status, statusError)
         KeyValueRow(tr("کد حالت شبکه فعلی"), networkMode.ifEmpty { "-" })
         KeyValueRow(
@@ -928,7 +930,7 @@ internal fun NetworkSystemTab(
         )
     }
 
-    SectionCard(tr("سیستم")) {
+    if (showReboot) SectionCard(tr("سیستم")) {
         Text(
             tr("ری‌استارت مودم حدود دو دقیقه طول می‌کشد و اینترنت خانه در این مدت قطع است."),
             color = Muted, fontSize = 13.sp
@@ -940,8 +942,6 @@ internal fun NetworkSystemTab(
             modifier = Modifier.fillMaxWidth()
         ) { Text(tr("ری‌استارت مودم")) }
     }
-
-    DevicesTab(results)
 
     confirmData?.let { target ->
         ConfirmDialog(
