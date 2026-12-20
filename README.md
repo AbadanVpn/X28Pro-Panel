@@ -14,9 +14,9 @@ for it. There is no server, no account and no tracking.
 
 ## Screenshots
 
-| Dashboard | Wi-Fi | APN | Advanced |
-|---|---|---|---|
-| <img src="docs/screenshots/en-dashboard.jpg" width="200"> | <img src="docs/screenshots/en-wifi.jpg" width="200"> | <img src="docs/screenshots/en-apn.jpg" width="200"> | <img src="docs/screenshots/en-advanced.jpg" width="200"> |
+| Login | Dashboard | APN | Band lock | Firewall |
+|---|---|---|---|---|
+| <img src="docs/screenshots/en-login.jpg" width="170"> | <img src="docs/screenshots/en-dashboard.jpg" width="170"> | <img src="docs/screenshots/en-apn.jpg" width="170"> | <img src="docs/screenshots/en-advanced.jpg" width="170"> | <img src="docs/screenshots/en-firewall.jpg" width="170"> |
 
 ## Features
 

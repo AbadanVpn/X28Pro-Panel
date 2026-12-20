@@ -8,9 +8,9 @@
 
 ## اسکرین‌شات‌ها
 
-| داشبورد | وای‌فای | APN | پیشرفته |
-|---|---|---|---|
-| <img src="docs/screenshots/fa-dashboard.jpg" width="200"> | <img src="docs/screenshots/fa-wifi.jpg" width="200"> | <img src="docs/screenshots/fa-apn.jpg" width="200"> | <img src="docs/screenshots/fa-advanced.jpg" width="200"> |
+| ورود | داشبورد | APN | قفل باند | فایروال |
+|---|---|---|---|---|
+| <img src="docs/screenshots/fa-login.jpg" width="170"> | <img src="docs/screenshots/fa-dashboard.jpg" width="170"> | <img src="docs/screenshots/fa-apn.jpg" width="170"> | <img src="docs/screenshots/fa-advanced.jpg" width="170"> | <img src="docs/screenshots/fa-firewall.jpg" width="170"> |
 
 ## قابلیت‌ها
 
