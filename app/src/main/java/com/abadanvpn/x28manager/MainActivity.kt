@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -181,6 +182,18 @@ internal fun AppBackground(content: @Composable () -> Unit) {
         )
         content()
     }
+}
+
+@Composable
+internal fun SocialIconButton(telegram: Boolean, onClick: () -> Unit) {
+    androidx.compose.material3.Icon(
+        painter = androidx.compose.ui.res.painterResource(
+            if (telegram) R.drawable.ic_telegram else R.drawable.ic_github
+        ),
+        contentDescription = if (telegram) "Telegram" else "GitHub",
+        tint = Muted,
+        modifier = Modifier.size(24.dp).clickable { onClick() }
+    )
 }
 
 @Composable
@@ -378,7 +391,21 @@ private fun AppContent(store: SecureStore) {
                 color = Muted, fontSize = 13.sp
             )
             Spacer(Modifier.height(8.dp))
-            Text(tr("نسخه %s — پوشش کامل پنل").format(if (Lang.en) "0.7.8" else "۰٫۷٫۸"), color = Muted, fontSize = 12.sp)
+            Text(tr("نسخه %s — پوشش کامل پنل").format(if (Lang.en) "0.7.11" else "۰٫۷٫۱۱"), color = Muted, fontSize = 12.sp)
+            Spacer(Modifier.height(34.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                SocialIconButton(telegram = true) {
+                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://t.me/Abadanvpn")))
+                }
+                Spacer(Modifier.width(28.dp))
+                SocialIconButton(telegram = false) {
+                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/AbadanVpn/X28Pro-Panel")))
+                }
+            }
         }
         return
     }
