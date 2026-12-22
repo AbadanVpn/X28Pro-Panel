@@ -39,36 +39,14 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
-@Composable
-internal fun AdvancedTab(client: ModemClient) {
-    NetworkModeCard(client)
-    BandLockCard(client)
-    PciLockCard(client)
-    PortForwardCard(client)
-    DmzCard(client)
-    UpnpCard(client)
-}
-
 // ------------------------------------------------------------ network mode
 
-private val NETWORK_MODES = listOf(
-    "1" to "فقط 2G", "2" to "فقط 3G", "3" to "3G/2G",
-    "4" to "فقط 4G", "40" to "فقط 4G TDD", "20" to "فقط 4G FDD",
-    "6" to "4G/3G", "7" to "4G/3G/2G", "C" to "فقط 5G NSA",
-    "10" to "فقط 5G SA", "1C" to "5G/4G", "E" to "5G NSA/4G/3G",
-    "F" to "5G NSA/4G/3G/2G", "1E" to "5G/4G/3G", "1F" to "همه (خودکار)"
-)
-
-private val SUPPORT_MODES = mapOf(
-    "3" to listOf("1", "2", "3"),
-    "6" to listOf("2", "4", "6"),
-    "7" to listOf("1", "2", "3", "4", "7"),
-    "C" to listOf("4", "C"),
-    "1C" to listOf("4", "C", "10", "1C"),
-    "E" to listOf("2", "4", "6", "C", "E"),
-    "1E" to listOf("2", "4", "6", "C", "10", "1C", "1E"),
-    "F" to listOf("4", "7", "C", "F"),
-    "1F" to listOf("4", "7", "C", "10", "1C", "1F")
+// Exactly the modes the modem panel itself offers (verified from the
+// user's panel screenshots, 2026-12-22).
+internal val NETWORK_MODES = listOf(
+    "2" to "فقط 3G", "4" to "فقط 4G", "40" to "فقط 4G TDD",
+    "20" to "فقط 4G FDD", "6" to "4G/3G", "C" to "فقط 5G NSA",
+    "10" to "فقط 5G SA", "1C" to "5G (SA+NSA)/4G", "1F" to "خودکار"
 )
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -76,25 +54,41 @@ private val SUPPORT_MODES = mapOf(
 internal fun NetworkModeCard(client: ModemClient) {
     val scope = rememberCoroutineScope()
     var loaded by remember { mutableStateOf(false) }
-    var support by remember { mutableStateOf("1C") }
     var mode by remember { mutableStateOf("") }
     var status by remember { mutableStateOf<String?>(null) }
     var statusError by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var confirmSave by remember { mutableStateOf(false) }
+    var loadFailed by remember { mutableStateOf(false) }
 
-    suspend fun load() {
+    suspend fun load(keepFormOnFailure: Boolean = false): Boolean {
         val result = withContext(Dispatchers.IO) {
             client.getCmd(256, tr("حالت شبکه"))
         }
         val json = result.json
-        if (json != null && json.has("networkMode")) {
-            support = json.optString("display_mode", "1C").uppercase().ifEmpty { "1C" }
-            mode = json.optString("networkMode", "1C").uppercase()
+        val loadedMode = json?.optString("networkMode").orEmpty().uppercase()
+        // Empty/unknown mode is a load failure, never a default: Apply
+        // stays disabled until a known mode is read from the modem.
+        if (result.ok && json != null &&
+            loadedMode in NETWORK_MODES.map { it.first }
+        ) {
+            loadFailed = false
+            mode = loadedMode
             loaded = true
+            status = null
+            statusError = false
+            return true
+        } else if (keepFormOnFailure && loaded) {
+            status = tr("ذخیره انجام شد ولی خواندن دوباره ناموفق بود؛ فرم با مقادیر فعلی نگه داشته شد.")
+            statusError = true
+            return false
         } else {
+            loaded = false
+            loadFailed = true
+            mode = ""
             status = result.error ?: tr("خواندن حالت شبکه ناموفق بود")
             statusError = true
+            return false
         }
     }
 
@@ -103,10 +97,15 @@ internal fun NetworkModeCard(client: ModemClient) {
     SectionCard(tr("حالت شبکه (4G/5G)")) {
         StatusLine(status, statusError)
         if (!loaded) {
-            Text(tr("در حال خواندن از مودم…"), color = Muted)
+            if (loadFailed) {
+                OutlinedButton(onClick = { scope.launch { load() } }) {
+                    Text(tr("تلاش دوباره"))
+                }
+            } else {
+                Text(tr("در حال خواندن از مودم…"), color = Muted)
+            }
             return@SectionCard
         }
-        val allowed = SUPPORT_MODES[support] ?: SUPPORT_MODES["1C"]!!
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -115,6 +114,7 @@ internal fun NetworkModeCard(client: ModemClient) {
                 FilterChip(
                     selected = mode == value,
                     onClick = { mode = value },
+                    enabled = !busy,
                     label = { Text(tr(label)) }
                 )
             }
@@ -122,7 +122,7 @@ internal fun NetworkModeCard(client: ModemClient) {
         Spacer(Modifier.height(10.dp))
         Button(
             onClick = { confirmSave = true },
-            enabled = !busy,
+            enabled = !busy && mode in NETWORK_MODES.map { it.first },
             modifier = Modifier.fillMaxWidth()
         ) { Text(tr("اعمال حالت شبکه")) }
         Text(
@@ -149,22 +149,26 @@ internal fun NetworkModeCard(client: ModemClient) {
                         )
                     }
                     busy = false
-                    status = if (result.ok) tr("حالت شبکه اعمال شد.")
-                    else result.error ?: tr("اعمال ناموفق بود")
-                    statusError = !result.ok
                     if (result.ok) {
                         delay(3000)
-                        load()
+                        if (load(keepFormOnFailure = true)) {
+                            status = tr("حالت شبکه اعمال شد.")
+                            statusError = false
+                        }
+                    } else {
+                        status = result.error ?: tr("اعمال ناموفق بود")
+                        statusError = true
                     }
                 }
             }
         )
     }
+
 }
 
 // ------------------------------------------------------------ band lock
 
-private fun hexToBits(hex: String): String {
+internal fun hexToBits(hex: String): String {
     if (hex.isEmpty()) return "0000"
     val table = listOf(
         "0000", "0001", "0010", "0011", "0100", "0101", "0110", "0111",
@@ -177,14 +181,18 @@ private fun hexToBits(hex: String): String {
 }
 
 /** Bands are 1-indexed bits from the right, like the panel code. */
-private fun supportedBands(hex: String): List<Int> {
+internal fun supportedBands(hex: String): List<Int> {
     val bits = hexToBits(hex).reversed()
     return bits.indices.filter { bits[it] == '1' }.map { it + 1 }
 }
 
 private fun lockedBands(maskHex: String): Set<Int> = supportedBands(maskHex).toSet()
 
-private fun bandsToHex(bands: Set<Int>): String {
+/** Strict hex: no whitespace, no invalid chars, non-empty unless allowed. */
+internal fun isValidBandHex(hex: String, allowEmpty: Boolean): Boolean =
+    if (hex.isEmpty()) allowEmpty else hex.matches(Regex("[0-9A-Fa-f]+"))
+
+internal fun bandsToHex(bands: Set<Int>): String {
     if (bands.isEmpty()) return ""
     val size = 128
     val bits = CharArray(size) { '0' }
@@ -214,25 +222,55 @@ internal fun BandLockCard(client: ModemClient) {
     var statusError by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var confirmSave by remember { mutableStateOf(false) }
+    var loadFailed by remember { mutableStateOf(false) }
 
-    suspend fun load() {
+    suspend fun load(keepFormOnFailure: Boolean = false): Boolean {
         val result = withContext(Dispatchers.IO) {
             client.getCmd(161, tr("قفل باند"))
         }
         val json = result.json
-        if (json != null && (json.has("all_band_4g") || json.has("all_band_5g"))) {
+        // BOTH bands, both switches and both masks must be present and
+        // valid hex (no OR, no defaults written back over the modem).
+        val gateOk = result.ok && json != null &&
+            isValidBandHex(json.optString("all_band_4g"), allowEmpty = false) &&
+            isValidBandHex(json.optString("all_band_5g"), allowEmpty = false) &&
+            json.optString("band_4g_switch") in listOf("0", "1") &&
+            json.optString("band_5g_switch") in listOf("0", "1") &&
+            json.has("band_4g_mask") && json.has("band_5g_mask") &&
+            isValidBandHex(json.optString("band_4g_mask"), allowEmpty = true) &&
+            isValidBandHex(json.optString("band_5g_mask"), allowEmpty = true)
+        if (gateOk && json != null) {
             lock4g = json.optString("band_4g_switch") == "1"
             lock5g = json.optString("band_5g_switch") == "1"
             supported4g = supportedBands(json.optString("all_band_4g"))
             supported5g = supportedBands(json.optString("all_band_5g"))
+            // A mask longer than the supported set is intersected, so
+            // unsupported bands never ride back in the payload.
             selected4g.clear()
-            selected4g.addAll(lockedBands(json.optString("band_4g_mask")))
+            selected4g.addAll(
+                lockedBands(json.optString("band_4g_mask"))
+                    .intersect(supported4g.toSet())
+            )
             selected5g.clear()
-            selected5g.addAll(lockedBands(json.optString("band_5g_mask")))
+            selected5g.addAll(
+                lockedBands(json.optString("band_5g_mask"))
+                    .intersect(supported5g.toSet())
+            )
             loaded = true
+            loadFailed = false
+            status = null
+            statusError = false
+            return true
+        } else if (keepFormOnFailure && loaded) {
+            status = tr("ذخیره انجام شد ولی خواندن دوباره ناموفق بود؛ فرم با مقادیر فعلی نگه داشته شد.")
+            statusError = true
+            return false
         } else {
+            loaded = false
+            loadFailed = true
             status = result.error ?: tr("خواندن قفل باند ناموفق بود")
             statusError = true
+            return false
         }
     }
 
@@ -241,12 +279,21 @@ internal fun BandLockCard(client: ModemClient) {
     SectionCard(tr("قفل باند فرکانسی")) {
         StatusLine(status, statusError)
         if (!loaded) {
-            Text(tr("در حال خواندن از مودم…"), color = Muted)
+            if (loadFailed) {
+                OutlinedButton(onClick = { scope.launch { load() } }) {
+                    Text(tr("تلاش دوباره"))
+                }
+            } else {
+                Text(tr("در حال خواندن از مودم…"), color = Muted)
+            }
             return@SectionCard
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(tr("قفل باند 4G"), modifier = Modifier.weight(1f))
-            Switch(checked = lock4g, onCheckedChange = { lock4g = it })
+            Switch(
+                checked = lock4g, onCheckedChange = { lock4g = it },
+                enabled = !busy
+            )
         }
         if (lock4g) {
             FlowRow(
@@ -260,6 +307,7 @@ internal fun BandLockCard(client: ModemClient) {
                             if (band in selected4g) selected4g.remove(band)
                             else selected4g.add(band)
                         },
+                        enabled = !busy,
                         label = { Text("B$band") }
                     )
                 }
@@ -267,7 +315,10 @@ internal fun BandLockCard(client: ModemClient) {
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(tr("قفل باند 5G"), modifier = Modifier.weight(1f))
-            Switch(checked = lock5g, onCheckedChange = { lock5g = it })
+            Switch(
+                checked = lock5g, onCheckedChange = { lock5g = it },
+                enabled = !busy
+            )
         }
         if (lock5g) {
             FlowRow(
@@ -281,6 +332,7 @@ internal fun BandLockCard(client: ModemClient) {
                             if (band in selected5g) selected5g.remove(band)
                             else selected5g.add(band)
                         },
+                        enabled = !busy,
                         label = { Text("N$band") }
                     )
                 }
@@ -288,7 +340,22 @@ internal fun BandLockCard(client: ModemClient) {
         }
         Spacer(Modifier.height(10.dp))
         Button(
-            onClick = { confirmSave = true },
+            onClick = {
+                when {
+                    // At-least-one is checked on the intersected set.
+                    lock4g && selected4g.intersect(supported4g.toSet())
+                        .isEmpty() -> {
+                        status = tr("برای قفل باند 4G دست‌کم یک باند انتخاب کن")
+                        statusError = true
+                    }
+                    lock5g && selected5g.intersect(supported5g.toSet())
+                        .isEmpty() -> {
+                        status = tr("برای قفل باند 5G دست‌کم یک باند انتخاب کن")
+                        statusError = true
+                    }
+                    else -> confirmSave = true
+                }
+            },
             enabled = !busy,
             modifier = Modifier.fillMaxWidth()
         ) { Text(tr("اعمال قفل باند")) }
@@ -310,23 +377,41 @@ internal fun BandLockCard(client: ModemClient) {
                 confirmSave = false
                 busy = true
                 scope.launch {
+                    val mask4g = bandsToHex(
+                        selected4g.intersect(supported4g.toSet())
+                    )
+                    val mask5g = bandsToHex(
+                        selected5g.intersect(supported5g.toSet())
+                    )
+                    // Never send an empty mask with the lock switched on.
+                    if ((lock4g && mask4g.isEmpty()) ||
+                        (lock5g && mask5g.isEmpty())
+                    ) {
+                        busy = false
+                        status = tr("برای قفل باند دست‌کم یک باند پشتیبانی‌شده انتخاب کن")
+                        statusError = true
+                        return@launch
+                    }
                     val result = withContext(Dispatchers.IO) {
                         client.postCmd(
                             161, tr("قفل باند"),
                             JSONObject()
                                 .put("band5gRadio", if (lock5g) "1" else "0")
                                 .put("band4gRadio", if (lock4g) "1" else "0")
-                                .put("lock5gBand", bandsToHex(selected5g.toSet()))
-                                .put("lock4gBand", bandsToHex(selected4g.toSet()))
+                                .put("lock5gBand", mask5g)
+                                .put("lock4gBand", mask4g)
                         )
                     }
                     busy = false
-                    status = if (result.ok) tr("قفل باند اعمال شد.")
-                    else result.error ?: tr("اعمال ناموفق بود")
-                    statusError = !result.ok
                     if (result.ok) {
                         delay(3000)
-                        load()
+                        if (load(keepFormOnFailure = true)) {
+                            status = tr("قفل باند اعمال شد.")
+                            statusError = false
+                        }
+                    } else {
+                        status = result.error ?: tr("اعمال ناموفق بود")
+                        statusError = true
                     }
                 }
             }
@@ -336,6 +421,19 @@ internal fun BandLockCard(client: ModemClient) {
 
 // ------------------------------------------------------------ PCI lock
 
+/** Parses a PCI list (Persian digits/comma accepted); null if invalid. */
+private fun parsePciList(value: String, max: Int): List<Int>? {
+    val text = Validators.normalizeDigits(value)
+        .replace('،', ',').trim()
+    if (text.isEmpty()) return emptyList()
+    val entries = text.split(",").map { it.trim() }
+    if (entries.any { it.isEmpty() }) return null
+    val numbers = entries.map { it.toIntOrNull() ?: return null }
+    if (numbers.any { it !in 0..max }) return null
+    if (numbers.distinct().size != numbers.size) return null
+    return numbers
+}
+
 @Composable
 internal fun PciLockCard(client: ModemClient) {
     val scope = rememberCoroutineScope()
@@ -344,24 +442,40 @@ internal fun PciLockCard(client: ModemClient) {
     var list4g by remember { mutableStateOf("") }
     var list5g by remember { mutableStateOf("") }
     var scanResult by remember { mutableStateOf("") }
+    var scanResult5g by remember { mutableStateOf("") }
     var status by remember { mutableStateOf<String?>(null) }
     var statusError by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var confirmSave by remember { mutableStateOf(false) }
+    var loadFailed by remember { mutableStateOf(false) }
 
-    suspend fun load() {
+    suspend fun load(keepFormOnFailure: Boolean = false): Boolean {
         val result = withContext(Dispatchers.IO) {
             client.getCmd(341, tr("قفل دکل (PCI)"))
         }
         val json = result.json
-        if (json != null && json.has("pciSwitch")) {
+        if (result.ok && json != null &&
+            json.optString("pciSwitch") in listOf("0", "1") &&
+            json.has("pci4gList") && json.has("pci5gList")
+        ) {
             pciSwitch = json.optString("pciSwitch") == "1"
             list4g = json.optString("pci4gList")
             list5g = json.optString("pci5gList")
             loaded = true
+            loadFailed = false
+            status = null
+            statusError = false
+            return true
+        } else if (keepFormOnFailure && loaded) {
+            status = tr("ذخیره انجام شد ولی خواندن دوباره ناموفق بود؛ فرم با مقادیر فعلی نگه داشته شد.")
+            statusError = true
+            return false
         } else {
+            loaded = false
+            loadFailed = true
             status = result.error ?: tr("خواندن قفل PCI ناموفق بود")
             statusError = true
+            return false
         }
     }
 
@@ -370,31 +484,58 @@ internal fun PciLockCard(client: ModemClient) {
     SectionCard(tr("قفل دکل (PCI)")) {
         StatusLine(status, statusError)
         if (!loaded) {
-            Text(tr("در حال خواندن از مودم…"), color = Muted)
+            if (loadFailed) {
+                OutlinedButton(onClick = { scope.launch { load() } }) {
+                    Text(tr("تلاش دوباره"))
+                }
+            } else {
+                Text(tr("در حال خواندن از مودم…"), color = Muted)
+            }
             return@SectionCard
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(tr("قفل PCI روشن باشد"), modifier = Modifier.weight(1f))
-            Switch(checked = pciSwitch, onCheckedChange = { pciSwitch = it })
+            Switch(
+                checked = pciSwitch, onCheckedChange = { pciSwitch = it },
+                enabled = !busy
+            )
         }
         if (pciSwitch) {
             Spacer(Modifier.height(8.dp))
             OutlinedTextField(
-                value = list4g, onValueChange = { list4g = it.trim() },
+                value = list4g, onValueChange = { list4g = it },
                 label = { Text(tr("PCIهای 4G با کاما، مثل 123,456")) },
-                singleLine = true, modifier = Modifier.fillMaxWidth()
+                singleLine = true, enabled = !busy,
+                modifier = Modifier.fillMaxWidth()
             )
             Spacer(Modifier.height(8.dp))
             OutlinedTextField(
-                value = list5g, onValueChange = { list5g = it.trim() },
+                value = list5g, onValueChange = { list5g = it },
                 label = { Text(tr("PCIهای 5G با کاما")) },
-                singleLine = true, modifier = Modifier.fillMaxWidth()
+                singleLine = true, enabled = !busy,
+                modifier = Modifier.fillMaxWidth()
             )
         }
         Spacer(Modifier.height(10.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
-                onClick = { confirmSave = true },
+                onClick = {
+                    when {
+                        pciSwitch && list4g.isBlank() && list5g.isBlank() -> {
+                            status = tr("برای قفل PCI دست‌کم یک PCI وارد کن")
+                            statusError = true
+                        }
+                        pciSwitch && parsePciList(list4g, 503) == null -> {
+                            status = tr("PCIهای 4G باید عددهای ۰ تا ۵۰۳ و بدون تکرار باشند")
+                            statusError = true
+                        }
+                        pciSwitch && parsePciList(list5g, 1007) == null -> {
+                            status = tr("PCIهای 5G باید عددهای ۰ تا ۱۰۰۷ و بدون تکرار باشند")
+                            statusError = true
+                        }
+                        else -> confirmSave = true
+                    }
+                },
                 enabled = !busy
             ) { Text(tr("اعمال قفل PCI")) }
             OutlinedButton(
@@ -409,17 +550,38 @@ internal fun PciLockCard(client: ModemClient) {
                         }
                         busy = false
                         val json = result.json
-                        scanResult = if (json != null) {
-                            val pcis = json.optString("pcid_4g").split(",")
-                            val rsrps = json.optString("rsrp_4g").split(",")
-                            val earfcns = json.optString("earfcn_4g").split(",")
-                            pcis.indices.joinToString("\n") { i ->
-                                "PCI ${pcis.getOrElse(i) { "-" }} • " +
+                        fun scanRows(suffix: String): String {
+                            val pcis = json?.optString("pcid_$suffix")
+                                .orEmpty().split(",")
+                                .map { it.trim() }.filter { it.isNotEmpty() }
+                            if (pcis.isEmpty()) return ""
+                            val rsrps = json?.optString("rsrp_$suffix")
+                                .orEmpty().split(",")
+                            val earfcns = json?.optString("earfcn_$suffix")
+                                .orEmpty().split(",")
+                            return pcis.indices.joinToString("\n") { i ->
+                                "PCI ${pcis[i]} • " +
                                     "RSRP ${rsrps.getOrElse(i) { "-" }} • " +
                                     "EARFCN ${earfcns.getOrElse(i) { "-" }}"
                             }
+                        }
+                        val message = json?.optString("message").orEmpty()
+                        if (result.ok && json != null &&
+                            message !in listOf("500", "501", "506", "507")
+                        ) {
+                            scanResult = scanRows("4g")
+                            scanResult5g = scanRows("5g")
+                            if (scanResult.isEmpty() &&
+                                scanResult5g.isEmpty()
+                            ) {
+                                status = tr("دکلی در اسکن دیده نشد.")
+                                statusError = false
+                            }
                         } else {
-                            result.error ?: tr("اسکن ناموفق بود")
+                            scanResult = ""
+                            scanResult5g = ""
+                            status = result.error ?: tr("اسکن ناموفق بود")
+                            statusError = true
                         }
                     }
                 },
@@ -430,6 +592,11 @@ internal fun PciLockCard(client: ModemClient) {
             Spacer(Modifier.height(10.dp))
             Text(tr("دکل‌های دیده‌شده (4G):"), fontWeight = FontWeight.Bold)
             Text(scanResult, fontSize = 14.sp)
+        }
+        if (scanResult5g.isNotEmpty()) {
+            Spacer(Modifier.height(10.dp))
+            Text(tr("دکل‌های دیده‌شده (5G):"), fontWeight = FontWeight.Bold)
+            Text(scanResult5g, fontSize = 14.sp)
         }
         Text(
             tr("قفل PCI مودم را به دکل‌های مشخصی محدود می‌کند؛ اگر آن دکل ضعیف ") +
@@ -451,17 +618,30 @@ internal fun PciLockCard(client: ModemClient) {
                         "pciSwitch", if (pciSwitch) "1" else "0"
                     )
                     if (pciSwitch) {
-                        extra.put("pci4gList", list4g)
-                            .put("pci5gList", list5g)
+                        extra.put(
+                            "pci4gList",
+                            parsePciList(list4g, 503).orEmpty()
+                                .joinToString(",")
+                        )
+                            .put(
+                                "pci5gList",
+                                parsePciList(list5g, 1007).orEmpty()
+                                    .joinToString(",")
+                            )
                     }
                     val result = withContext(Dispatchers.IO) {
                         client.postCmd(341, tr("قفل دکل (PCI)"), extra)
                     }
                     busy = false
-                    status = if (result.ok) tr("قفل PCI اعمال شد.")
-                    else result.error ?: tr("اعمال ناموفق بود")
-                    statusError = !result.ok
-                    if (result.ok) load()
+                    if (result.ok) {
+                        if (load(keepFormOnFailure = true)) {
+                            status = tr("قفل PCI اعمال شد.")
+                            statusError = false
+                        }
+                    } else {
+                        status = result.error ?: tr("اعمال ناموفق بود")
+                        statusError = true
+                    }
                 }
             }
         )
@@ -476,7 +656,9 @@ private data class PortRule(
     var mappingPort: String,
     var protocol: String,
     var remark: String,
-    var enabled: Boolean
+    var enabled: Boolean,
+    /** Original modem object, so unknown fields survive the round-trip. */
+    var raw: JSONObject? = null
 )
 
 @Composable
@@ -489,32 +671,53 @@ internal fun PortForwardCard(client: ModemClient) {
     var busy by remember { mutableStateOf(false) }
     var confirmSave by remember { mutableStateOf(false) }
     var editingIndex by remember { mutableStateOf<Int?>(null) }
+    var addingNew by remember { mutableStateOf(false) }
+    var loadedOk by remember { mutableStateOf(false) }
 
     suspend fun load() {
         val result = withContext(Dispatchers.IO) {
             client.getCmd(27, tr("پورت‌فوروارد"), JSONObject().put("getfun", true))
         }
-        rules.clear()
-        val datas = result.json?.optJSONArray("datas")
-        if (datas != null) {
-            for (i in 0 until datas.length()) {
-                val obj = datas.optJSONObject(i) ?: continue
-                rules.add(
-                    PortRule(
-                        port = obj.optString("port"),
-                        mappingIp = obj.optString("mappingIp"),
-                        mappingPort = obj.optString("mappingPort"),
-                        protocol = obj.optString("protocol", "TCP"),
-                        remark = obj.optString("remark"),
-                        enabled = obj.optBoolean("enableRule", true)
+        // Only a successful load may replace the list / enable Apply;
+        // otherwise Apply would wipe modem rules with datas:[].
+        // A non-object entry blocks saving instead of being dropped.
+        val datasArray = result.json?.optJSONArray("datas")
+        val hasNonObject = datasArray != null &&
+            (0 until datasArray.length()).any {
+                datasArray.optJSONObject(it) == null
+            }
+        loadedOk = result.ok && datasArray != null && !hasNonObject
+        if (loadedOk) {
+            rules.clear()
+            val datas = result.json?.optJSONArray("datas")
+            if (datas != null) {
+                for (i in 0 until datas.length()) {
+                    val obj = datas.optJSONObject(i) ?: continue
+                    rules.add(
+                        PortRule(
+                            port = obj.optString("port"),
+                            mappingIp = obj.optString("mappingIp"),
+                            mappingPort = obj.optString("mappingPort"),
+                            protocol = obj.optString("protocol", "TCP"),
+                            remark = obj.optString("remark"),
+                            enabled = obj.optBoolean("enableRule", true),
+                            raw = JSONObject(obj.toString())
+                        )
                     )
-                )
+                }
             }
         }
         loaded = true
-        if (!result.ok) {
-            status = result.error ?: tr("خواندن پورت‌فوروارد ناموفق بود")
+        if (!loadedOk) {
+            status = if (hasNonObject) {
+                tr("فهرست پورت‌فوروارد مورد نامعتبر دارد؛ ذخیره غیرفعال است")
+            } else {
+                result.error ?: tr("خواندن پورت‌فوروارد ناموفق بود")
+            }
             statusError = true
+        } else {
+            status = null
+            statusError = false
         }
     }
 
@@ -526,7 +729,11 @@ internal fun PortForwardCard(client: ModemClient) {
             Text(tr("در حال خواندن از مودم…"), color = Muted)
             return@SectionCard
         }
-        if (rules.isEmpty()) {
+        if (!loadedOk) {
+            OutlinedButton(onClick = { scope.launch { load() } }) {
+                Text(tr("تلاش دوباره"))
+            }
+        } else if (rules.isEmpty()) {
             Text(tr("قانونی ثبت نشده است."), color = Muted)
         }
         rules.forEachIndexed { index, rule ->
@@ -538,7 +745,8 @@ internal fun PortForwardCard(client: ModemClient) {
             ) {
                 Checkbox(
                     checked = rule.enabled,
-                    onCheckedChange = { rules[index] = rule.copy(enabled = it) }
+                    onCheckedChange = { rules[index] = rule.copy(enabled = it) },
+                    enabled = loadedOk && !busy
                 )
                 Column(Modifier.weight(1f)) {
                     Text(
@@ -549,21 +757,65 @@ internal fun PortForwardCard(client: ModemClient) {
                         Text(rule.remark, color = Muted, fontSize = 13.sp)
                     }
                 }
-                TextButton(onClick = { editingIndex = index }) { Text(tr("ویرایش")) }
-                TextButton(onClick = { rules.removeAt(index) }) {
+                TextButton(
+                    onClick = { editingIndex = index },
+                    enabled = loadedOk && !busy
+                ) { Text(tr("ویرایش")) }
+                TextButton(
+                    onClick = { rules.removeAt(index) },
+                    enabled = loadedOk && !busy
+                ) {
                     Text(tr("حذف"), color = Color(0xFFFCA5A5))
                 }
             }
         }
         Spacer(Modifier.height(8.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = {
-                rules.add(PortRule("", "", "", "TCP", "", true))
-                editingIndex = rules.lastIndex
-            }) { Text(tr("افزودن قانون")) }
+            OutlinedButton(
+                onClick = { addingNew = true },
+                enabled = loadedOk && !busy && rules.size < 32
+            ) { Text(tr("افزودن قانون")) }
             Button(
-                onClick = { confirmSave = true },
-                enabled = !busy
+                onClick = {
+                    val invalid = rules.any { rule ->
+                        !Validators.isValidPort(rule.port) ||
+                            !Validators.isValidPort(rule.mappingPort) ||
+                            !Validators.isValidIpv4(rule.mappingIp)
+                    }
+                    // Same external port + overlapping protocol twice
+                    // can never both work.
+                    val duplicate = rules.indices.any { i ->
+                        rules.indices.any { j ->
+                            i < j &&
+                                Validators.normalizeDigits(rules[i].port)
+                                    .trim() ==
+                                Validators.normalizeDigits(rules[j].port)
+                                    .trim() &&
+                                (rules[i].protocol.uppercase() ==
+                                    rules[j].protocol.uppercase() ||
+                                    rules[i].protocol.uppercase() ==
+                                    "TCP/UDP" ||
+                                    rules[j].protocol.uppercase() ==
+                                    "TCP/UDP")
+                        }
+                    }
+                    when {
+                        invalid -> {
+                            status = tr("همه‌ی قانون‌ها باید پورت معتبر (۱ تا ۶۵۵۳۵) و IP داخلی معتبر داشته باشند")
+                            statusError = true
+                        }
+                        rules.size > 32 -> {
+                            status = tr("تعداد قانون‌های پورت‌فوروارد از سقف ۳۲ بیشتر است")
+                            statusError = true
+                        }
+                        duplicate -> {
+                            status = tr("پورت بیرونی تکراری با پروتکل یکسان در قانون‌ها هست")
+                            statusError = true
+                        }
+                        else -> confirmSave = true
+                    }
+                },
+                enabled = !busy && loadedOk
             ) { Text(tr("اعمال قانون‌ها")) }
         }
         Text(
@@ -587,6 +839,18 @@ internal fun PortForwardCard(client: ModemClient) {
         }
     }
 
+    if (addingNew) {
+        // Draft only joins the list on confirm; cancel leaves no empty rule.
+        PortRuleEditDialog(
+            rule = PortRule("", "", "", "TCP", "", true),
+            onDismiss = { addingNew = false },
+            onSave = { edited ->
+                rules.add(edited)
+                addingNew = false
+            }
+        )
+    }
+
     if (confirmSave) {
         ConfirmDialog(
             title = tr("اعمال قانون‌های پورت‌فوروارد؟"),
@@ -598,16 +862,25 @@ internal fun PortForwardCard(client: ModemClient) {
                 scope.launch {
                     val datas = JSONArray()
                     rules.forEach { rule ->
+                        val port = Validators.normalizeDigits(rule.port).trim()
+                        val mappingIp =
+                            Validators.normalizeDigits(rule.mappingIp).trim()
+                        val mappingPort =
+                            Validators.normalizeDigits(rule.mappingPort).trim()
                         datas.put(
-                            JSONObject()
-                                .put("port", rule.port)
-                                .put("mappingIpPort", "${rule.mappingIp}:${rule.mappingPort}")
-                                .put("mappingIp", rule.mappingIp)
-                                .put("mappingPort", rule.mappingPort)
-                                .put("remark", rule.remark)
-                                .put("enableRule", rule.enabled)
-                                .put("protocol", rule.protocol)
-                                .put("ifName", "DEFAULT")
+                            Validators.mergedJson(
+                                rule.raw,
+                                JSONObject()
+                                    .put("port", port)
+                                    .put("mappingIpPort", "$mappingIp:$mappingPort")
+                                    .put("mappingIp", mappingIp)
+                                    .put("mappingPort", mappingPort)
+                                    .put("remark", rule.remark)
+                                    .put("enableRule", rule.enabled)
+                                    .put("protocol", rule.protocol.uppercase())
+                                    .put("ifName", rule.raw?.optString("ifName")
+                                        ?.ifEmpty { "DEFAULT" } ?: "DEFAULT")
+                            )
                         )
                     }
                     val save = withContext(Dispatchers.IO) {
@@ -616,13 +889,19 @@ internal fun PortForwardCard(client: ModemClient) {
                             JSONObject().put("success", true).put("datas", datas)
                         )
                     }
-                    val apply = withContext(Dispatchers.IO) {
-                        client.postCmd(20, tr("اعمال فیلتر"), JSONObject())
+                    // cmd 20 only after a successful save.
+                    val apply = if (save.ok) {
+                        withContext(Dispatchers.IO) {
+                            client.postCmd(20, tr("اعمال فیلتر"), JSONObject())
+                        }
+                    } else {
+                        null
                     }
                     busy = false
-                    val ok = save.ok && apply.ok
+                    val ok = save.ok && apply?.ok == true
                     status = if (ok) tr("قانون‌ها اعمال شد.")
-                    else save.error ?: tr("اعمال ناموفق بود")
+                    else if (!save.ok) save.error ?: tr("اعمال ناموفق بود")
+                    else apply?.error ?: tr("اعمال فیلتر ناموفق بود")
                     statusError = !ok
                     if (ok) load()
                 }
@@ -642,6 +921,7 @@ private fun PortRuleEditDialog(
     var mappingPort by remember { mutableStateOf(rule.mappingPort) }
     var protocol by remember { mutableStateOf(rule.protocol) }
     var remark by remember { mutableStateOf(rule.remark) }
+    var error by remember { mutableStateOf<String?>(null) }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(tr("قانون پورت‌فوروارد")) },
@@ -678,17 +958,33 @@ private fun PortRuleEditDialog(
                     value = remark, onValueChange = { remark = it },
                     label = { Text(tr("توضیح")) }, singleLine = true
                 )
+                error?.let {
+                    Spacer(Modifier.height(8.dp))
+                    Text(it, color = Color(0xFFFCA5A5), fontSize = 13.sp)
+                }
             }
         },
         confirmButton = {
             Button(onClick = {
-                onSave(
-                    rule.copy(
-                        port = port, mappingIp = mappingIp,
-                        mappingPort = mappingPort, protocol = protocol,
-                        remark = remark
+                when {
+                    !Validators.isValidPort(port) ||
+                        !Validators.isValidPort(mappingPort) ->
+                        error = tr("پورت باید بین ۱ تا ۶۵۵۳۵ باشد")
+                    !Validators.isValidIpv4(mappingIp) ->
+                        error = tr("IP دستگاه داخلی معتبر نیست")
+                    else -> onSave(
+                        rule.copy(
+                            port = Validators.normalizeDigits(port).trim(),
+                            mappingIp = Validators.normalizeDigits(mappingIp)
+                                .trim(),
+                            mappingPort = Validators.normalizeDigits(
+                                mappingPort
+                            ).trim(),
+                            protocol = protocol.uppercase(),
+                            remark = remark
+                        )
                     )
-                )
+                }
             }) { Text(tr("ثبت در لیست")) }
         },
         dismissButton = {
@@ -698,6 +994,16 @@ private fun PortRuleEditDialog(
 }
 
 // ------------------------------------------------------------ DMZ / UPnP
+
+/** True/false when LAN is known, null when unknown. */
+private fun dmzIpInLan(ip: String, lanIp: String, netMask: String): Boolean? {
+    val ipValue = Validators.ipv4ToLong(ip) ?: return false
+    val lanValue = Validators.ipv4ToLong(lanIp) ?: return null
+    val maskValue = Validators.ipv4ToLong(netMask) ?: return null
+    if (maskValue == 0L) return null
+    if (ipValue == lanValue) return false
+    return (ipValue and maskValue) == (lanValue and maskValue)
+}
 
 @Composable
 internal fun DmzCard(client: ModemClient) {
@@ -709,22 +1015,46 @@ internal fun DmzCard(client: ModemClient) {
     var statusError by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var confirmSave by remember { mutableStateOf(false) }
+    var loadFailed by remember { mutableStateOf(false) }
+    var lanIp by remember { mutableStateOf("") }
+    var lanNetMask by remember { mutableStateOf("") }
 
-    suspend fun load() {
+    suspend fun load(keepFormOnFailure: Boolean = false): Boolean {
         val result = withContext(Dispatchers.IO) {
             client.getCmd(
                 172, "DMZ",
                 JSONObject().put("subcmd", 6).put("success", true)
             )
         }
+        // LAN address only for subnet validation, not part of the gate.
+        val network = withContext(Dispatchers.IO) {
+            client.getCmd(3, tr("تنظیمات DHCP"))
+        }
+        if (network.ok && network.json != null) {
+            lanIp = network.json.optString("lanIp")
+            lanNetMask = network.json.optString("netMask")
+        }
         val json = result.json
-        if (json != null && json.has("enabled")) {
+        if (result.ok && json != null &&
+            json.optString("enabled") in listOf("0", "1") && json.has("ip")
+        ) {
             dmzSwitch = json.optString("enabled") == "1"
             dmzIp = json.optString("ip")
             loaded = true
+            loadFailed = false
+            status = null
+            statusError = false
+            return true
+        } else if (keepFormOnFailure && loaded) {
+            status = tr("ذخیره انجام شد ولی خواندن دوباره ناموفق بود؛ فرم با مقادیر فعلی نگه داشته شد.")
+            statusError = true
+            return false
         } else {
+            loaded = false
+            loadFailed = true
             status = result.error ?: tr("خواندن DMZ ناموفق بود")
             statusError = true
+            return false
         }
     }
 
@@ -733,24 +1063,44 @@ internal fun DmzCard(client: ModemClient) {
     SectionCard("DMZ") {
         StatusLine(status, statusError)
         if (!loaded) {
-            Text(tr("در حال خواندن از مودم…"), color = Muted)
+            if (loadFailed) {
+                OutlinedButton(onClick = { scope.launch { load() } }) {
+                    Text(tr("تلاش دوباره"))
+                }
+            } else {
+                Text(tr("در حال خواندن از مودم…"), color = Muted)
+            }
             return@SectionCard
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(tr("DMZ روشن باشد"), modifier = Modifier.weight(1f))
-            Switch(checked = dmzSwitch, onCheckedChange = { dmzSwitch = it })
+            Switch(
+                checked = dmzSwitch, onCheckedChange = { dmzSwitch = it },
+                enabled = !busy
+            )
         }
         if (dmzSwitch) {
             Spacer(Modifier.height(8.dp))
             OutlinedTextField(
                 value = dmzIp, onValueChange = { dmzIp = it.trim() },
                 label = { Text(tr("IP دستگاه DMZ، مثل IP ثابت PS5")) },
-                singleLine = true, modifier = Modifier.fillMaxWidth()
+                singleLine = true, enabled = !busy,
+                modifier = Modifier.fillMaxWidth()
             )
         }
         Spacer(Modifier.height(10.dp))
         Button(
-            onClick = { confirmSave = true },
+            onClick = {
+                if (dmzSwitch && !Validators.isValidIpv4(dmzIp)) {
+                    status = tr("IP دستگاه DMZ معتبر نیست")
+                    statusError = true
+                } else if (dmzSwitch && dmzIpInLan(dmzIp, lanIp, lanNetMask) == false) {
+                    status = tr("IP دستگاه DMZ باید داخل زیرشبکه‌ی LAN و غیر از آدرس خود مودم باشد")
+                    statusError = true
+                } else {
+                    confirmSave = true
+                }
+            },
             enabled = !busy,
             modifier = Modifier.fillMaxWidth()
         ) { Text(tr("اعمال DMZ")) }
@@ -777,14 +1127,27 @@ internal fun DmzCard(client: ModemClient) {
                                 .put("subcmd", 6)
                                 .put("success", true)
                                 .put("enabled", if (dmzSwitch) "1" else "0")
-                                .put("ip", if (dmzSwitch) dmzIp else "")
+                                .put(
+                                    "ip",
+                                    if (dmzSwitch) {
+                                        Validators.normalizeDigits(dmzIp)
+                                            .trim()
+                                    } else {
+                                        ""
+                                    }
+                                )
                         )
                     }
                     busy = false
-                    status = if (result.ok) tr("DMZ اعمال شد.")
-                    else result.error ?: tr("اعمال ناموفق بود")
-                    statusError = !result.ok
-                    if (result.ok) load()
+                    if (result.ok) {
+                        if (load(keepFormOnFailure = true)) {
+                            status = tr("DMZ اعمال شد.")
+                            statusError = false
+                        }
+                    } else {
+                        status = result.error ?: tr("اعمال ناموفق بود")
+                        statusError = true
+                    }
                 }
             }
         )
@@ -800,18 +1163,32 @@ internal fun UpnpCard(client: ModemClient) {
     var statusError by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var confirmSave by remember { mutableStateOf(false) }
+    var loadFailed by remember { mutableStateOf(false) }
 
-    suspend fun load() {
+    suspend fun load(keepFormOnFailure: Boolean = false): Boolean {
         val result = withContext(Dispatchers.IO) {
             client.getCmd(333, "UPnP")
         }
         val json = result.json
-        if (json != null && json.has("upnpSwitch")) {
+        if (result.ok && json != null &&
+            json.optString("upnpSwitch") in listOf("0", "1")
+        ) {
             upnpSwitch = json.optString("upnpSwitch") == "1"
             loaded = true
+            loadFailed = false
+            status = null
+            statusError = false
+            return true
+        } else if (keepFormOnFailure && loaded) {
+            status = tr("ذخیره انجام شد ولی خواندن دوباره ناموفق بود؛ فرم با مقادیر فعلی نگه داشته شد.")
+            statusError = true
+            return false
         } else {
+            loaded = false
+            loadFailed = true
             status = result.error ?: tr("خواندن UPnP ناموفق بود")
             statusError = true
+            return false
         }
     }
 
@@ -820,12 +1197,21 @@ internal fun UpnpCard(client: ModemClient) {
     SectionCard("UPnP") {
         StatusLine(status, statusError)
         if (!loaded) {
-            Text(tr("در حال خواندن از مودم…"), color = Muted)
+            if (loadFailed) {
+                OutlinedButton(onClick = { scope.launch { load() } }) {
+                    Text(tr("تلاش دوباره"))
+                }
+            } else {
+                Text(tr("در حال خواندن از مودم…"), color = Muted)
+            }
             return@SectionCard
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(tr("UPnP روشن باشد"), modifier = Modifier.weight(1f))
-            Switch(checked = upnpSwitch, onCheckedChange = { upnpSwitch = it })
+            Switch(
+                checked = upnpSwitch, onCheckedChange = { upnpSwitch = it },
+                enabled = !busy
+            )
         }
         Spacer(Modifier.height(10.dp))
         Button(
@@ -857,10 +1243,15 @@ internal fun UpnpCard(client: ModemClient) {
                         )
                     }
                     busy = false
-                    status = if (result.ok) tr("UPnP اعمال شد.")
-                    else result.error ?: tr("اعمال ناموفق بود")
-                    statusError = !result.ok
-                    if (result.ok) load()
+                    if (result.ok) {
+                        if (load(keepFormOnFailure = true)) {
+                            status = tr("UPnP اعمال شد.")
+                            statusError = false
+                        }
+                    } else {
+                        status = result.error ?: tr("اعمال ناموفق بود")
+                        statusError = true
+                    }
                 }
             }
         )

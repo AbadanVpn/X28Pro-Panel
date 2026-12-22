@@ -51,6 +51,47 @@ internal data class RuleField(
     val defaultValue: String = ""
 )
 
+private fun isBadMacAddress(mac: String): Boolean {
+    val normalized = Validators.normalizeMac(mac)
+    if (normalized == "FF:FF:FF:FF:FF:FF" ||
+        normalized == "00:00:00:00:00:00"
+    ) return true
+    val firstOctet = normalized.substringBefore(":").toIntOrNull(16)
+        ?: return true
+    return firstOctet % 2 == 1 // multicast bit
+}
+
+/** Canonical form of one generic-rule field for validation + payload. */
+private fun normalizeRuleValue(key: String, value: String): String =
+    when (key) {
+        "mac" -> Validators.normalizeMac(value)
+        "protocol" -> when (value.trim().uppercase()) {
+            "ALL" -> "All"
+            else -> value.trim().uppercase()
+        }
+        "ip", "destIp", "srcPort", "destPort", "maxSpeed",
+        "startTime", "endTime" ->
+            Validators.normalizeDigits(value).trim()
+        "scheduleDays" -> Validators.normalizeDigits(value)
+            .replace('،', ',').replace(" ", "")
+        "url" -> value.trim().lowercase()
+        else -> value.trim()
+    }
+
+private fun normalizedRule(
+    rule: JSONObject,
+    fields: List<RuleField>
+): JSONObject {
+    val copy = JSONObject(rule.toString())
+    fields.forEach { field ->
+        copy.put(
+            field.key,
+            normalizeRuleValue(field.key, rule.optString(field.key))
+        )
+    }
+    return copy
+}
+
 @Composable
 internal fun GenericRulesCard(
     client: ModemClient,
@@ -59,33 +100,93 @@ internal fun GenericRulesCard(
     fields: List<RuleField>,
     summary: (JSONObject) -> String,
     note: String? = null,
-    newRuleExtra: JSONObject = JSONObject()
+    newRuleExtra: JSONObject = JSONObject(),
+    /**
+     * When set (firewall IP/MAC = 28, URL = 29), a new rule's enableLink
+     * is `!datas[0].acceptAll` of this default-filter cmd, exactly like
+     * the panel pages. If it cannot be loaded, only adding a new rule
+     * is blocked; existing rules stay editable/applicable.
+     */
+    defaultFilterCmd: Int? = null,
+    /** Returns a Persian error string for an invalid rule, else null. */
+    validate: ((JSONObject) -> String?)? = null
 ) {
     val scope = rememberCoroutineScope()
     val rules = remember(cmd) { mutableStateListOf<JSONObject>() }
     var loaded by remember(cmd) { mutableStateOf(false) }
+    var loadedOk by remember(cmd) { mutableStateOf(false) }
     var status by remember(cmd) { mutableStateOf<String?>(null) }
     var statusError by remember(cmd) { mutableStateOf(false) }
     var busy by remember(cmd) { mutableStateOf(false) }
     var confirmSave by remember(cmd) { mutableStateOf(false) }
     var editingIndex by remember(cmd) { mutableStateOf<Int?>(null) }
+    var addingNew by remember(cmd) { mutableStateOf(false) }
+    var newRuleEnableLink by remember(cmd) { mutableStateOf<Boolean?>(null) }
 
     suspend fun load() {
         val result = withContext(Dispatchers.IO) {
             client.getCmd(cmd, title, JSONObject().put("getfun", true))
         }
-        rules.clear()
-        val datas = result.json?.optJSONArray("datas")
-        if (datas != null) {
-            for (i in 0 until datas.length()) {
-                datas.optJSONObject(i)?.let { rules.add(it) }
+        val datasArray = result.json?.optJSONArray("datas")
+        // A non-object entry blocks saving instead of being dropped.
+        val hasNonObject = datasArray != null &&
+            (0 until datasArray.length()).any {
+                datasArray.optJSONObject(it) == null
+            }
+        val ok = result.ok && datasArray != null && !hasNonObject
+        val failure = if (hasNonObject) {
+            tr("فهرست قانون‌ها مورد نامعتبر دارد؛ ذخیره غیرفعال است")
+        } else {
+            result.error
+        }
+        var defaultFilterWarning: String? = null
+        if (ok && defaultFilterCmd != null) {
+            val defaults = withContext(Dispatchers.IO) {
+                client.getCmd(defaultFilterCmd, tr("فیلتر پیش‌فرض"))
+            }
+            val defaultDatas = defaults.json?.optJSONArray("datas")
+            val first = defaultDatas?.optJSONObject(0)
+            when {
+                defaults.ok && defaultDatas != null &&
+                    defaultDatas.length() == 0 -> {
+                    // Panel: datas ? !datas[0].acceptAll : false.
+                    newRuleEnableLink = false
+                }
+                defaults.ok && first != null -> {
+                    val acceptAll = first.opt("acceptAll")
+                    val acceptAllOn = acceptAll == true ||
+                        acceptAll?.toString()?.trim() in
+                        listOf("true", "1") ||
+                        (acceptAll is Number && acceptAll.toInt() == 1)
+                    newRuleEnableLink = !acceptAllOn
+                }
+                else -> {
+                    // Unknown default: block only adding a new rule,
+                    // never the whole card.
+                    newRuleEnableLink = null
+                    defaultFilterWarning =
+                        tr("فیلتر پیش‌فرض خوانده نشد؛ افزودن قانون جدید غیرفعال است ولی قانون‌های موجود قابل ویرایش و اعمال‌اند.")
+                }
             }
         }
-        loaded = true
-        if (!result.ok) {
-            status = result.error ?: tr("خواندن %s ناموفق بود").format(title)
+        // Only a successful load may replace the list / enable Apply;
+        // otherwise Apply would wipe modem rules with datas:[].
+        loadedOk = ok
+        if (ok) {
+            rules.clear()
+            val datas = result.json?.optJSONArray("datas")
+            if (datas != null) {
+                for (i in 0 until datas.length()) {
+                    datas.optJSONObject(i)?.let { rules.add(it) }
+                }
+            }
+            status = defaultFilterWarning
+            statusError = defaultFilterWarning != null
+        } else {
+            status = failure ?: tr("خواندن %s ناموفق بود").format(title)
             statusError = true
         }
+        loaded = true
     }
 
     LaunchedEffect(cmd) { load() }
@@ -96,7 +197,11 @@ internal fun GenericRulesCard(
             Text(tr("در حال خواندن از مودم…"), color = Muted)
             return@SectionCard
         }
-        if (rules.isEmpty()) {
+        if (!loadedOk) {
+            OutlinedButton(onClick = { scope.launch { load() } }) {
+                Text(tr("تلاش دوباره"))
+            }
+        } else if (rules.isEmpty()) {
             Text(tr("قانونی ثبت نشده است."), color = Muted)
         }
         rules.forEachIndexed { index, rule ->
@@ -111,31 +216,63 @@ internal fun GenericRulesCard(
                     onCheckedChange = { checked ->
                         rules[index] = JSONObject(rule.toString())
                             .put("enableRule", checked)
-                    }
+                    },
+                    enabled = loadedOk && !busy
                 )
                 Text(
                     summary(rule),
                     modifier = Modifier.weight(1f),
                     fontSize = 14.sp
                 )
-                TextButton(onClick = { editingIndex = index }) { Text(tr("ویرایش")) }
-                TextButton(onClick = { rules.removeAt(index) }) {
+                TextButton(
+                    onClick = { editingIndex = index },
+                    enabled = loadedOk && !busy
+                ) { Text(tr("ویرایش")) }
+                TextButton(
+                    onClick = { rules.removeAt(index) },
+                    enabled = loadedOk && !busy
+                ) {
                     Text(tr("حذف"), color = Color(0xFFFCA5A5))
                 }
             }
         }
         Spacer(Modifier.height(8.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = {
-                val obj = JSONObject(newRuleExtra.toString())
-                fields.forEach { obj.put(it.key, it.defaultValue) }
-                obj.put("enableRule", true)
-                rules.add(obj)
-                editingIndex = rules.lastIndex
-            }) { Text(tr("افزودن قانون")) }
+            OutlinedButton(
+                onClick = { addingNew = true },
+                enabled = loadedOk && !busy && rules.size < 32 &&
+                    (defaultFilterCmd == null || newRuleEnableLink != null)
+            ) { Text(tr("افزودن قانون")) }
             Button(
-                onClick = { confirmSave = true },
-                enabled = !busy
+                onClick = {
+                    val normalized = rules.map { normalizedRule(it, fields) }
+                    val error = validate?.let { check ->
+                        normalized.firstNotNullOfOrNull { check(it) }
+                    }
+                    val duplicate = normalized.map { rule ->
+                        fields.joinToString("|") { rule.optString(it.key) }
+                    }.distinct().size != normalized.size
+                    when {
+                        error != null -> {
+                            status = tr(error)
+                            statusError = true
+                        }
+                        normalized.size > 32 -> {
+                            status = tr("تعداد قانون‌ها از سقف ۳۲ بیشتر است")
+                            statusError = true
+                        }
+                        duplicate -> {
+                            status = tr("قانون تکراری در فهرست هست")
+                            statusError = true
+                        }
+                        else -> {
+                            rules.clear()
+                            rules.addAll(normalized)
+                            confirmSave = true
+                        }
+                    }
+                },
+                enabled = !busy && loadedOk
             ) { Text(tr("اعمال قانون‌ها")) }
         }
         if (note != null) {
@@ -149,6 +286,7 @@ internal fun GenericRulesCard(
                 title = title,
                 fields = fields,
                 rule = rules[index],
+                validate = validate,
                 onDismiss = { editingIndex = null },
                 onSave = { edited ->
                     rules[index] = edited
@@ -156,6 +294,25 @@ internal fun GenericRulesCard(
                 }
             )
         }
+    }
+
+    if (addingNew) {
+        // Draft only joins the list on confirm; cancel leaves no empty rule.
+        val draft = JSONObject(newRuleExtra.toString())
+        fields.forEach { draft.put(it.key, it.defaultValue) }
+        draft.put("enableRule", true)
+        newRuleEnableLink?.let { draft.put("enableLink", it) }
+        GenericRuleEditDialog(
+            title = title,
+            fields = fields,
+            rule = draft,
+            validate = validate,
+            onDismiss = { addingNew = false },
+            onSave = { edited ->
+                rules.add(edited)
+                addingNew = false
+            }
+        )
     }
 
     if (confirmSave) {
@@ -168,20 +325,26 @@ internal fun GenericRulesCard(
                 busy = true
                 scope.launch {
                     val datas = JSONArray()
-                    rules.forEach { datas.put(it) }
+                    rules.forEach { datas.put(normalizedRule(it, fields)) }
                     val save = withContext(Dispatchers.IO) {
                         client.postCmd(
                             cmd, title,
                             JSONObject().put("success", true).put("datas", datas)
                         )
                     }
-                    val apply = withContext(Dispatchers.IO) {
-                        client.postCmd(20, tr("اعمال فیلتر"), JSONObject())
+                    // cmd 20 only after a successful save.
+                    val apply = if (save.ok) {
+                        withContext(Dispatchers.IO) {
+                            client.postCmd(20, tr("اعمال فیلتر"), JSONObject())
+                        }
+                    } else {
+                        null
                     }
                     busy = false
-                    val ok = save.ok && apply.ok
+                    val ok = save.ok && apply?.ok == true
                     status = if (ok) tr("قانون‌ها اعمال شد.")
-                    else save.error ?: tr("اعمال ناموفق بود")
+                    else if (!save.ok) save.error ?: tr("اعمال ناموفق بود")
+                    else apply?.error ?: tr("اعمال فیلتر ناموفق بود")
                     statusError = !ok
                     if (ok) load()
                 }
@@ -195,6 +358,7 @@ private fun GenericRuleEditDialog(
     title: String,
     fields: List<RuleField>,
     rule: JSONObject,
+    validate: ((JSONObject) -> String?)? = null,
     onDismiss: () -> Unit,
     onSave: (JSONObject) -> Unit
 ) {
@@ -203,6 +367,7 @@ private fun GenericRuleEditDialog(
             fields.forEach { add(rule.optString(it.key, it.defaultValue)) }
         }
     }
+    var error by remember { mutableStateOf<String?>(null) }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(tr(title)) },
@@ -218,15 +383,26 @@ private fun GenericRuleEditDialog(
                     )
                     Spacer(Modifier.height(8.dp))
                 }
+                error?.let {
+                    Text(tr(it), color = Color(0xFFFCA5A5), fontSize = 13.sp)
+                }
             }
         },
         confirmButton = {
             Button(onClick = {
                 val edited = JSONObject(rule.toString())
                 fields.forEachIndexed { index, field ->
-                    edited.put(field.key, values[index].trim())
+                    edited.put(
+                        field.key,
+                        normalizeRuleValue(field.key, values[index])
+                    )
                 }
-                onSave(edited)
+                val problem = validate?.invoke(edited)
+                if (problem != null) {
+                    error = problem
+                } else {
+                    onSave(edited)
+                }
             }) { Text(tr("ثبت در لیست")) }
         },
         dismissButton = {
@@ -244,7 +420,7 @@ internal fun FiltersTab(client: ModemClient) {
             RuleField("destIp", tr("IP مقصد (اختیاری)")),
             RuleField("srcPort", tr("پورت مبدأ (اختیاری)")),
             RuleField("destPort", tr("پورت مقصد (اختیاری)")),
-            RuleField("protocol", tr("پروتکل: TCP یا UDP یا All"), "TCP"),
+            RuleField("protocol", tr("پروتکل: TCP یا UDP یا All یا ICMP"), "TCP"),
             RuleField("remark", tr("توضیح"))
         ),
         summary = { rule ->
@@ -252,8 +428,24 @@ internal fun FiltersTab(client: ModemClient) {
                 "→ ${rule.optString("destIp")} ${rule.optString("remark")}"
         },
         note = tr("قانون فعال یعنی ترافیک منطبق مسدود می‌شود؛ مراقب باش IP خودت را نبندی."),
-        newRuleExtra = JSONObject()
-            .put("enableLink", true).put("ippro", "IPV4")
+        newRuleExtra = JSONObject().put("ippro", "IPV4"),
+        defaultFilterCmd = 28,
+        validate = { rule ->
+            when {
+                !Validators.isValidIpv4OrRange(rule.optString("ip")) ->
+                    "IP مبدأ یا بازه آن معتبر نیست"
+                rule.optString("destIp").isNotEmpty() &&
+                    !Validators.isValidIpv4OrRange(rule.optString("destIp")) ->
+                    "IP مقصد معتبر نیست"
+                !Validators.isValidOptionalPort(rule.optString("srcPort")) ||
+                    !Validators.isValidOptionalPort(rule.optString("destPort")) ->
+                    "پورت باید بین ۱ تا ۶۵۵۳۵ باشد"
+                normalizeRuleValue("protocol", rule.optString("protocol")) !in
+                    listOf("TCP", "UDP", "All", "ICMP") ->
+                    "پروتکل باید TCP یا UDP یا All یا ICMP باشد"
+                else -> null
+            }
+        }
     )
     GenericRulesCard(
         client = client, cmd = 26, title = tr("فیلتر سایت (URL)"),
@@ -265,8 +457,12 @@ internal fun FiltersTab(client: ModemClient) {
             "${rule.optString("url")} ${rule.optString("remark")}"
         },
         note = tr("دامنه‌های این لیست برای دستگاه‌های خانه مسدود می‌شوند."),
-        newRuleExtra = JSONObject()
-            .put("enableLink", true).put("ippro", "IPV4")
+        newRuleExtra = JSONObject().put("ippro", "IPV4"),
+        defaultFilterCmd = 29,
+        validate = { rule ->
+            if (Validators.isValidDomain(rule.optString("url"))) null
+            else "دامنه معتبر نیست، مثل example.com"
+        }
     )
     GenericRulesCard(
         client = client, cmd = 23, title = tr("فیلتر مک‌آدرس"),
@@ -278,8 +474,14 @@ internal fun FiltersTab(client: ModemClient) {
             "${rule.optString("mac")} ${rule.optString("remark")}"
         },
         note = tr("دستگاه با این مک‌آدرس از اینترنت محروم می‌شود؛ مک گوشی خودت را وارد نکن."),
-        newRuleExtra = JSONObject()
-            .put("enableLink", true).put("ippro", "IPV4")
+        newRuleExtra = JSONObject().put("ippro", "IPV4"),
+        defaultFilterCmd = 28,
+        validate = { rule ->
+            if (Validators.isValidMac(rule.optString("mac")) &&
+                !isBadMacAddress(rule.optString("mac"))
+            ) null
+            else "مک‌آدرس معتبر نیست"
+        }
     )
 }
 
@@ -302,7 +504,30 @@ internal fun ParentalTab(client: ModemClient) {
             "${rule.optString("mac")} • ${rule.optString("startTime")}" +
                 tr(" تا ") + rule.optString("endTime")
         },
-        note = tr("در این بازه‌ی زمانی اینترنت آن دستگاه قطع می‌شود.")
+        note = tr("در این بازه‌ی زمانی اینترنت آن دستگاه قطع می‌شود."),
+        validate = { rule ->
+            val start = normalizeRuleValue(
+                "startTime", rule.optString("startTime")
+            )
+            val end = normalizeRuleValue("endTime", rule.optString("endTime"))
+            when {
+                !Validators.isValidMac(rule.optString("mac")) ||
+                    isBadMacAddress(rule.optString("mac")) ->
+                    "مک‌آدرس معتبر نیست"
+                !Validators.isValidTimeOfDay(start) ||
+                    !Validators.isValidTimeOfDay(end) ->
+                    "ساعت باید به شکل 22:00 باشد"
+                start == end ->
+                    "ساعت شروع و پایان محدودیت نباید یکی باشد"
+                !Validators.isValidScheduleDays(
+                    normalizeRuleValue(
+                        "scheduleDays", rule.optString("scheduleDays")
+                    )
+                ) ->
+                    "روزها باید عددهای ۰ تا ۶ با کاما باشند"
+                else -> null
+            }
+        }
     )
     GenericRulesCard(
         client = client, cmd = 383, title = tr("سایت‌های ممنوع برای دستگاه"),
@@ -313,8 +538,19 @@ internal fun ParentalTab(client: ModemClient) {
         summary = { rule ->
             "${rule.optString("mac")} • ${rule.optString("url")}"
         },
+        // Panel parentUrl.js always creates these with enableLink=false.
         newRuleExtra = JSONObject()
-            .put("enableLink", false).put("ippro", "IPV4V6")
+            .put("enableLink", false).put("ippro", "IPV4V6"),
+        validate = { rule ->
+            when {
+                !Validators.isValidMac(rule.optString("mac")) ||
+                    isBadMacAddress(rule.optString("mac")) ->
+                    "مک‌آدرس معتبر نیست"
+                !Validators.isValidDomain(rule.optString("url")) ->
+                    "دامنه معتبر نیست، مثل example.com"
+                else -> null
+            }
+        }
     )
     GenericRulesCard(
         client = client, cmd = 382, title = tr("محدودیت سرعت دستگاه"),
@@ -325,7 +561,19 @@ internal fun ParentalTab(client: ModemClient) {
         summary = { rule ->
             rule.optString("ip") + tr(" • حداکثر ") + rule.optString("maxSpeed") + " kbps"
         },
-        newRuleExtra = JSONObject().put("ippro", "IPV4")
+        newRuleExtra = JSONObject().put("ippro", "IPV4"),
+        validate = { rule ->
+            when {
+                !Validators.isValidIpv4(rule.optString("ip")) ->
+                    "IP دستگاه معتبر نیست"
+                !Validators.isPositiveInt(
+                    normalizeRuleValue("maxSpeed", rule.optString("maxSpeed")),
+                    100000
+                ) ->
+                    "حداکثر سرعت باید عددی مثبت و حداکثر ۱۰۰۰۰۰ کیلوبیت باشد"
+                else -> null
+            }
+        }
     )
 }
 
@@ -337,18 +585,33 @@ private fun ParentalSwitchCard(client: ModemClient) {
     var status by remember { mutableStateOf<String?>(null) }
     var statusError by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
+    var pendingTarget by remember { mutableStateOf<Boolean?>(null) }
+    var loadGeneration by remember { mutableStateOf(0) }
 
-    suspend fun load() {
+    suspend fun load(keepFormOnFailure: Boolean = false): Boolean {
+        val myGeneration = ++loadGeneration
         val result = withContext(Dispatchers.IO) {
             client.getCmd(391, tr("کنترل والدین"))
         }
+        if (myGeneration != loadGeneration) return false // stale, drop it
         val json = result.json
-        if (json != null && json.has("enable")) {
+        if (result.ok && json != null &&
+            json.optString("enable") in listOf("0", "1")
+        ) {
             enabled = json.optString("enable") == "1"
             loaded = true
+            status = null
+            statusError = false
+            return true
+        } else if (keepFormOnFailure && loaded) {
+            status = tr("ذخیره انجام شد ولی خواندن دوباره ناموفق بود؛ فرم با مقادیر فعلی نگه داشته شد.")
+            statusError = true
+            return false
         } else {
+            loaded = false
             status = result.error ?: tr("خواندن کنترل والدین ناموفق بود")
             statusError = true
+            return false
         }
     }
 
@@ -357,34 +620,21 @@ private fun ParentalSwitchCard(client: ModemClient) {
     SectionCard(tr("کنترل والدین")) {
         StatusLine(status, statusError)
         if (!loaded) {
-            Text(tr("در حال خواندن از مودم…"), color = Muted)
+            if (status != null) {
+                OutlinedButton(onClick = { scope.launch { load() } }) {
+                    Text(tr("تلاش دوباره"))
+                }
+            } else {
+                Text(tr("در حال خواندن از مودم…"), color = Muted)
+            }
             return@SectionCard
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(tr("کنترل والدین روشن باشد"), modifier = Modifier.weight(1f))
             Switch(
                 checked = enabled,
-                onCheckedChange = { target ->
-                    enabled = target
-                    busy = true
-                    scope.launch {
-                        val result = withContext(Dispatchers.IO) {
-                            client.postCmd(
-                                391, tr("کنترل والدین"),
-                                JSONObject().put("enable", if (target) "1" else "0")
-                            )
-                        }
-                        busy = false
-                        status = if (result.ok) {
-                            if (target) tr("کنترل والدین روشن شد.")
-                            else tr("کنترل والدین خاموش شد.")
-                        } else {
-                            result.error ?: tr("تغییر ناموفق بود")
-                        }
-                        statusError = !result.ok
-                        load()
-                    }
-                },
+                // No optimistic update: confirm first, flip only on success.
+                onCheckedChange = { target -> pendingTarget = target },
                 enabled = !busy
             )
         }
@@ -393,20 +643,46 @@ private fun ParentalSwitchCard(client: ModemClient) {
             color = Muted, fontSize = 13.sp
         )
     }
+
+    pendingTarget?.let { target ->
+        ConfirmDialog(
+            title = if (target) tr("روشن‌کردن کنترل والدین؟")
+            else tr("خاموش‌کردن کنترل والدین؟"),
+            text = if (target) {
+                tr("قانون‌های محدودیت زمانی، سایت و سرعت روی دستگاه‌ها اعمال می‌شود.")
+            } else {
+                tr("همه‌ی قانون‌های کنترل والدین موقتاً بی‌اثر می‌شوند.")
+            },
+            onDismiss = { pendingTarget = null },
+            onConfirm = {
+                pendingTarget = null
+                busy = true
+                scope.launch {
+                    val result = withContext(Dispatchers.IO) {
+                        client.postCmd(
+                            391, tr("کنترل والدین"),
+                            JSONObject().put("enable", if (target) "1" else "0")
+                        )
+                    }
+                    busy = false
+                    if (result.ok) {
+                        enabled = target
+                        if (load(keepFormOnFailure = true)) {
+                            status = if (target) tr("کنترل والدین روشن شد.")
+                            else tr("کنترل والدین خاموش شد.")
+                            statusError = false
+                        }
+                    } else {
+                        status = result.error ?: tr("تغییر ناموفق بود")
+                        statusError = true
+                    }
+                }
+            }
+        )
+    }
 }
 
 // ------------------------------------------------------------ VPN + system
-
-@Composable
-internal fun VpnSystemTab(
-    client: ModemClient,
-    onLoggedOut: () -> Unit
-) {
-    VpnCard(client)
-    ChangePasswordCard(client, onLoggedOut)
-    ConfigBackupCard(client)
-    FactoryResetCard(client, onLoggedOut)
-}
 
 @Composable
 internal fun VpnCard(client: ModemClient) {
@@ -425,26 +701,52 @@ internal fun VpnCard(client: ModemClient) {
     var statusError by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var confirmSave by remember { mutableStateOf(false) }
+    var loadFailed by remember { mutableStateOf(false) }
 
-    suspend fun load() {
+    suspend fun load(keepFormOnFailure: Boolean = false): Boolean {
         val result = withContext(Dispatchers.IO) {
             client.getCmd(272, tr("VPN مودم"))
         }
         val json = result.json
-        if (json != null && json.has("vpn_switch")) {
+        // Gate on every VPN field: no default mode/NAT/route is ever
+        // written back over a partially-read configuration.
+        val gateOk = result.ok && json != null &&
+            json.optString("vpn_switch") in listOf("0", "1") &&
+            json.optString("vpn_mode") in listOf("0", "1") &&
+            json.has("vpn_url") && json.has("username") &&
+            json.has("passwd") && json.has("vpn_mtu") &&
+            json.optString("vpn_nat") in listOf("0", "1") &&
+            json.optString("vpn_defualt") in listOf("0", "1")
+            // vpn_status is informational only; some firmware omits it.
+        if (gateOk && json != null) {
             vpnSwitch = json.optString("vpn_switch") == "1"
-            vpnMode = json.optString("vpn_mode", "0").ifEmpty { "0" }
+            vpnMode = json.optString("vpn_mode")
             vpnUrl = json.optString("vpn_url")
             username = json.optString("username")
             passwd = json.optString("passwd")
             mtu = json.optString("vpn_mtu")
             vpnNat = json.optString("vpn_nat") == "1"
             vpnDefault = json.optString("vpn_defualt") == "1"
-            connected = json.optString("vpn_status") == "1"
+            connected = if (json.has("vpn_status")) {
+                json.optString("vpn_status") == "1"
+            } else {
+                null
+            }
             loaded = true
+            loadFailed = false
+            status = null
+            statusError = false
+            return true
+        } else if (keepFormOnFailure && loaded) {
+            status = tr("ذخیره انجام شد ولی خواندن دوباره ناموفق بود؛ فرم با مقادیر فعلی نگه داشته شد.")
+            statusError = true
+            return false
         } else {
+            loaded = false
+            loadFailed = true
             status = result.error ?: tr("خواندن VPN ناموفق بود")
             statusError = true
+            return false
         }
     }
 
@@ -453,7 +755,13 @@ internal fun VpnCard(client: ModemClient) {
     SectionCard(tr("VPN روی مودم (L2TP/PPTP)")) {
         StatusLine(status, statusError)
         if (!loaded) {
-            Text(tr("در حال خواندن از مودم…"), color = Muted)
+            if (loadFailed) {
+                OutlinedButton(onClick = { scope.launch { load() } }) {
+                    Text(tr("تلاش دوباره"))
+                }
+            } else {
+                Text(tr("در حال خواندن از مودم…"), color = Muted)
+            }
             return@SectionCard
         }
         KeyValueRow(
@@ -466,18 +774,23 @@ internal fun VpnCard(client: ModemClient) {
         )
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(tr("VPN روشن باشد"), modifier = Modifier.weight(1f))
-            Switch(checked = vpnSwitch, onCheckedChange = { vpnSwitch = it })
+            Switch(
+                checked = vpnSwitch, onCheckedChange = { vpnSwitch = it },
+                enabled = !busy
+            )
         }
         if (vpnSwitch) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 FilterChip(
                     selected = vpnMode == "0",
                     onClick = { vpnMode = "0" },
+                    enabled = !busy,
                     label = { Text("L2TP") }
                 )
                 FilterChip(
                     selected = vpnMode == "1",
                     onClick = { vpnMode = "1" },
+                    enabled = !busy,
                     label = { Text("PPTP") }
                 )
             }
@@ -485,13 +798,15 @@ internal fun VpnCard(client: ModemClient) {
             OutlinedTextField(
                 value = vpnUrl, onValueChange = { vpnUrl = it.trim() },
                 label = { Text(tr("آدرس سرور VPN")) },
-                singleLine = true, modifier = Modifier.fillMaxWidth()
+                singleLine = true, enabled = !busy,
+                modifier = Modifier.fillMaxWidth()
             )
             Spacer(Modifier.height(8.dp))
             OutlinedTextField(
                 value = username, onValueChange = { username = it.trim() },
                 label = { Text(tr("نام کاربری VPN")) },
-                singleLine = true, modifier = Modifier.fillMaxWidth()
+                singleLine = true, enabled = !busy,
+                modifier = Modifier.fillMaxWidth()
             )
             Spacer(Modifier.height(8.dp))
             OutlinedTextField(
@@ -499,27 +814,54 @@ internal fun VpnCard(client: ModemClient) {
                 label = { Text(tr("رمز VPN")) },
                 singleLine = true,
                 visualTransformation = PasswordVisualTransformation(),
-                modifier = Modifier.fillMaxWidth()
+                enabled = !busy, modifier = Modifier.fillMaxWidth()
             )
             Spacer(Modifier.height(8.dp))
             OutlinedTextField(
                 value = mtu,
                 onValueChange = { mtu = it.filter { c -> c.isDigit() } },
                 label = { Text("MTU") },
-                singleLine = true, modifier = Modifier.fillMaxWidth()
+                singleLine = true, enabled = !busy,
+                modifier = Modifier.fillMaxWidth()
             )
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(tr("NAT روی VPN"), modifier = Modifier.weight(1f))
-                Switch(checked = vpnNat, onCheckedChange = { vpnNat = it })
+                Switch(
+                    checked = vpnNat, onCheckedChange = { vpnNat = it },
+                    enabled = !busy
+                )
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(tr("مسیر پیش‌فرض از VPN"), modifier = Modifier.weight(1f))
-                Switch(checked = vpnDefault, onCheckedChange = { vpnDefault = it })
+                Switch(
+                    checked = vpnDefault,
+                    onCheckedChange = { vpnDefault = it },
+                    enabled = !busy
+                )
             }
         }
         Spacer(Modifier.height(10.dp))
         Button(
-            onClick = { confirmSave = true },
+            onClick = {
+                val error = when {
+                    vpnSwitch && !Validators.isValidHost(vpnUrl.trim()) ->
+                        tr("آدرس سرور VPN معتبر نیست")
+                    vpnSwitch && username.isBlank() ->
+                        tr("نام کاربری VPN نباید خالی باشد")
+                    vpnSwitch && passwd.isEmpty() ->
+                        tr("رمز VPN نباید خالی باشد")
+                    vpnSwitch && mtu.isNotEmpty() &&
+                        !Validators.isValidMtu(mtu, "IP") ->
+                        tr("MTU باید بین ۵۷۶ تا ۱۵۰۰ باشد")
+                    else -> null
+                }
+                if (error != null) {
+                    status = error
+                    statusError = true
+                } else {
+                    confirmSave = true
+                }
+            },
             enabled = !busy,
             modifier = Modifier.fillMaxWidth()
         ) { Text(tr("اعمال VPN")) }
@@ -546,10 +888,17 @@ internal fun VpnCard(client: ModemClient) {
                             .put("vpn_mode", vpnMode)
                             .put("vpn_nat", if (vpnNat) "1" else "0")
                             .put("vpn_defualt", if (vpnDefault) "1" else "0")
-                            .put("vpn_url", vpnUrl)
-                            .put("username", username)
+                            // Server address is a URL/host name: its
+                            // digits are never normalized.
+                            .put("vpn_url", vpnUrl.trim())
+                            .put("username", username.trim())
                             .put("passwd", passwd)
-                            .put("vpn_mtu", mtu)
+                        // Empty MTU is omitted, never sent as "".
+                        val normalizedMtu =
+                            Validators.normalizeDigits(mtu).trim()
+                        if (normalizedMtu.isNotEmpty()) {
+                            extra.put("vpn_mtu", normalizedMtu)
+                        }
                     } else {
                         extra.put("vpn_switch", "0")
                     }
@@ -557,12 +906,15 @@ internal fun VpnCard(client: ModemClient) {
                         client.postCmd(272, tr("VPN مودم"), extra)
                     }
                     busy = false
-                    status = if (result.ok) tr("VPN اعمال شد.")
-                    else result.error ?: tr("اعمال ناموفق بود")
-                    statusError = !result.ok
                     if (result.ok) {
                         delay(2000)
-                        load()
+                        if (load(keepFormOnFailure = true)) {
+                            status = tr("VPN اعمال شد.")
+                            statusError = false
+                        }
+                    } else {
+                        status = result.error ?: tr("اعمال ناموفق بود")
+                        statusError = true
                     }
                 }
             }
@@ -575,6 +927,7 @@ internal fun ChangePasswordCard(
     client: ModemClient,
     onLoggedOut: () -> Unit
 ) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var oldPass by remember { mutableStateOf("") }
     var newPass by remember { mutableStateOf("") }
@@ -591,7 +944,7 @@ internal fun ChangePasswordCard(
             label = { Text(tr("رمز فعلی")) },
             singleLine = true,
             visualTransformation = PasswordVisualTransformation(),
-            modifier = Modifier.fillMaxWidth()
+            enabled = !busy, modifier = Modifier.fillMaxWidth()
         )
         Spacer(Modifier.height(8.dp))
         OutlinedTextField(
@@ -599,7 +952,7 @@ internal fun ChangePasswordCard(
             label = { Text(tr("رمز جدید")) },
             singleLine = true,
             visualTransformation = PasswordVisualTransformation(),
-            modifier = Modifier.fillMaxWidth()
+            enabled = !busy, modifier = Modifier.fillMaxWidth()
         )
         Spacer(Modifier.height(8.dp))
         OutlinedTextField(
@@ -607,7 +960,7 @@ internal fun ChangePasswordCard(
             label = { Text(tr("تکرار رمز جدید")) },
             singleLine = true,
             visualTransformation = PasswordVisualTransformation(),
-            modifier = Modifier.fillMaxWidth()
+            enabled = !busy, modifier = Modifier.fillMaxWidth()
         )
         Spacer(Modifier.height(10.dp))
         Button(
@@ -623,6 +976,10 @@ internal fun ChangePasswordCard(
                     }
                     newPass == oldPass -> {
                         status = tr("رمز جدید با رمز فعلی یکی است")
+                        statusError = true
+                    }
+                    !Validators.isValidPanelPassword(newPass) -> {
+                        status = tr("رمز جدید باید ۸ تا ۶۳ نویسه و شامل حرف، عدد و نویسه خاص باشد و فاصله نداشته باشد")
                         statusError = true
                     }
                     else -> confirmSave = true
@@ -658,7 +1015,11 @@ internal fun ChangePasswordCard(
                         )
                     }
                     busy = false
-                    if (result.json?.optString("message") == "success") {
+                    if (result.ok &&
+                        result.json?.optString("message") == "success"
+                    ) {
+                        // Saved password is now stale; never auto-fill it.
+                        SecureStore(context).clearPassword()
                         onLoggedOut()
                     } else {
                         status = when (result.json?.optString("message")) {
@@ -682,17 +1043,38 @@ internal fun ConfigBackupCard(client: ModemClient) {
     var status by remember { mutableStateOf<String?>(null) }
     var statusError by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
+    var confirmShare by remember { mutableStateOf(false) }
 
     SectionCard(tr("پشتیبان‌گیری از تنظیمات مودم")) {
         StatusLine(status, statusError)
         Button(
-            onClick = {
+            onClick = { confirmShare = true },
+            enabled = !busy,
+            modifier = Modifier.fillMaxWidth()
+        ) { Text(tr("گرفتن فایل پشتیبان تنظیمات")) }
+        Text(
+            tr("فایل تنظیمات ممکن است رمزهای وای‌فای و VPN را داخل خودش داشته باشد؛ ") +
+                tr("جای امنی نگهش دار و برای کسی نفرست. برگرداندن فایل (Restore) ") +
+                tr("فعلاً از پنل وب انجام می‌شود."),
+            color = Muted, fontSize = 13.sp
+        )
+    }
+
+    if (confirmShare) {
+        ConfirmDialog(
+            title = tr("گرفتن و اشتراک فایل تنظیمات؟"),
+            text = tr("فایل تنظیمات ممکن است رمزهای وای‌فای و VPN را داشته باشد. فقط در جای امن ذخیره‌اش کن و برای کسی نفرست. ادامه می‌دهی؟"),
+            confirmLabel = tr("بله، بگیر و اشتراک بگذار"),
+            onDismiss = { confirmShare = false },
+            onConfirm = {
+                confirmShare = false
                 busy = true
                 scope.launch {
                     val bytes = withContext(Dispatchers.IO) {
                         client.downloadConfig()
                     }
                     busy = false
+                    // Null/empty means failure: never share a stale file.
                     if (bytes == null || bytes.isEmpty()) {
                         status = tr("گرفتن فایل تنظیمات از مودم ناموفق بود")
                         statusError = true
@@ -706,24 +1088,22 @@ internal fun ConfigBackupCard(client: ModemClient) {
                         statusError = file == null
                     }
                 }
-            },
-            enabled = !busy,
-            modifier = Modifier.fillMaxWidth()
-        ) { Text(tr("گرفتن فایل پشتیبان تنظیمات")) }
-        Text(
-            tr("فایل تنظیمات ممکن است رمزهای وای‌فای و VPN را داخل خودش داشته باشد؛ ") +
-                tr("جای امنی نگهش دار و برای کسی نفرست. برگرداندن فایل (Restore) ") +
-                tr("فعلاً از پنل وب انجام می‌شود."),
-            color = Muted, fontSize = 13.sp
+            }
         )
     }
 }
 
 private fun saveAndShareConfig(context: Context, bytes: ByteArray): File? {
     return try {
-        val dir = File(context.getExternalFilesDir(null), "backup")
+        // Unique name + previous temp copies removed first: no stale
+        // backup is ever re-shared. (cacheDir would need a cache-path
+        // entry in res/xml/file_paths.xml, which only has external-files.)
+        val dir = File(context.cacheDir, "backup")
         dir.mkdirs()
-        val file = File(dir, "x28-config-backup.conf")
+        dir.listFiles()?.forEach { it.delete() }
+        val file = File(
+            dir, "x28-config-backup-${System.currentTimeMillis()}.conf"
+        )
         file.writeBytes(bytes)
         val uri = FileProvider.getUriForFile(
             context, context.packageName + ".fileprovider", file
@@ -748,8 +1128,11 @@ internal fun FactoryResetCard(
     val scope = rememberCoroutineScope()
     var confirmStep by remember { mutableStateOf(0) }
     var busy by remember { mutableStateOf(false) }
+    var status by remember { mutableStateOf<String?>(null) }
+    var statusError by remember { mutableStateOf(false) }
 
     SectionCard(tr("بازگشت به تنظیمات کارخانه")) {
+        StatusLine(status, statusError)
         Text(
             tr("همه‌ی تنظیمات مودم پاک می‌شود: وای‌فای، APN، رزروها، قفل باند و ") +
                 tr("رمز پنل به حالت اول برمی‌گردد و مودم ری‌استارت می‌شود. ") +
@@ -783,11 +1166,16 @@ internal fun FactoryResetCard(
                 confirmStep = 0
                 busy = true
                 scope.launch {
-                    withContext(Dispatchers.IO) {
+                    val result = withContext(Dispatchers.IO) {
                         client.postCmd(112, tr("ریست کارخانه‌ای"), JSONObject())
                     }
                     busy = false
-                    onLoggedOut()
+                    if (result.ok) {
+                        onLoggedOut()
+                    } else {
+                        status = result.error ?: tr("ریست کارخانه‌ای ناموفق بود")
+                        statusError = true
+                    }
                 }
             }
         )

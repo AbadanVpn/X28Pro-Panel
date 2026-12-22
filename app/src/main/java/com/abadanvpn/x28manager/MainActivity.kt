@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.Canvas
@@ -22,6 +23,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -50,6 +52,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -69,10 +72,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -95,6 +102,12 @@ internal val Muted = Color(0xFF94A3B8)
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Panel passwords and modem data must not leak into screenshots,
+        // screen recordings or the recents thumbnail.
+        window.setFlags(
+            WindowManager.LayoutParams.FLAG_SECURE,
+            WindowManager.LayoutParams.FLAG_SECURE
+        )
         setContent {
             MaterialTheme(
                 colorScheme = darkColorScheme(
@@ -198,6 +211,7 @@ internal fun SocialIconButton(telegram: Boolean, onClick: () -> Unit) {
 
 @Composable
 internal fun LanguageToggle(store: SecureStore) {
+    val scope = rememberCoroutineScope()
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp)
@@ -207,7 +221,13 @@ internal fun LanguageToggle(store: SecureStore) {
             color = if (!Lang.en) Accent else Muted,
             fontWeight = if (!Lang.en) FontWeight.Bold else FontWeight.Normal,
             fontSize = 15.sp,
-            modifier = Modifier.clickable { Lang.en = false; store.english = false }
+            modifier = Modifier
+                .heightIn(min = 48.dp)
+                .clickable {
+                    Lang.en = false
+                    scope.launch(Dispatchers.IO) { store.english = false }
+                }
+                .padding(horizontal = 14.dp, vertical = 12.dp)
         )
         Text("|", color = Muted, fontSize = 13.sp)
         Text(
@@ -215,7 +235,13 @@ internal fun LanguageToggle(store: SecureStore) {
             color = if (Lang.en) Accent else Muted,
             fontWeight = if (Lang.en) FontWeight.Bold else FontWeight.Normal,
             fontSize = 15.sp,
-            modifier = Modifier.clickable { Lang.en = true; store.english = true }
+            modifier = Modifier
+                .heightIn(min = 48.dp)
+                .clickable {
+                    Lang.en = true
+                    scope.launch(Dispatchers.IO) { store.english = true }
+                }
+                .padding(horizontal = 14.dp, vertical = 12.dp)
         )
     }
 }
@@ -227,8 +253,13 @@ private fun AppContent(store: SecureStore) {
 
     var ip by remember { mutableStateOf(store.ip) }
     var username by remember { mutableStateOf(store.username) }
-    var password by remember {
-        mutableStateOf(if (store.rememberPassword) store.loadPassword() else "")
+    var password by remember { mutableStateOf("") }
+    // Keystore decryption must not run on the main thread.
+    LaunchedEffect(Unit) {
+        if (store.rememberPassword) {
+            val saved = withContext(Dispatchers.IO) { store.loadPassword() }
+            if (password.isEmpty()) password = saved
+        }
     }
     var rememberPassword by remember { mutableStateOf(store.rememberPassword) }
     var showPassword by remember { mutableStateOf(false) }
@@ -241,22 +272,117 @@ private fun AppContent(store: SecureStore) {
     var expandedGroup by remember { mutableStateOf(0) }
     var autoRefresh by remember { mutableStateOf(true) }
     var lastRefresh by remember { mutableStateOf("") }
+    var lastRefreshDashboardOnly by remember { mutableStateOf(false) }
+    var notice by remember { mutableStateOf<String?>(null) }
+    // Bumped on every fetch/login/logout so a stale in-flight fetch can
+    // never overwrite fresher results or resurrect a logged-out session.
+    var fetchGeneration by remember { mutableIntStateOf(0) }
+    // True while any fetch runs; auto-refresh skips instead of cancelling
+    // an in-flight manual fetch.
+    var fetchInFlight by remember { mutableStateOf(false) }
     val results = remember { mutableStateMapOf<Int, CmdResult>() }
+    // Fetch/refresh work lives here so logout can cancel it in flight;
+    // cancelling children leaves the scope usable for the next login.
+    val sessionScope = rememberCoroutineScope()
+    // Pending best-effort modem logout of the previous session. It is
+    // delayed briefly and cancelled if a new login starts, so a slow
+    // old logout can never kill the freshly created session.
+    var pendingLogoutJob by remember { mutableStateOf<Job?>(null) }
 
-    suspend fun fetchAll(activeClient: ModemClient, onlyDashboard: Boolean = false) {
+    fun clearSession(message: String?, forgetPassword: Boolean = false) {
+        fetchGeneration++
+        fetchInFlight = false
+        sessionScope.coroutineContext.cancelChildren()
+        val oldClient = client
+        client = null
+        results.clear()
+        lastRefresh = ""
+        notice = null
+        loading = false
+        drawerOpen = false
+        if (!rememberPassword || forgetPassword) password = ""
+        if (forgetPassword) {
+            scope.launch { withContext(Dispatchers.IO) { store.clearPassword() } }
+        }
+        if (message != null) error = message
+        // Best-effort modem logout on expiry / password change / reset /
+        // reboot / manual logout alike; never blocks the UI. The short
+        // delay gives a quick re-login the chance to cancel it (the
+        // login path cancels pendingLogoutJob before signing in).
+        if (oldClient != null) {
+            pendingLogoutJob?.cancel()
+            pendingLogoutJob = scope.launch {
+                delay(3_000)
+                withContext(Dispatchers.IO) { oldClient.logout() }
+            }
+        }
+    }
+
+    suspend fun fetchAllInternal(
+        activeClient: ModemClient,
+        onlyDashboard: Boolean,
+        generation: Int
+    ) {
         val commands = if (onlyDashboard) {
             ModemClient.READ_COMMANDS.filter { it.first in listOf(401, 113) }
         } else {
             ModemClient.READ_COMMANDS
         }
-        withContext(Dispatchers.IO) {
-            for ((cmd, title) in commands) {
-                results[cmd] = activeClient.getCmd(cmd, title)
+        var expired = false
+        var anySuccess = false
+        for ((cmd, title) in commands) {
+            if (generation != fetchGeneration) return
+            val result = withContext(Dispatchers.IO) {
+                activeClient.getCmd(cmd, title)
+            }
+            // Generation check and result write happen together on the
+            // main thread, so a stale fetch can never slip a write in
+            // after logout / a newer fetch has taken over, and the
+            // snapshot map is only ever written from the main thread.
+            val accepted = withContext(Dispatchers.Main) {
+                if (generation != fetchGeneration) {
+                    false
+                } else {
+                    if (result.ok) anySuccess = true
+                    results[cmd] = result
+                    if (result.sessionExpired) expired = true
+                    true
+                }
+            }
+            if (!accepted || expired) break
+        }
+        if (generation != fetchGeneration) return
+        if (expired) {
+            if (client === activeClient) {
+                clearSession(tr("نشست منقضی شده؛ دوباره وارد شو"))
+            }
+            return
+        }
+        // Only stamp "updated" when at least one dashboard command
+        // actually succeeded; an all-failed fetch is not an update.
+        if (anySuccess) {
+            lastRefreshDashboardOnly = onlyDashboard
+            lastRefresh = java.text.SimpleDateFormat(
+                "HH:mm:ss", java.util.Locale.US
+            ).format(java.util.Date())
+        }
+    }
+
+    suspend fun fetchAll(activeClient: ModemClient, onlyDashboard: Boolean = false) {
+        // Auto-refresh must never cancel a manual fetch in flight.
+        if (onlyDashboard && fetchInFlight) return
+        fetchInFlight = true
+        val generation = ++fetchGeneration
+        try {
+            fetchAllInternal(activeClient, onlyDashboard, generation)
+        } finally {
+            // Always clear our own flag; a stale fetch may also clear
+            // it when the session is gone (nobody else owns it then),
+            // but never when a newer fetch/session has taken over.
+            if (generation == fetchGeneration || client == null) {
+                fetchInFlight = false
             }
         }
-        lastRefresh = java.text.SimpleDateFormat(
-            "HH:mm:ss", java.util.Locale.US
-        ).format(java.util.Date())
     }
 
     LaunchedEffect(client, autoRefresh) {
@@ -345,27 +471,84 @@ private fun AppContent(store: SecureStore) {
                         error = tr("آدرس، نام کاربری و رمز را کامل کن")
                         return@Button
                     }
+                    // The panel is plain HTTP: only a private LAN address
+                    // may ever receive the panel password.
+                    val panelIp = Validators.normalizeDigits(
+                        ip.trim()
+                            .removePrefix("http://")
+                            .removePrefix("https://")
+                            .substringBefore("/")
+                            .trim()
+                    )
+                    if (!ModemClient.isPrivateIp(panelIp)) {
+                        error = tr(
+                            "آدرس پنل باید یک IP خصوصی داخل شبکه‌ی خانه باشد، مثل 192.168.70.1"
+                        )
+                        return@Button
+                    }
+                    ip = panelIp
                     loading = true
                     error = null
                     scope.launch {
+                        var loginClient: ModemClient? = null
                         try {
-                            val newClient = ModemClient(context, ip)
+                            // A new login supersedes the previous
+                            // session's delayed logout.
+                            pendingLogoutJob?.cancel()
+                            pendingLogoutJob = null
+                            val newClient = ModemClient(context, panelIp)
+                            loginClient = newClient
+                            newClient.onSessionExpired = {
+                                scope.launch {
+                                    if (client === newClient) {
+                                        clearSession(
+                                            tr("نشست منقضی شده؛ دوباره وارد شو")
+                                        )
+                                    }
+                                }
+                            }
                             withContext(Dispatchers.IO) {
                                 newClient.login(username, password)
                             }
-                            store.ip = ip
-                            store.username = username
-                            store.rememberPassword = rememberPassword
-                            if (rememberPassword) {
-                                store.savePassword(password)
-                            } else {
-                                store.clearPassword()
+                            // All SecureStore work off the main thread;
+                            // rememberPassword turns true only after the
+                            // password is actually saved.
+                            val passwordSaved = withContext(Dispatchers.IO) {
+                                store.ip = panelIp
+                                store.username = username
+                                if (rememberPassword) {
+                                    val saved = store.savePassword(password)
+                                    store.rememberPassword = saved
+                                    saved
+                                } else {
+                                    val cleared = store.clearPassword()
+                                    store.rememberPassword = false
+                                    cleared
+                                }
+                            }
+                            // Capture the intent first: flipping
+                            // rememberPassword off on a failed save must
+                            // not turn the notice into the "delete
+                            // failed" message below.
+                            val wantedRemember = rememberPassword
+                            if (!passwordSaved && wantedRemember) {
+                                rememberPassword = false
+                            }
+                            notice = when {
+                                passwordSaved -> null
+                                wantedRemember -> tr(
+                                    "رمز روی گوشی ذخیره نشد؛ دفعه‌ی بعد باید دوباره واردش کنی."
+                                )
+                                else -> tr("حذف رمز ذخیره‌شده ناموفق بود.")
                             }
                             results.clear()
                             client = newClient
                             fetchAll(newClient)
+                        } catch (e: CancellationException) {
+                            throw e
                         } catch (e: Exception) {
-                            error = e.message ?: tr("ورود ناموفق بود")
+                            error = loginClient?.friendlyError(e)
+                                ?: tr("ورود ناموفق بود")
                         } finally {
                             loading = false
                         }
@@ -391,7 +574,13 @@ private fun AppContent(store: SecureStore) {
                 color = Muted, fontSize = 13.sp
             )
             Spacer(Modifier.height(8.dp))
-            Text(tr("نسخه %s — پوشش کامل پنل").format(if (Lang.en) "0.7.11" else "۰٫۷٫۱۱"), color = Muted, fontSize = 12.sp)
+            Text(
+                tr("نسخه %s — پوشش کامل پنل").format(
+                    if (Lang.en) BuildConfig.VERSION_NAME
+                    else faDigits(BuildConfig.VERSION_NAME)
+                ),
+                color = Muted, fontSize = 12.sp
+            )
             Spacer(Modifier.height(34.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -399,11 +588,26 @@ private fun AppContent(store: SecureStore) {
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 SocialIconButton(telegram = true) {
-                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://t.me/Abadanvpn")))
+                    try {
+                        context.startActivity(
+                            Intent(Intent.ACTION_VIEW, Uri.parse("https://t.me/Abadanvpn"))
+                        )
+                    } catch (e: Exception) {
+                        error = tr("باز کردن لینک ممکن نشد.")
+                    }
                 }
                 Spacer(Modifier.width(28.dp))
                 SocialIconButton(telegram = false) {
-                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/AbadanVpn/X28Pro-Panel")))
+                    try {
+                        context.startActivity(
+                            Intent(
+                                Intent.ACTION_VIEW,
+                                Uri.parse("https://github.com/AbadanVpn/X28Pro-Panel")
+                            )
+                        )
+                    } catch (e: Exception) {
+                        error = tr("باز کردن لینک ممکن نشد.")
+                    }
                 }
             }
         }
@@ -424,7 +628,6 @@ private fun AppContent(store: SecureStore) {
         tr("والدین") to listOf(tr("کنترل والدین")),
         tr("مدیریت") to listOf(tr("تنظیمات سیستم"), tr("زمان و DST"), tr("زمان‌بندی"), tr("لاگ"), tr("به‌روزرسانی"), tr("دستور AT"), tr("ابزار تشخیص"), tr("ری‌استارت"))
     )
-    androidx.compose.runtime.key(Lang.en) {
     Box(modifier = Modifier.fillMaxSize()) {
     Column(modifier = Modifier.fillMaxSize()) {
         Column(
@@ -436,36 +639,58 @@ private fun AppContent(store: SecureStore) {
                 Text(
                     tr("مودم X28 Pro"),
                     fontSize = 22.sp, fontWeight = FontWeight.Bold,
-                    color = Color.White, modifier = Modifier.weight(1f)
+                    color = Color.White, modifier = Modifier.weight(1f),
+                    maxLines = 1, overflow = TextOverflow.Ellipsis
                 )
                 LanguageToggle(store)
                 TextButton(
                     onClick = {
-                        scope.launch {
+                        sessionScope.launch {
                             loading = true
-                            fetchAll(activeClient)
-                            loading = false
+                            try {
+                                fetchAll(activeClient)
+                            } finally {
+                                loading = false
+                            }
                         }
                     },
-                    enabled = !loading
+                    enabled = !loading,
+                    modifier = Modifier.heightIn(min = 48.dp)
                 ) { Text("↻", fontSize = 22.sp, color = Accent) }
-                TextButton(onClick = {
-                    scope.launch {
-                        withContext(Dispatchers.IO) { activeClient.logout() }
-                        client = null
-                        results.clear()
-                    }
-                }) { Text(tr("خروج")) }
+                TextButton(
+                    onClick = {
+                        // Leave to the login screen at once and cancel
+                        // in-flight fetches; clearSession also does the
+                        // best-effort modem logout in the background.
+                        clearSession(null)
+                    },
+                    modifier = Modifier.heightIn(min = 48.dp)
+                ) { Text(tr("خروج")) }
             }
             Text(
                 tr("%s • سطح دسترسی: %s").format(ip, tr(levelName(activeClient.level))) +
                     if (lastRefresh.isNotEmpty()) {
-                        tr(" • به‌روزرسانی %s").format(lastRefresh)
+                        // Auto-refresh only re-reads the dashboard commands
+                        // (401/113); say so instead of implying a full read.
+                        val shownTime =
+                            if (Lang.en) lastRefresh else faDigits(lastRefresh)
+                        if (lastRefreshDashboardOnly) {
+                            tr(" • داشبورد به‌روزرسانی %s").format(shownTime)
+                        } else {
+                            tr(" • به‌روزرسانی %s").format(shownTime)
+                        }
                     } else {
                         ""
                     },
-                color = Muted, fontSize = 12.sp, maxLines = 1
+                color = Muted, fontSize = 12.sp, maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
+            notice?.let {
+                Text(
+                    it, color = Color(0xFFFDBA74), fontSize = 12.sp,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis
+                )
+            }
         }
 
         Row(
@@ -476,14 +701,21 @@ private fun AppContent(store: SecureStore) {
                 .background(Color(0x99131E3A), RoundedCornerShape(16.dp))
                 .padding(horizontal = 8.dp, vertical = 4.dp)
         ) {
-            TextButton(onClick = { expandedGroup = tab; drawerOpen = true }) {
+            TextButton(
+                onClick = { expandedGroup = tab; drawerOpen = true },
+                modifier = Modifier.heightIn(min = 48.dp)
+            ) {
                 Text("☰", fontSize = 22.sp, color = Accent)
             }
             Column(modifier = Modifier.weight(1f)) {
-                Text(groups[tab].first, color = Muted, fontSize = 12.sp)
+                Text(
+                    groups[tab].first, color = Muted, fontSize = 12.sp,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis
+                )
                 Text(
                     groups[tab].second[subTab],
-                    color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold
+                    color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis
                 )
             }
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -573,16 +805,18 @@ private fun AppContent(store: SecureStore) {
                 10 to 0 -> {
                     UsernameCard(activeClient)
                     ChangePasswordCard(activeClient) {
-                        client = null
-                        results.clear()
-                        error = tr("نشست بسته شد؛ دوباره وارد شو.")
+                        clearSession(
+                            tr("نشست بسته شد؛ دوباره وارد شو."),
+                            forgetPassword = true
+                        )
                     }
                     ConfigBackupCard(activeClient)
                     SystemSwitchesCard(activeClient)
                     FactoryResetCard(activeClient) {
-                        client = null
-                        results.clear()
-                        error = tr("نشست بسته شد؛ دوباره وارد شو.")
+                        clearSession(
+                            tr("نشست بسته شد؛ دوباره وارد شو."),
+                            forgetPassword = true
+                        )
                     }
                 }
                 10 to 1 -> { TimeCard(activeClient); DstCard(activeClient); SfpCard(activeClient) }
@@ -592,9 +826,9 @@ private fun AppContent(store: SecureStore) {
                 10 to 5 -> AtCommandCard(activeClient)
                 10 to 6 -> { DiagnosisCard(activeClient); SelfCheckCard(activeClient) }
                 10 to 7 -> NetworkSystemTab(activeClient, results, showData = false) {
-                    client = null
-                    results.clear()
-                    error = tr("مودم در حال ری‌استارت است؛ حدود دو دقیقه صبر کن و دوباره وارد شو.")
+                    clearSession(
+                        tr("مودم در حال ری‌استارت است؛ حدود دو دقیقه صبر کن و دوباره وارد شو.")
+                    )
                 }
                 else -> DashboardTab(results)
             }
@@ -676,13 +910,20 @@ private fun AppContent(store: SecureStore) {
         }
     }
 }
-}
     }
+
+private fun faDigits(value: String): String = value.map { ch ->
+    when {
+        ch.isDigit() -> "۰۱۲۳۴۵۶۷۸۹"[ch - '0']
+        ch == '.' -> '٫'
+        else -> ch
+    }
+}.joinToString("")
 
 private fun levelName(level: String): String = when (level) {
     "1" -> "سوپرادمین"
-    "2" -> "admin"
-    "3" -> "user"
+    "2" -> "ادمین"
+    "3" -> "کاربر"
     "" -> "نامشخص"
     else -> level
 }
@@ -694,7 +935,10 @@ private fun mergedFields(
 ): LinkedHashMap<String, String> {
     val out = LinkedHashMap<String, String>()
     for (cmd in commands) {
-        val json = results[cmd]?.json ?: continue
+        val result = results[cmd] ?: continue
+        // Failed answers must not contribute dashboard fields.
+        if (!result.ok) continue
+        val json = result.json ?: continue
         val keys = json.keys()
         while (keys.hasNext()) {
             val key = keys.next()
@@ -831,8 +1075,8 @@ private fun DiagnosticsTab(
 ) {
     val report = remember(results.values.toList()) {
         val root = JSONObject()
-            .put("app", "X28Manager 0.5.0")
-            .put("modem_ip", ip)
+            .put("app", "X28Manager ${BuildConfig.VERSION_NAME}")
+            .put("modem_ip", ModemClient.maskedCopy(ip))
             .put("level", level)
         val commands = JSONObject()
         for ((cmd, result) in results.toSortedMap()) {
@@ -841,7 +1085,11 @@ private fun DiagnosticsTab(
                 JSONObject()
                     .put("title", result.title)
                     .put("ok", result.ok)
-                    .put("error", result.error ?: JSONObject.NULL)
+                    .put(
+                        "error",
+                        result.error?.let { ModemClient.maskedCopy(it) }
+                            ?: JSONObject.NULL
+                    )
                     .put(
                         "data",
                         result.json?.let { ModemClient.maskedCopy(it) } ?: JSONObject.NULL
@@ -870,7 +1118,13 @@ private fun DiagnosticsTab(
                     type = "text/plain"
                     putExtra(Intent.EXTRA_TEXT, report)
                 }
-                context.startActivity(Intent.createChooser(intent, tr("ارسال گزارش")))
+                try {
+                    context.startActivity(
+                        Intent.createChooser(intent, tr("ارسال گزارش"))
+                    )
+                } catch (e: Exception) {
+                    // No app to share with; the copy button still works.
+                }
             }) { Text(tr("اشتراک‌گذاری")) }
         }
         Spacer(Modifier.height(10.dp))
@@ -944,7 +1198,10 @@ internal fun SignalRing(level: Int) {
         }
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Text(
-                if (level in 0..5) "${level * 20}%" else "-",
+                if (level in 0..5) {
+                    if (Lang.en) "${level * 20}%"
+                    else faDigits("${level * 20}") + "٪"
+                } else "-",
                 fontSize = 22.sp, fontWeight = FontWeight.Bold, color = Color.White
             )
             Text(tr("سطح سیگنال"), color = Muted, fontSize = 11.sp)
@@ -978,26 +1235,6 @@ internal fun KeyValueRow(label: String, value: String) {
 }
 
 @Composable
-internal fun SignalBars(level: Int) {
-    Row(
-        verticalAlignment = Alignment.Bottom,
-        horizontalArrangement = Arrangement.spacedBy(4.dp)
-    ) {
-        for (i in 1..5) {
-            Box(
-                modifier = Modifier
-                    .width(8.dp)
-                    .height((8 + i * 5).dp)
-                    .background(
-                        if (level >= i) Accent else Color(0xFF334155),
-                        RoundedCornerShape(3.dp)
-                    )
-            )
-        }
-    }
-}
-
-@Composable
 internal fun GenericJson(json: JSONObject?, hideSensitive: Boolean = false) {
     if (json == null) {
         Text(tr("پاسخی نیست."), color = Muted)
@@ -1013,9 +1250,10 @@ internal fun GenericJson(json: JSONObject?, hideSensitive: Boolean = false) {
             return@forEach
         }
         val lower = key.lowercase()
-        if (hideSensitive && listOf("imei", "imsi", "iccid", "serial").any {
-                lower.contains(it)
-            }
+        if (hideSensitive && listOf(
+                "imei", "imsi", "iccid", "serial",
+                "device_sn", "module_sn", "device_msisdn", "msisdn"
+            ).any { lower.contains(it) }
         ) {
             KeyValueRow(labelFor(key), "***")
             return@forEach

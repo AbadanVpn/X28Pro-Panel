@@ -34,17 +34,19 @@ class SecureStore(context: Context) {
         get() = prefs.getBoolean("remember", false)
         set(value) = prefs.edit().putBoolean("remember", value).apply()
 
-    fun savePassword(password: String) {
-        try {
+    /** Returns false when encryption or the prefs write failed. */
+    fun savePassword(password: String): Boolean {
+        return try {
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(Cipher.ENCRYPT_MODE, secretKey())
             val iv = Base64.encodeToString(cipher.iv, Base64.NO_WRAP)
             val encrypted = Base64.encodeToString(
                 cipher.doFinal(password.toByteArray(Charsets.UTF_8)), Base64.NO_WRAP
             )
-            prefs.edit().putString("password", "$iv:$encrypted").apply()
+            prefs.edit().putString("password", "$iv:$encrypted").commit()
         } catch (e: Exception) {
             prefs.edit().remove("password").apply()
+            false
         }
     }
 
@@ -66,9 +68,8 @@ class SecureStore(context: Context) {
         }
     }
 
-    fun clearPassword() {
-        prefs.edit().remove("password").apply()
-    }
+    fun clearPassword(): Boolean =
+        prefs.edit().remove("password").commit()
 
     private fun secretKey(): SecretKey {
         val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }

@@ -14,20 +14,30 @@ android {
         applicationId = "com.abadanvpn.x28manager"
         minSdk = 26
         targetSdk = 34
-        versionCode = 20
-        versionName = "0.7.11"
+        versionCode = 24
+        versionName = "0.8.3"
     }
 
     signingConfigs {
         create("release") {
+            // Configure only when the properties are complete; an
+            // incomplete keystore.properties must not break debug/test
+            // configuration. Release packaging is guarded below.
             val propsFile = rootProject.file("../signing/keystore.properties")
             if (propsFile.exists()) {
                 val props = Properties()
                 propsFile.inputStream().use { props.load(it) }
-                storeFile = rootProject.file(props.getProperty("storeFile"))
-                storePassword = props.getProperty("storePassword")
-                keyAlias = props.getProperty("keyAlias")
-                keyPassword = props.getProperty("keyPassword")
+                val storePath = props.getProperty("storeFile")
+                val complete = listOf(
+                    "storeFile", "storePassword", "keyAlias", "keyPassword"
+                ).all { !props.getProperty(it).isNullOrBlank() } &&
+                    storePath != null && rootProject.file(storePath).exists()
+                if (complete) {
+                    storeFile = rootProject.file(storePath)
+                    storePassword = props.getProperty("storePassword")
+                    keyAlias = props.getProperty("keyAlias")
+                    keyPassword = props.getProperty("keyPassword")
+                }
             }
         }
     }
@@ -54,6 +64,7 @@ android {
     }
     buildFeatures {
         compose = true
+        buildConfig = true
     }
     testOptions {
         unitTests.all {
@@ -72,4 +83,35 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20090211")
+}
+
+// A release build must never silently fall back to an unsigned/debug-signed
+// APK: updates would not install over the published app. Fail loudly when
+// a release assemble/bundle is requested without complete signing config.
+val releaseTaskRequested = gradle.startParameter.taskNames.any { task ->
+    val name = task.substringAfterLast(':').lowercase()
+    // Plain assemble/bundle also build the release variant.
+    name == "assemble" || name == "bundle" ||
+        name.contains("assemblerelease") || name.contains("bundlerelease") ||
+        name.contains("packagerelease") || name.contains("installrelease")
+}
+if (releaseTaskRequested) {
+    val propsFile = rootProject.file("../signing/keystore.properties")
+    val props = Properties()
+    if (propsFile.exists()) {
+        propsFile.inputStream().use { props.load(it) }
+    }
+    val missing = listOf("storeFile", "storePassword", "keyAlias", "keyPassword")
+        .filter { props.getProperty(it).isNullOrBlank() }
+    val storeFilePath = props.getProperty("storeFile")
+    if (missing.isNotEmpty() || storeFilePath == null ||
+        !rootProject.file(storeFilePath).exists()
+    ) {
+        throw GradleException(
+            "Release signing is not configured: ../signing/keystore.properties " +
+                "is missing or incomplete (missing: " +
+                (if (missing.isEmpty()) "storeFile on disk" else missing.joinToString()) +
+                "). Refusing to build an unsigned release."
+        )
+    }
 }

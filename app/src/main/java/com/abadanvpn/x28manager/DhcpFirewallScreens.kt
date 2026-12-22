@@ -36,13 +36,44 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
-private data class Reservation(var ip: String, var mac: String)
+private data class Reservation(
+    var ip: String,
+    var mac: String,
+    /** Original modem object, so unknown fields survive the round-trip. */
+    var raw: JSONObject? = null
+)
 
-@Composable
-internal fun DhcpFirewallTab(client: ModemClient) {
-    DhcpCard(client)
-    ReservationCard(client)
-    FirewallSwitchCard(client)
+/** True/false when [lanIp]/[netMask] are known, null when unknown. */
+private fun ipInLanSubnet(ip: String, lanIp: String, netMask: String): Boolean? {
+    val ipValue = Validators.ipv4ToLong(ip) ?: return false
+    val lanValue = Validators.ipv4ToLong(lanIp) ?: return null
+    val maskValue = Validators.ipv4ToLong(netMask) ?: return null
+    if (maskValue == 0L) return null
+    return (ipValue and maskValue) == (lanValue and maskValue)
+}
+
+private fun isLanNetworkOrBroadcast(
+    ip: String,
+    lanIp: String,
+    netMask: String
+): Boolean {
+    val ipValue = Validators.ipv4ToLong(ip) ?: return false
+    val lanValue = Validators.ipv4ToLong(lanIp) ?: return false
+    val maskValue = Validators.ipv4ToLong(netMask) ?: return false
+    if (maskValue == 0L) return false
+    val network = lanValue and maskValue
+    val broadcast = network or (maskValue.inv() and 0xFFFFFFFFL)
+    return ipValue == network || ipValue == broadcast
+}
+
+private fun isBadMac(mac: String): Boolean {
+    val normalized = Validators.normalizeMac(mac)
+    if (normalized == "FF:FF:FF:FF:FF:FF" ||
+        normalized == "00:00:00:00:00:00"
+    ) return true
+    val firstOctet = normalized.substringBefore(":").toIntOrNull(16)
+        ?: return true
+    return firstOctet % 2 == 1 // multicast bit
 }
 
 @Composable
@@ -60,11 +91,24 @@ internal fun DhcpCard(client: ModemClient) {
     var statusError by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var confirmSave by remember { mutableStateOf(false) }
+    var loadFailed by remember { mutableStateOf(false) }
 
-    suspend fun load() {
+    suspend fun load(keepFormOnFailure: Boolean = false): Boolean {
         val result = withContext(Dispatchers.IO) { client.getCmd(3, tr("تنظیمات DHCP")) }
         val json = result.json
-        if (result.ok && json != null) {
+        // Gate on every field the save payload writes back, including
+        // lanIp/netMask. The ipv6_* set is resent only when present:
+        // firmware may omit it (notably while DHCP is off), and that
+        // must not block saving.
+        val gateOk = result.ok && json != null &&
+            json.optString("dhcpServer") in listOf("0", "1") &&
+            listOf(
+                "ipBegin", "ipEnd", "main_dns", "vice_dns", "expireTime",
+                "lanIp", "netMask"
+            ).all { json.has(it) } &&
+            Validators.isValidIpv4(json.optString("lanIp")) &&
+            Validators.isValidIpv4(json.optString("netMask"))
+        if (gateOk && json != null) {
             raw = json
             dhcpServer = json.optString("dhcpServer") == "1"
             ipBegin = json.optString("ipBegin")
@@ -73,9 +117,20 @@ internal fun DhcpCard(client: ModemClient) {
             viceDns = json.optString("vice_dns")
             expireHours = json.optString("expireTime").removeSuffix("h")
             loaded = true
+            loadFailed = false
+            status = null
+            statusError = false
+            return true
+        } else if (keepFormOnFailure && loaded) {
+            status = tr("ذخیره انجام شد ولی خواندن دوباره ناموفق بود؛ فرم با مقادیر فعلی نگه داشته شد.")
+            statusError = true
+            return false
         } else {
+            loaded = false
+            loadFailed = true
             status = result.error ?: tr("خواندن DHCP ناموفق بود")
             statusError = true
+            return false
         }
     }
 
@@ -84,51 +139,118 @@ internal fun DhcpCard(client: ModemClient) {
     SectionCard(tr("سرور DHCP و شبکه خانه")) {
         StatusLine(status, statusError)
         if (!loaded) {
-            Text(tr("در حال خواندن از مودم…"), color = Muted)
+            if (loadFailed) {
+                OutlinedButton(onClick = { scope.launch { load() } }) {
+                    Text(tr("تلاش دوباره"))
+                }
+            } else {
+                Text(tr("در حال خواندن از مودم…"), color = Muted)
+            }
             return@SectionCard
         }
         KeyValueRow(tr("آدرس خود مودم (LAN)"), raw?.optString("lanIp").orEmpty())
         KeyValueRow(tr("ماسک شبکه"), raw?.optString("netMask").orEmpty())
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(tr("سرور DHCP روشن باشد"), modifier = Modifier.weight(1f))
-            Switch(checked = dhcpServer, onCheckedChange = { dhcpServer = it })
+            Switch(
+                checked = dhcpServer, onCheckedChange = { dhcpServer = it },
+                enabled = !busy
+            )
         }
         if (dhcpServer) {
             Spacer(Modifier.height(8.dp))
             OutlinedTextField(
                 value = ipBegin, onValueChange = { ipBegin = it.trim() },
                 label = { Text(tr("شروع بازه IP")) },
-                singleLine = true, modifier = Modifier.fillMaxWidth()
+                singleLine = true, enabled = !busy,
+                modifier = Modifier.fillMaxWidth()
             )
             Spacer(Modifier.height(8.dp))
             OutlinedTextField(
                 value = ipEnd, onValueChange = { ipEnd = it.trim() },
                 label = { Text(tr("پایان بازه IP")) },
-                singleLine = true, modifier = Modifier.fillMaxWidth()
+                singleLine = true, enabled = !busy,
+                modifier = Modifier.fillMaxWidth()
             )
             Spacer(Modifier.height(8.dp))
             OutlinedTextField(
                 value = mainDns, onValueChange = { mainDns = it.trim() },
                 label = { Text(tr("DNS اصلی")) },
-                singleLine = true, modifier = Modifier.fillMaxWidth()
+                singleLine = true, enabled = !busy,
+                modifier = Modifier.fillMaxWidth()
             )
             Spacer(Modifier.height(8.dp))
             OutlinedTextField(
                 value = viceDns, onValueChange = { viceDns = it.trim() },
                 label = { Text(tr("DNS دوم")) },
-                singleLine = true, modifier = Modifier.fillMaxWidth()
+                singleLine = true, enabled = !busy,
+                modifier = Modifier.fillMaxWidth()
             )
             Spacer(Modifier.height(8.dp))
             OutlinedTextField(
                 value = expireHours,
                 onValueChange = { expireHours = it.filter { c -> c.isDigit() } },
                 label = { Text(tr("مدت اجاره IP (ساعت)")) },
-                singleLine = true, modifier = Modifier.fillMaxWidth()
+                singleLine = true, enabled = !busy,
+                modifier = Modifier.fillMaxWidth()
             )
         }
         Spacer(Modifier.height(10.dp))
         Button(
-            onClick = { confirmSave = true },
+            onClick = {
+                val error = when {
+                    dhcpServer && (!Validators.isValidIpv4(ipBegin) ||
+                        !Validators.isValidIpv4(ipEnd)) ->
+                        tr("IP شروع و پایان بازه DHCP معتبر نیست")
+                    dhcpServer && !Validators.isIpRangeOrdered(ipBegin, ipEnd) ->
+                        tr("شروع بازه DHCP نباید از پایان آن بزرگ‌تر باشد")
+                    dhcpServer && mainDns.isNotEmpty() &&
+                        !Validators.isValidIpv4(mainDns) ->
+                        tr("DNS اصلی معتبر نیست")
+                    dhcpServer && viceDns.isNotEmpty() &&
+                        !Validators.isValidIpv4(viceDns) ->
+                        tr("DNS دوم معتبر نیست")
+                    dhcpServer && !Validators.isPositiveInt(expireHours, 8760) ->
+                        tr("مدت اجاره IP باید عددی مثبت (ساعت) باشد")
+                    dhcpServer && (
+                        ipInLanSubnet(
+                            ipBegin,
+                            raw?.optString("lanIp").orEmpty(),
+                            raw?.optString("netMask").orEmpty()
+                        ) == false ||
+                            ipInLanSubnet(
+                                ipEnd,
+                                raw?.optString("lanIp").orEmpty(),
+                                raw?.optString("netMask").orEmpty()
+                            ) == false
+                        ) ->
+                        tr("بازه DHCP باید داخل زیرشبکه‌ی LAN مودم باشد")
+                    dhcpServer && (
+                        Validators.normalizeDigits(ipBegin).trim() ==
+                            raw?.optString("lanIp") ||
+                            Validators.normalizeDigits(ipEnd).trim() ==
+                            raw?.optString("lanIp") ||
+                            isLanNetworkOrBroadcast(
+                                ipBegin,
+                                raw?.optString("lanIp").orEmpty(),
+                                raw?.optString("netMask").orEmpty()
+                            ) ||
+                            isLanNetworkOrBroadcast(
+                                ipEnd,
+                                raw?.optString("lanIp").orEmpty(),
+                                raw?.optString("netMask").orEmpty()
+                            )
+                        ) ->
+                        tr("بازه DHCP نباید شامل آدرس خود مودم یا آدرس شبکه/پخش باشد")
+                    else -> null
+                }
+                if (error != null) {
+                    status = error
+                    statusError = true
+                } else {
+                    confirmSave = true
+                }
+            },
             enabled = !busy,
             modifier = Modifier.fillMaxWidth()
         ) { Text(tr("ذخیره‌ی تنظیمات DHCP")) }
@@ -150,31 +272,63 @@ internal fun DhcpCard(client: ModemClient) {
                 scope.launch {
                     val current = raw ?: JSONObject()
                     val extra = JSONObject()
-                        .put("lanIp", current.optString("lanIp"))
-                        .put("netMask", current.optString("netMask"))
+                        .put(
+                            "lanIp",
+                            Validators.normalizeDigits(current.optString("lanIp"))
+                                .trim()
+                        )
+                        .put(
+                            "netMask",
+                            Validators.normalizeDigits(current.optString("netMask"))
+                                .trim()
+                        )
                         .put("dhcpServer", if (dhcpServer) "1" else "0")
                     if (dhcpServer) {
-                        extra.put("main_dns", mainDns)
-                            .put("vice_dns", viceDns)
-                            .put("ipBegin", ipBegin)
-                            .put("ipEnd", ipEnd)
-                            .put("expireTime", expireHours + "h")
-                            .put("ipv6_mode", current.optString("ipv6_mode"))
-                            .put("ipv6_startIp", current.optString("ipv6_startIp"))
-                            .put("ipv6_endIp", current.optString("ipv6_endIp"))
-                            .put("ipv6_main_dns", current.optString("ipv6_main_dns"))
-                            .put("ipv6_vice_dns", current.optString("ipv6_vice_dns"))
+                        extra.put(
+                            "main_dns",
+                            Validators.normalizeDigits(mainDns).trim()
+                        )
+                            .put(
+                                "vice_dns",
+                                Validators.normalizeDigits(viceDns).trim()
+                            )
+                            .put(
+                                "ipBegin",
+                                Validators.normalizeDigits(ipBegin).trim()
+                            )
+                            .put(
+                                "ipEnd",
+                                Validators.normalizeDigits(ipEnd).trim()
+                            )
+                            .put(
+                                "expireTime",
+                                Validators.normalizeDigits(expireHours).trim() +
+                                    "h"
+                            )
+                        // Resent unchanged only when the modem sent
+                        // them; absent ipv6_* fields stay absent.
+                        listOf(
+                            "ipv6_mode", "ipv6_startIp", "ipv6_endIp",
+                            "ipv6_main_dns", "ipv6_vice_dns"
+                        ).forEach { key ->
+                            if (current.has(key)) {
+                                extra.put(key, current.optString(key))
+                            }
+                        }
                     }
                     val result = withContext(Dispatchers.IO) {
                         client.postCmd(3, tr("تنظیمات DHCP"), extra)
                     }
                     busy = false
-                    status = if (result.ok) tr("تنظیمات DHCP ذخیره شد.")
-                    else result.error ?: tr("ذخیره ناموفق بود")
-                    statusError = !result.ok
                     if (result.ok) {
                         delay(3000)
-                        load()
+                        if (load(keepFormOnFailure = true)) {
+                            status = tr("تنظیمات DHCP ذخیره شد.")
+                            statusError = false
+                        }
+                    } else {
+                        status = result.error ?: tr("ذخیره ناموفق بود")
+                        statusError = true
                     }
                 }
             }
@@ -193,55 +347,136 @@ internal fun ReservationCard(client: ModemClient) {
     var busy by remember { mutableStateOf(false) }
     var confirmSave by remember { mutableStateOf(false) }
     var editingIndex by remember { mutableStateOf<Int?>(null) }
+    var addingNew by remember { mutableStateOf(false) }
+    var loadedOk by remember { mutableStateOf(false) }
+    var lanIp by remember { mutableStateOf("") }
+    var lanNetMask by remember { mutableStateOf("") }
+    // "MAC|IP" keys of IP Reservation bindings that had no matching
+    // lease at load time: orphans are kept, never silently deleted.
+    var orphanBindingKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
 
-    suspend fun load() {
+    suspend fun load(): Boolean {
         val lease = withContext(Dispatchers.IO) {
             client.getCmd(115, tr("رزرو IP"))
         }
         val binding = withContext(Dispatchers.IO) {
             client.getCmd(24, tr("اتصال IP و مک"), JSONObject().put("getfun", true))
         }
-        reservations.clear()
-        val datas = lease.json?.optJSONArray("datas")
-        if (datas != null) {
-            for (i in 0 until datas.length()) {
-                val obj = datas.optJSONObject(i) ?: continue
+        // LAN address is only for subnet validation; not part of the
+        // save gate (the panel reads it the same way, cmd 3).
+        val network = withContext(Dispatchers.IO) {
+            client.getCmd(3, tr("تنظیمات DHCP"))
+        }
+        if (network.ok && network.json != null) {
+            lanIp = network.json.optString("lanIp")
+            lanNetMask = network.json.optString("netMask")
+        }
+        val leaseDatas = lease.json?.optJSONArray("datas")
+        val bindingDatas = binding.json?.optJSONArray("datas")
+        // A non-object entry must block saving, never be silently dropped.
+        val hasNonObject = listOfNotNull(leaseDatas, bindingDatas).any { datas ->
+            (0 until datas.length()).any { datas.optJSONObject(it) == null }
+        }
+        // cmd 24 AND cmd 115 must both succeed before any save: saving
+        // after a failed load would wipe reservations/bindings.
+        loadedOk = lease.ok && binding.ok &&
+            leaseDatas != null && bindingDatas != null && !hasNonObject
+        if (loadedOk && leaseDatas != null && bindingDatas != null) {
+            reservations.clear()
+            for (i in 0 until leaseDatas.length()) {
+                val obj = leaseDatas.optJSONObject(i) ?: continue
                 reservations.add(
-                    Reservation(obj.optString("ip"), obj.optString("mac"))
+                    Reservation(
+                        obj.optString("ip"), obj.optString("mac"),
+                        raw = JSONObject(obj.toString())
+                    )
                 )
             }
+            ipBand = bindingDatas
+            val leaseKeys = reservations.map {
+                Validators.normalizeMac(it.mac) + "|" +
+                    Validators.normalizeDigits(it.ip).trim()
+            }.toSet()
+            val orphans = mutableSetOf<String>()
+            for (i in 0 until bindingDatas.length()) {
+                val obj = bindingDatas.optJSONObject(i) ?: continue
+                if (obj.optString("remark") == "IP Reservation") {
+                    val key = Validators.normalizeMac(obj.optString("mac")) +
+                        "|" + Validators.normalizeDigits(obj.optString("ip"))
+                            .trim()
+                    if (key !in leaseKeys) orphans.add(key)
+                }
+            }
+            orphanBindingKeys = orphans
+            status = null
+            statusError = false
         }
-        ipBand = binding.json?.optJSONArray("datas") ?: JSONArray()
         loaded = true
-        if (!lease.ok) {
-            status = lease.error ?: tr("خواندن رزروها ناموفق بود")
+        if (!loadedOk) {
+            status = when {
+                hasNonObject ->
+                    tr("فهرست رزرو یا اتصال IP و مک مورد نامعتبر دارد؛ ذخیره غیرفعال است")
+                else -> lease.error ?: binding.error
+                    ?: tr("خواندن رزروها ناموفق بود")
+            }
             statusError = true
         }
+        return loadedOk
     }
 
     LaunchedEffect(Unit) { load() }
 
-    fun syncBinding() {
-        // Keep unrelated IP-MAC binding rules; refresh reservation entries.
+    /**
+     * Builds the cmd 24 payload on a copy; local state ([ipBand],
+     * [reservations]) is never mutated before the modem confirms.
+     * Unrelated bindings and orphan IP Reservation bindings are kept.
+     */
+    fun buildBindingDatas(): JSONArray {
         val kept = JSONArray()
+        val keptKeys = mutableSetOf<String>()
         for (i in 0 until ipBand.length()) {
             val obj = ipBand.optJSONObject(i) ?: continue
-            if (obj.optString("remark") != "IP Reservation") {
-                kept.put(obj)
+            val key = Validators.normalizeMac(obj.optString("mac")) + "|" +
+                Validators.normalizeDigits(obj.optString("ip")).trim()
+            if (obj.optString("remark") != "IP Reservation" ||
+                key in orphanBindingKeys
+            ) {
+                kept.put(JSONObject(obj.toString()))
+                keptKeys.add(key)
             }
         }
         reservations.forEach { reservation ->
+            val mac = Validators.normalizeMac(reservation.mac)
+            val ip = Validators.normalizeDigits(reservation.ip).trim()
+            if ((mac + "|" + ip) in keptKeys) return@forEach
+            // Reuse the modem's original binding object (unknown fields
+            // preserved) when this reservation already had one.
+            var original: JSONObject? = null
+            for (i in 0 until ipBand.length()) {
+                val obj = ipBand.optJSONObject(i) ?: continue
+                if (obj.optString("remark") == "IP Reservation" &&
+                    Validators.normalizeMac(obj.optString("mac")) == mac
+                ) {
+                    original = JSONObject(obj.toString())
+                    break
+                }
+            }
             kept.put(
-                JSONObject()
-                    .put("remark", "IP Reservation")
-                    .put("ip", reservation.ip)
-                    .put("enableRule", true)
-                    .put("ippro", "IPV4")
-                    .put("mac", reservation.mac)
-                    .put("flag", "1")
+                Validators.mergedJson(
+                    original,
+                    JSONObject()
+                        .put("remark", "IP Reservation")
+                        .put("ip", ip)
+                        .put("enableRule", true)
+                        .put("ippro", "IPV4")
+                        .put("mac", mac)
+                        // flag:"1" is part of the panel's own reservation
+                        // binding shape (staticIp.js), so it stays.
+                        .put("flag", "1")
+                )
             )
         }
-        ipBand = kept
+        return kept
     }
 
     SectionCard(tr("رزرو IP ثابت (مثلاً برای PS5)")) {
@@ -250,7 +485,11 @@ internal fun ReservationCard(client: ModemClient) {
             Text(tr("در حال خواندن از مودم…"), color = Muted)
             return@SectionCard
         }
-        if (reservations.isEmpty()) {
+        if (!loadedOk) {
+            OutlinedButton(onClick = { scope.launch { load() } }) {
+                Text(tr("تلاش دوباره"))
+            }
+        } else if (reservations.isEmpty()) {
             Text(tr("رزروی ثبت نشده است."), color = Muted)
         }
         reservations.forEachIndexed { index, reservation ->
@@ -264,21 +503,85 @@ internal fun ReservationCard(client: ModemClient) {
                     Text(reservation.ip, fontWeight = FontWeight.Bold)
                     Text(reservation.mac, color = Muted, fontSize = 13.sp)
                 }
-                TextButton(onClick = { editingIndex = index }) { Text(tr("ویرایش")) }
-                TextButton(onClick = { reservations.removeAt(index) }) {
+                TextButton(
+                    onClick = { editingIndex = index },
+                    enabled = loadedOk && !busy
+                ) { Text(tr("ویرایش")) }
+                TextButton(
+                    onClick = { reservations.removeAt(index) },
+                    enabled = loadedOk && !busy
+                ) {
                     Text(tr("حذف"), color = Color(0xFFFCA5A5))
                 }
             }
         }
         Spacer(Modifier.height(8.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = {
-                reservations.add(Reservation("", ""))
-                editingIndex = reservations.lastIndex
-            }) { Text(tr("افزودن رزرو")) }
+            OutlinedButton(
+                onClick = { addingNew = true },
+                enabled = loadedOk && !busy && reservations.size < 32
+            ) { Text(tr("افزودن رزرو")) }
             Button(
-                onClick = { confirmSave = true },
-                enabled = !busy
+                onClick = {
+                    val invalid = reservations.any { reservation ->
+                        !Validators.isValidIpv4(reservation.ip) ||
+                            !Validators.isValidMac(reservation.mac) ||
+                            isBadMac(reservation.mac)
+                    }
+                    val duplicate = reservations.map {
+                        Validators.normalizeDigits(it.ip).trim()
+                    }.distinct().size != reservations.size ||
+                        reservations.map {
+                            Validators.normalizeMac(it.mac)
+                        }.distinct().size != reservations.size
+                    val outsideLan = reservations.any { reservation ->
+                        ipInLanSubnet(reservation.ip, lanIp, lanNetMask) ==
+                            false ||
+                            Validators.normalizeDigits(reservation.ip)
+                                .trim() == lanIp
+                    }
+                    // Conflict with an unrelated binding rule (same IP or
+                    // MAC) must be resolved by the user, not overwritten.
+                    val unrelated = (0 until ipBand.length()).mapNotNull {
+                        ipBand.optJSONObject(it)
+                    }.filter { it.optString("remark") != "IP Reservation" }
+                    val conflict = reservations.any { reservation ->
+                        unrelated.any { rule ->
+                            Validators.normalizeDigits(rule.optString("ip"))
+                                .trim() ==
+                                Validators.normalizeDigits(reservation.ip)
+                                    .trim() ||
+                                Validators.normalizeMac(
+                                    rule.optString("mac")
+                                ) == Validators.normalizeMac(reservation.mac)
+                        }
+                    }
+                    when {
+                        invalid -> {
+                            status = tr("همه‌ی رزروها باید IP و مک‌آدرس معتبر داشته باشند")
+                            statusError = true
+                        }
+                        duplicate -> {
+                            status = tr("IP یا مک‌آدرس تکراری در رزروها هست")
+                            statusError = true
+                        }
+                        reservations.size > 32 ||
+                            buildBindingDatas().length() > 32 -> {
+                            status = tr("تعداد رزروها یا اتصال‌های IP و مک از سقف ۳۲ بیشتر است")
+                            statusError = true
+                        }
+                        outsideLan -> {
+                            status = tr("IP رزروشده باید داخل زیرشبکه‌ی LAN و غیر از آدرس خود مودم باشد")
+                            statusError = true
+                        }
+                        conflict -> {
+                            status = tr("IP یا مک‌آدرس رزرو با یک قانون اتصال IP و مک دیگر تداخل دارد")
+                            statusError = true
+                        }
+                        else -> confirmSave = true
+                    }
+                },
+                enabled = !busy && loadedOk
             ) { Text(tr("ذخیره‌ی رزروها")) }
         }
         Text(
@@ -292,6 +595,7 @@ internal fun ReservationCard(client: ModemClient) {
         if (index in reservations.indices) {
             ReservationEditDialog(
                 reservation = reservations[index],
+                lanIp = lanIp, lanNetMask = lanNetMask,
                 onDismiss = { editingIndex = null },
                 onSave = { edited ->
                     reservations[index] = edited
@@ -299,6 +603,19 @@ internal fun ReservationCard(client: ModemClient) {
                 }
             )
         }
+    }
+
+    if (addingNew) {
+        // Draft only joins the list on confirm; cancel leaves no empty row.
+        ReservationEditDialog(
+            reservation = Reservation("", ""),
+            lanIp = lanIp, lanNetMask = lanNetMask,
+            onDismiss = { addingNew = false },
+            onSave = { edited ->
+                reservations.add(edited)
+                addingNew = false
+            }
+        )
     }
 
     if (confirmSave) {
@@ -311,42 +628,81 @@ internal fun ReservationCard(client: ModemClient) {
                 confirmSave = false
                 busy = true
                 scope.launch {
-                    syncBinding()
+                    val bindingDatas = buildBindingDatas()
                     val datas = JSONArray()
                     reservations.forEach { reservation ->
                         datas.put(
-                            JSONObject()
-                                .put("ip", reservation.ip)
-                                .put("mac", reservation.mac)
+                            Validators.mergedJson(
+                                reservation.raw,
+                                JSONObject()
+                                    .put(
+                                        "ip",
+                                        Validators.normalizeDigits(
+                                            reservation.ip
+                                        ).trim()
+                                    )
+                                    .put(
+                                        "mac",
+                                        Validators.normalizeMac(
+                                            reservation.mac
+                                        )
+                                    )
+                            )
                         )
                     }
-                    val bindingResult = withContext(Dispatchers.IO) {
-                        client.postCmd(
-                            24, tr("اتصال IP و مک"),
-                            JSONObject().put("success", true).put("datas", ipBand)
-                        )
-                    }
-                    val applyResult = withContext(Dispatchers.IO) {
-                        client.postCmd(20, tr("اعمال فیلتر"), JSONObject())
-                    }
+                    // Order: lease (115) first, then binding (24), then
+                    // apply-filter (20); stop at the first failed stage
+                    // and report exactly which stage failed.
                     val leaseResult = withContext(Dispatchers.IO) {
                         client.postCmd(
                             115, tr("رزرو IP"),
                             JSONObject().put("success", true).put("datas", datas)
                         )
                     }
-                    busy = false
-                    val ok = bindingResult.ok && applyResult.ok && leaseResult.ok
-                    status = if (ok) {
-                        tr("رزروها ذخیره شد؛ چند ثانیه طول می‌کشد تا مودم اعمال کند.")
+                    val bindingResult = if (leaseResult.ok) {
+                        withContext(Dispatchers.IO) {
+                            client.postCmd(
+                                24, tr("اتصال IP و مک"),
+                                JSONObject().put("success", true)
+                                    .put("datas", bindingDatas)
+                            )
+                        }
                     } else {
-                        leaseResult.error ?: bindingResult.error
-                        ?: tr("ذخیره‌ی رزرو ناموفق بود")
+                        null
                     }
-                    statusError = !ok
+                    val applyResult = if (bindingResult?.ok == true) {
+                        withContext(Dispatchers.IO) {
+                            client.postCmd(20, tr("اعمال فیلتر"), JSONObject())
+                        }
+                    } else {
+                        null
+                    }
+                    busy = false
+                    val ok = leaseResult.ok && bindingResult?.ok == true &&
+                        applyResult?.ok == true
+                    val stageError = when {
+                        ok -> null
+                        !leaseResult.ok -> leaseResult.error
+                            ?: tr("ذخیره‌ی رزرو IP (مرحله‌ی اول) ناموفق بود؛ چیزی اعمال نشد")
+                        bindingResult?.ok != true -> bindingResult?.error
+                            ?: tr("رزرو ذخیره شد ولی اتصال IP و مک (مرحله‌ی دوم) ناموفق بود؛ فهرست دوباره خوانده شد")
+                        else -> applyResult?.error
+                            ?: tr("رزرو و اتصال ذخیره شد ولی اعمال فیلتر (مرحله‌ی سوم) ناموفق بود؛ فهرست دوباره خوانده شد")
+                    }
                     if (ok) {
                         delay(5000)
                         load()
+                        status = tr("رزروها ذخیره شد؛ چند ثانیه طول می‌کشد تا مودم اعمال کند.")
+                        statusError = false
+                    } else if (leaseResult.ok) {
+                        // Partial success: reload so the list shows the
+                        // modem's real state, then keep the stage error.
+                        load()
+                        status = stageError
+                        statusError = true
+                    } else {
+                        status = stageError
+                        statusError = true
                     }
                 }
             }
@@ -357,11 +713,14 @@ internal fun ReservationCard(client: ModemClient) {
 @Composable
 private fun ReservationEditDialog(
     reservation: Reservation,
+    lanIp: String = "",
+    lanNetMask: String = "",
     onDismiss: () -> Unit,
     onSave: (Reservation) -> Unit
 ) {
     var ip by remember { mutableStateOf(reservation.ip) }
     var mac by remember { mutableStateOf(reservation.mac) }
+    var error by remember { mutableStateOf<String?>(null) }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(tr("رزرو IP")) },
@@ -378,10 +737,30 @@ private fun ReservationEditDialog(
                     label = { Text(tr("مک‌آدرس، مثل AA:BB:CC:DD:EE:FF")) },
                     singleLine = true
                 )
+                error?.let {
+                    Spacer(Modifier.height(8.dp))
+                    Text(it, color = Color(0xFFFCA5A5), fontSize = 13.sp)
+                }
             }
         },
         confirmButton = {
-            Button(onClick = { onSave(Reservation(ip, mac)) }) {
+            Button(onClick = {
+                when {
+                    !Validators.isValidIpv4(ip) ->
+                        error = tr("IP ثابت معتبر نیست")
+                    !Validators.isValidMac(mac) || isBadMac(mac) ->
+                        error = tr("مک‌آدرس معتبر نیست")
+                    ipInLanSubnet(ip, lanIp, lanNetMask) == false ||
+                        Validators.normalizeDigits(ip).trim() == lanIp ->
+                        error = tr("IP رزروشده باید داخل زیرشبکه‌ی LAN و غیر از آدرس خود مودم باشد")
+                    else -> onSave(
+                        reservation.copy(
+                            ip = Validators.normalizeDigits(ip).trim(),
+                            mac = Validators.normalizeMac(mac)
+                        )
+                    )
+                }
+            }) {
                 Text(tr("ثبت در لیست"))
             }
         },
@@ -401,19 +780,36 @@ internal fun FirewallSwitchCard(client: ModemClient) {
     var statusError by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var confirmSave by remember { mutableStateOf(false) }
+    var loadFailed by remember { mutableStateOf(false) }
 
-    suspend fun load() {
+    suspend fun load(keepFormOnFailure: Boolean = false): Boolean {
         val result = withContext(Dispatchers.IO) {
             client.getCmd(367, tr("فایروال"), JSONObject().put("success", true))
         }
         val json = result.json
-        if (json != null && json.has("fw_switch")) {
+        // Gate on both payload fields; a missing level must not be
+        // written back as the "low" default.
+        if (result.ok && json != null &&
+            json.optString("fw_switch") in listOf("0", "1") &&
+            json.optString("level") in listOf("low", "medium", "high")
+        ) {
             fwSwitch = json.optString("fw_switch") == "1"
-            level = json.optString("level", "low").ifEmpty { "low" }
+            level = json.optString("level")
             loaded = true
+            loadFailed = false
+            status = null
+            statusError = false
+            return true
+        } else if (keepFormOnFailure && loaded) {
+            status = tr("ذخیره انجام شد ولی خواندن دوباره ناموفق بود؛ فرم با مقادیر فعلی نگه داشته شد.")
+            statusError = true
+            return false
         } else {
+            loaded = false
+            loadFailed = true
             status = result.error ?: tr("خواندن فایروال ناموفق بود")
             statusError = true
+            return false
         }
     }
 
@@ -422,12 +818,21 @@ internal fun FirewallSwitchCard(client: ModemClient) {
     SectionCard(tr("فایروال مودم")) {
         StatusLine(status, statusError)
         if (!loaded) {
-            Text(tr("در حال خواندن از مودم…"), color = Muted)
+            if (loadFailed) {
+                OutlinedButton(onClick = { scope.launch { load() } }) {
+                    Text(tr("تلاش دوباره"))
+                }
+            } else {
+                Text(tr("در حال خواندن از مودم…"), color = Muted)
+            }
             return@SectionCard
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(tr("فایروال روشن باشد"), modifier = Modifier.weight(1f))
-            Switch(checked = fwSwitch, onCheckedChange = { fwSwitch = it })
+            Switch(
+                checked = fwSwitch, onCheckedChange = { fwSwitch = it },
+                enabled = !busy
+            )
         }
         Spacer(Modifier.height(8.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -436,6 +841,7 @@ internal fun FirewallSwitchCard(client: ModemClient) {
                     FilterChip(
                         selected = level == value,
                         onClick = { level = value },
+                        enabled = !busy,
                         label = { Text(tr("سطح %s").format(tr(label))) }
                     )
                 }
@@ -447,8 +853,7 @@ internal fun FirewallSwitchCard(client: ModemClient) {
             modifier = Modifier.fillMaxWidth()
         ) { Text(tr("ذخیره‌ی فایروال")) }
         Text(
-            tr("پورت‌فوروارد، DMZ و UPnP در نسخه بعدی می‌آید؛ فایل‌های آن بخش ") +
-                tr("پنل در capture قبلی جا مانده و ابزار گرفتنشان را هم آماده کرده‌ام."),
+            tr("پورت‌فوروارد، DMZ و UPnP در بخش فایروال همین اپ در دسترس‌اند."),
             color = Muted, fontSize = 13.sp
         )
     }
@@ -473,10 +878,15 @@ internal fun FirewallSwitchCard(client: ModemClient) {
                         )
                     }
                     busy = false
-                    status = if (result.ok) tr("فایروال ذخیره شد.")
-                    else result.error ?: tr("ذخیره ناموفق بود")
-                    statusError = !result.ok
-                    if (result.ok) load()
+                    if (result.ok) {
+                        if (load(keepFormOnFailure = true)) {
+                            status = tr("فایروال ذخیره شد.")
+                            statusError = false
+                        }
+                    } else {
+                        status = result.error ?: tr("ذخیره ناموفق بود")
+                        statusError = true
+                    }
                 }
             }
         )

@@ -2,12 +2,13 @@ package com.abadanvpn.x28manager
 
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -15,6 +16,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -26,10 +28,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -42,7 +49,13 @@ internal data class FField(
     val type: FType = FType.TEXT,
     val options: List<Pair<String, String>> = emptyList(),
     val invert: Boolean = false,
-    val defaultValue: String = ""
+    val defaultValue: String = "",
+    /**
+     * Send as a JSON number (Int/Long) when the value parses, for the few
+     * panel fields that use v-model.number. Default keeps strings, which
+     * is what most panel pages send.
+     */
+    val numeric: Boolean = false
 )
 
 internal data class FormSpec(
@@ -52,38 +65,90 @@ internal data class FormSpec(
     val getExtra: JSONObject? = null,
     val postExtra: JSONObject? = null,
     val note: String? = null,
-    val loadCmd: Int? = null
+    val loadCmd: Int? = null,
+    /**
+     * Key of a SWITCH field: while it is off, only that switch (plus
+     * [postExtra]) is posted and every other field is omitted, matching
+     * panel pages that send just `{switch:"0"}` when turning a feature off.
+     */
+    val omitWhenSwitchOff: String? = null,
+    /** Wait this long after a successful save before reloading values. */
+    val reloadDelayMs: Long = 0,
+    /**
+     * Optional validation over the current values; return a Persian error
+     * message to block saving, or null when the values are acceptable.
+     */
+    val validator: ((Map<String, String>) -> String?)? = null
 )
+
+/**
+ * A form load only counts when the response actually carries the form's
+ * fields; an ok-but-empty/error-shaped payload must not enable saving
+ * defaults over the modem's real configuration.
+ */
+internal fun formPayloadOk(spec: FormSpec, json: JSONObject?): Boolean =
+    json != null && !ModemClient.hasErrorIndicators(json) &&
+        // Every writable field must be present: a partial payload would
+        // enable saving defaults over the fields the modem omitted.
+        // Missing fields keep saving disabled; the retry button remains.
+        spec.fields.filter { it.type != FType.READONLY }
+            .all { json.has(it.key) }
 
 @Composable
 internal fun GenericFormCard(client: ModemClient, spec: FormSpec) {
     val scope = rememberCoroutineScope()
-    val values = remember(spec.title) { mutableStateMapOf<String, String>() }
-    var loaded by remember(spec.title) { mutableStateOf(false) }
-    var status by remember(spec.title) { mutableStateOf<String?>(null) }
-    var statusError by remember(spec.title) { mutableStateOf(false) }
-    var busy by remember(spec.title) { mutableStateOf(false) }
-    var confirm by remember(spec.title) { mutableStateOf(false) }
+    // Key state by cmd+getExtra too: a different form reusing the same
+    // title must reload instead of showing the previous form's values.
+    val formKey = listOf(
+        spec.cmd, spec.loadCmd, spec.getExtra?.toString(), spec.fields.map { it.key }
+    )
+    val values = remember(formKey) { mutableStateMapOf<String, String>() }
+    var loaded by remember(formKey) { mutableStateOf(false) }
+    // Saving is only allowed after a successful load, so defaults/empty
+    // fields can never overwrite the modem's real configuration.
+    var loadedOk by remember(formKey) { mutableStateOf(false) }
+    var status by remember(formKey) { mutableStateOf<String?>(null) }
+    var statusError by remember(formKey) { mutableStateOf(false) }
+    var busy by remember(formKey) { mutableStateOf(false) }
+    var confirm by remember(formKey) { mutableStateOf(false) }
+    var visiblePasswords by remember(formKey) {
+        mutableStateOf<Set<String>>(emptySet())
+    }
 
-    suspend fun load() {
-        val result = withContext(Dispatchers.IO) {
-            client.getCmd(spec.loadCmd ?: spec.cmd, spec.title, spec.getExtra)
-        }
-        val json = result.json
-        spec.fields.forEach { field ->
-            var v = json?.optString(field.key).orEmpty()
-            if (v == "null") v = ""
-            if (v.isEmpty()) v = field.defaultValue
-            values[field.key] = v
-        }
-        loaded = true
-        if (!result.ok) {
-            status = result.error
-            statusError = true
+    suspend fun load(keepStatus: Boolean = false) {
+        busy = true
+        try {
+            val result = withContext(Dispatchers.IO) {
+                client.getCmd(spec.loadCmd ?: spec.cmd, spec.title, spec.getExtra)
+            }
+            if (result.ok && formPayloadOk(spec, result.json)) {
+                val json = result.json
+                spec.fields.forEach { field ->
+                    var v = json?.optString(field.key).orEmpty()
+                    if (v == "null") v = ""
+                    if (v.isEmpty()) v = field.defaultValue
+                    values[field.key] = v
+                }
+                loadedOk = true
+                if (!keepStatus) {
+                    status = null
+                    statusError = false
+                }
+            } else {
+                loadedOk = false
+                status = result.error
+                    ?: tr("خواندن از مودم ناموفق بود؛ ذخیره غیرفعال است.")
+                statusError = true
+            }
+            loaded = true
+        } finally {
+            busy = false
         }
     }
 
-    LaunchedEffect(spec.title) { load() }
+    LaunchedEffect(formKey) { load() }
+
+    val fieldsEnabled = loadedOk && !busy
 
     SectionCard(spec.title) {
         StatusLine(status, statusError)
@@ -101,10 +166,14 @@ internal fun GenericFormCard(client: ModemClient, spec: FormSpec) {
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(tr(field.label), modifier = Modifier.weight(1f))
-                        Switch(checked = on, onCheckedChange = { checked ->
-                            val raw = checked != field.invert
-                            values[field.key] = if (raw) "1" else "0"
-                        })
+                        Switch(
+                            checked = on,
+                            enabled = fieldsEnabled,
+                            onCheckedChange = { checked ->
+                                val raw = checked != field.invert
+                                values[field.key] = if (raw) "1" else "0"
+                            }
+                        )
                     }
                 }
                 FType.CHOICE -> {
@@ -116,6 +185,7 @@ internal fun GenericFormCard(client: ModemClient, spec: FormSpec) {
                         field.options.forEach { (optValue, optLabel) ->
                             FilterChip(
                                 selected = value == optValue,
+                                enabled = fieldsEnabled,
                                 onClick = { values[field.key] = optValue },
                                 label = { Text(tr(optLabel)) },
                                 colors = FilterChipDefaults.filterChipColors(
@@ -133,9 +203,44 @@ internal fun GenericFormCard(client: ModemClient, spec: FormSpec) {
                     onValueChange = { values[field.key] = it },
                     label = { Text(tr(field.label)) },
                     singleLine = true,
-                    visualTransformation = if (field.type == FType.PASSWORD)
-                        PasswordVisualTransformation() else
-                        androidx.compose.ui.text.input.VisualTransformation.None,
+                    enabled = fieldsEnabled,
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = when (field.type) {
+                            FType.NUMBER -> KeyboardType.Number
+                            FType.PASSWORD -> KeyboardType.Password
+                            else -> KeyboardType.Text
+                        }
+                    ),
+                    visualTransformation =
+                        if (field.type == FType.PASSWORD &&
+                            field.key !in visiblePasswords
+                        ) {
+                            PasswordVisualTransformation()
+                        } else {
+                            VisualTransformation.None
+                        },
+                    trailingIcon = if (field.type == FType.PASSWORD) {
+                        {
+                            TextButton(onClick = {
+                                visiblePasswords =
+                                    if (field.key in visiblePasswords) {
+                                        visiblePasswords - field.key
+                                    } else {
+                                        visiblePasswords + field.key
+                                    }
+                            }) {
+                                Text(
+                                    if (field.key in visiblePasswords) {
+                                        tr("پنهان")
+                                    } else {
+                                        tr("نمایش")
+                                    }
+                                )
+                            }
+                        }
+                    } else {
+                        null
+                    },
                     modifier = Modifier.fillMaxWidth()
                 )
             }
@@ -146,7 +251,18 @@ internal fun GenericFormCard(client: ModemClient, spec: FormSpec) {
             Spacer(Modifier.height(6.dp))
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = { confirm = true }, enabled = !busy) {
+            Button(
+                onClick = {
+                    val problem = spec.validator?.invoke(values.toMap())
+                    if (problem != null) {
+                        status = problem
+                        statusError = true
+                    } else {
+                        confirm = true
+                    }
+                },
+                enabled = loadedOk && !busy
+            ) {
                 Text(tr("ذخیره"))
             }
             OutlinedButton(onClick = { scope.launch { load() } }, enabled = !busy) {
@@ -157,34 +273,82 @@ internal fun GenericFormCard(client: ModemClient, spec: FormSpec) {
 
     if (confirm) {
         ConfirmDialog(
-            title = tr("ذخیره‌ی %s؟").format(tr(spec.title)),
+            title = tr("ذخیره‌ی %s").format(tr(spec.title)) + tr("؟"),
             text = tr("این تنظیمات روی مودم اعمال می‌شود."),
             onDismiss = { confirm = false },
             onConfirm = {
                 confirm = false
+                val problem = spec.validator?.invoke(values.toMap())
+                if (problem != null) {
+                    status = problem
+                    statusError = true
+                    return@ConfirmDialog
+                }
                 busy = true
                 scope.launch {
-                    val payload = JSONObject()
-                    spec.postExtra?.let { extra ->
-                        val keys = extra.keys()
-                        while (keys.hasNext()) {
-                            val k = keys.next()
-                            payload.put(k, extra.get(k))
+                    try {
+                        val payload = JSONObject()
+                        spec.postExtra?.let { extra ->
+                            val keys = extra.keys()
+                            while (keys.hasNext()) {
+                                val k = keys.next()
+                                payload.put(k, extra.get(k))
+                            }
                         }
-                    }
-                    spec.fields.forEach { field ->
-                        if (field.type != FType.READONLY) {
-                            payload.put(field.key, values[field.key].orEmpty().trim())
+                        val omitKey = spec.omitWhenSwitchOff
+                        val omitOthers = omitKey != null && run {
+                            val switchField = spec.fields.firstOrNull { it.key == omitKey }
+                            val raw = values[omitKey].orEmpty()
+                            val on = (raw == "1" || raw == "true") !=
+                                (switchField?.invert ?: false)
+                            !on
                         }
+                        spec.fields.forEach { field ->
+                            if (field.type == FType.READONLY) return@forEach
+                            if (omitOthers && field.key != omitKey) return@forEach
+                            // Passwords are never trimmed: spaces may be
+                            // part of the real password.
+                            val raw = values[field.key].orEmpty()
+                            val text = when {
+                                field.type == FType.PASSWORD -> raw
+                                field.type == FType.NUMBER || field.numeric ->
+                                    Validators.normalizeDigits(raw).trim()
+                                else -> raw.trim()
+                            }
+                            // An untouched/empty switch means off, never "".
+                            val effectiveText =
+                                if (field.type == FType.SWITCH && text.isEmpty()) {
+                                    "0"
+                                } else {
+                                    text
+                                }
+                            val number = if (field.numeric) {
+                                text.toIntOrNull() ?: text.toLongOrNull()
+                            } else {
+                                null
+                            }
+                            if (number != null) {
+                                payload.put(field.key, number)
+                            } else {
+                                payload.put(field.key, effectiveText)
+                            }
+                        }
+                        val result = withContext(Dispatchers.IO) {
+                            client.postCmd(spec.cmd, spec.title, payload)
+                        }
+                        status = when {
+                            result.ok -> result.notice ?: tr("ذخیره شد.")
+                            else -> result.error ?: tr("ذخیره ناموفق بود")
+                        }
+                        statusError = !result.ok
+                        if (result.ok) {
+                            if (spec.reloadDelayMs > 0) delay(spec.reloadDelayMs)
+                            busy = false
+                            load(keepStatus = true)
+                        }
+                    } finally {
+                        busy = false
                     }
-                    val result = withContext(Dispatchers.IO) {
-                        client.postCmd(spec.cmd, spec.title, payload)
-                    }
-                    busy = false
-                    status = if (result.ok) tr("ذخیره شد.")
-                    else result.error ?: tr("ذخیره ناموفق بود")
-                    statusError = !result.ok
-                    if (result.ok) load()
                 }
             }
         )
@@ -199,20 +363,51 @@ internal fun InfoCard(
     getExtra: JSONObject? = null,
     note: String? = null
 ) {
-    var result by remember(title) { mutableStateOf<CmdResult?>(null) }
-    LaunchedEffect(title) {
-        result = withContext(Dispatchers.IO) { client.getCmd(cmd, title, getExtra) }
+    val infoKey = listOf(cmd, title, getExtra?.toString())
+    var result by remember(infoKey) { mutableStateOf<CmdResult?>(null) }
+    var reloadTick by remember(infoKey) { mutableStateOf(0) }
+    LaunchedEffect(infoKey, reloadTick) {
+        result = withContext(Dispatchers.IO) {
+            if (cmd in ModemClient.RAW_TEXT_COMMANDS) {
+                client.getRawCmd(cmd, title, getExtra)
+            } else {
+                client.getCmd(cmd, title, getExtra)
+            }
+        }
     }
     SectionCard(title) {
         val r = result
-        if (r == null) {
-            Text(tr("در حال خواندن از مودم…"), color = Muted)
-        } else if (!r.ok && r.json == null) {
-            StatusLine(r.error, true)
-        } else {
-            GenericJson(r.json)
+        when {
+            r == null -> Text(tr("در حال خواندن از مودم…"), color = Muted)
+            !r.ok && r.rawText == null && r.json == null -> StatusLine(r.error, true)
+            r.rawText != null -> {
+                if (!r.ok) StatusLine(r.error, true)
+                if (r.rawText.isBlank()) {
+                    Text(tr("اطلاعاتی نیست."), color = Muted, fontSize = 13.sp)
+                } else {
+                    SelectionContainer {
+                        Text(
+                            r.rawText,
+                            color = Color.White,
+                            fontSize = 12.sp,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    }
+                }
+            }
+            else -> {
+                if (!r.ok) StatusLine(r.error, true)
+                GenericJson(r.json)
+            }
         }
         if (note != null) Text(tr(note), color = Muted, fontSize = 13.sp)
+        if (result?.ok == false) {
+            Spacer(Modifier.height(6.dp))
+            OutlinedButton(onClick = {
+                result = null
+                reloadTick++
+            }) { Text(tr("تلاش دوباره")) }
+        }
     }
 }
 
@@ -237,7 +432,7 @@ internal fun ActionCard(
     }
     if (confirm) {
         ConfirmDialog(
-            title = tr(buttonLabel) + "؟",
+            title = tr(buttonLabel) + tr("؟"),
             text = if (danger) tr("این کار ممکن است اتصال را قطع کند؛ مطمئنی؟")
             else tr("انجام شود؟"),
             onDismiss = { confirm = false },
@@ -245,10 +440,19 @@ internal fun ActionCard(
                 confirm = false
                 busy = true
                 scope.launch {
-                    val (ok, message) = action()
-                    busy = false
-                    status = message
-                    statusError = !ok
+                    try {
+                        val (ok, message) = action()
+                        status = message
+                        statusError = !ok
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        status = (e as? ModemException)?.message
+                            ?: tr("انجام نشد؛ دوباره تلاش کن.")
+                        statusError = true
+                    } finally {
+                        busy = false
+                    }
                 }
             }
         )

@@ -1,6 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- The modem panel on the home LAN is plain HTTP (192.168.70.1).
-     Cleartext is allowed only so the app can talk to that local panel. -->
+<!-- The modem panel on the home LAN is plain HTTP (e.g. 192.168.70.1).
+     Android's network security config cannot express private IP ranges
+     (domain-config matches hostnames / single IPs only, and users may run
+     the panel on any LAN address), so cleartext cannot be narrowed here
+     without breaking other LAN setups. The restriction is enforced in
+     code instead: ModemClient.isPrivateIp() rejects every non-RFC1918
+     address at login, so the panel password is only ever sent over
+     cleartext to a private address on the home network. -->
 <network-security-config>
     <base-config cleartextTrafficPermitted="true" />
 </network-security-config>

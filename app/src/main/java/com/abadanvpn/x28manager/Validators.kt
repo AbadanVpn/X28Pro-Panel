@@ -1,0 +1,222 @@
+package com.abadanvpn.x28manager
+
+import org.json.JSONObject
+
+/**
+ * Shared input validators, mirroring the vendor panel's own checks where
+ * known (panel captures). All functions are pure and side-effect free;
+ * UI code turns a `false` into a Persian [tr] error message.
+ */
+internal object Validators {
+
+    /**
+     * Persian/Arabic digits -> ASCII and the Persian decimal separator
+     * (٫) -> '.', so numeric input can be sent as-is. The Persian comma
+     * (،) is deliberately left alone: it can appear in text fields.
+     */
+    fun normalizeDigits(value: String): String = buildString(value.length) {
+        for (c in value) {
+            append(
+                when (c) {
+                    in '\u06F0'..'\u06F9' -> '0' + (c - '\u06F0')
+                    in '\u0660'..'\u0669' -> '0' + (c - '\u0660')
+                    '\u066B' -> '.'
+                    else -> c
+                }
+            )
+        }
+    }
+
+    fun isValidIpv4(value: String): Boolean {
+        val parts = normalizeDigits(value).trim().split(".")
+        if (parts.size != 4) return false
+        return parts.all { part ->
+            part.isNotEmpty() && part.length <= 3 && part.all { it.isDigit() } &&
+                (part.length == 1 || !part.startsWith("0")) &&
+                part.toInt() in 0..255
+        }
+    }
+
+    /** Numeric value of a dotted IPv4 address, or null if invalid. */
+    fun ipv4ToLong(value: String): Long? {
+        if (!isValidIpv4(value)) return null
+        return normalizeDigits(value).trim().split(".")
+            .fold(0L) { acc, part -> (acc shl 8) or part.toLong() }
+    }
+
+    /** Single IPv4 or an inclusive "begin-end" IPv4 range with begin <= end. */
+    fun isValidIpv4OrRange(value: String): Boolean {
+        val text = normalizeDigits(value).trim()
+        if (!text.contains("-")) return isValidIpv4(text)
+        val sides = text.split("-")
+        if (sides.size != 2) return false
+        val begin = ipv4ToLong(sides[0]) ?: return false
+        val end = ipv4ToLong(sides[1]) ?: return false
+        return begin <= end
+    }
+
+    fun isIpRangeOrdered(begin: String, end: String): Boolean {
+        val b = ipv4ToLong(begin) ?: return false
+        val e = ipv4ToLong(end) ?: return false
+        return b <= e
+    }
+
+    /** Accepts AA:BB:CC:DD:EE:FF, AA-BB-… or 12 plain hex digits. */
+    fun isValidMac(value: String): Boolean {
+        val text = normalizeDigits(value).trim()
+        return text.matches(Regex("(?i)[0-9a-f]{2}([:-][0-9a-f]{2}){5}")) ||
+            text.matches(Regex("(?i)[0-9a-f]{12}"))
+    }
+
+    /** Canonical AA:BB:CC:DD:EE:FF form, or the input unchanged if invalid. */
+    fun normalizeMac(value: String): String {
+        if (!isValidMac(value)) return value.trim()
+        val hex = normalizeDigits(value).filter { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' }
+        return hex.uppercase().chunked(2).joinToString(":")
+    }
+
+    fun isValidPort(value: String): Boolean {
+        val port = normalizeDigits(value).trim().toIntOrNull() ?: return false
+        return isValidPort(port)
+    }
+
+    fun isValidPort(port: Int): Boolean = port in 1..65535
+
+    /** Optional port field: empty is allowed, otherwise 1..65535. */
+    fun isValidOptionalPort(value: String): Boolean =
+        normalizeDigits(value).trim().isEmpty() || isValidPort(value)
+
+    /** SSID: non-empty, no ';', at most 32 bytes when UTF-8 encoded. */
+    fun isValidSsid(value: String): Boolean =
+        value.isNotEmpty() && !value.contains(';') &&
+            value.toByteArray(Charsets.UTF_8).size <= 32
+
+    /**
+     * Wi-Fi key: 8..63 characters. Empty is only acceptable on an open
+     * network ([openNetwork] = panel authenticationType "0").
+     */
+    fun isValidWifiKey(value: String, openNetwork: Boolean): Boolean =
+        if (value.isEmpty()) {
+            openNetwork
+        } else {
+            // Panel rule: 8..63 chars and no ';'.
+            value.length in 8..63 && !value.contains(';')
+        }
+
+    /** MTU bounds per APN IP type: IPv4 576..1500, IPv6(-involved) 1280..1500. */
+    fun isValidMtu(value: String, ipType: String): Boolean {
+        val mtu = normalizeDigits(value).trim().toIntOrNull() ?: return false
+        val min = if (ipType.uppercase().contains("V6") ||
+            ipType.uppercase().contains("IPV6")
+        ) 1280 else 576
+        return mtu in min..1500
+    }
+
+    fun mtuRange(ipType: String): IntRange =
+        if (ipType.uppercase().contains("V6")) 1280..1500 else 576..1500
+
+    /**
+     * Comma-separated PCI list: every entry numeric (4G PCI 0..503,
+     * 5G PCI 0..1007; the union bound is used). Empty is allowed here;
+     * callers decide whether at least one list must be non-empty.
+     */
+    fun isValidPciList(value: String): Boolean {
+        val text = normalizeDigits(value).trim()
+        if (text.isEmpty()) return true
+        return text.split(",").all { entry ->
+            val pci = entry.trim().toIntOrNull()
+            pci != null && pci in 0..1007
+        }
+    }
+
+    fun normalizePciList(value: String): String =
+        normalizeDigits(value).split(",").map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .joinToString(",") { entry ->
+                // Strip a leading '+' and leading zeros ("+0123" -> "123");
+                // invalid entries pass through for the validator to reject.
+                entry.removePrefix("+").toIntOrNull()?.toString() ?: entry
+            }
+
+    /** Canonical port text: "+080" -> "80"; invalid input passes through. */
+    fun normalizePort(value: String): String {
+        val text = normalizeDigits(value).trim()
+        return text.removePrefix("+").toIntOrNull()?.toString() ?: text
+    }
+
+    fun isPositiveInt(value: String, max: Int = Int.MAX_VALUE): Boolean {
+        val number = normalizeDigits(value).trim().toIntOrNull() ?: return false
+        return number in 1..max
+    }
+
+    /** Hostname or IPv4 literal (e.g. a VPN server address); no spaces. */
+    fun isValidHost(value: String): Boolean {
+        val text = value.trim()
+        if (text.isEmpty() || text.any { it.isWhitespace() }) return false
+        if (isValidIpv4(text)) return true
+        if (text.length > 253 || text.startsWith(".") || text.endsWith(".")) {
+            return false
+        }
+        return text.split(".").all { label ->
+            label.isNotEmpty() && label.length <= 63 &&
+                label.all { it.isLetterOrDigit() || it == '-' } &&
+                !label.startsWith("-") && !label.endsWith("-")
+        }
+    }
+
+    /** Domain for URL filters; a leading "*." wildcard is allowed. */
+    fun isValidDomain(value: String): Boolean {
+        val text = value.trim().removePrefix("*.")
+        return text.contains(".") && isValidHost(text) && !isValidIpv4(text)
+    }
+
+    /** "HH:mm" 24-hour clock time. */
+    fun isValidTimeOfDay(value: String): Boolean {
+        val parts = normalizeDigits(value).trim().split(":")
+        if (parts.size != 2) return false
+        val hour = parts[0].toIntOrNull() ?: return false
+        val minute = parts[1].toIntOrNull() ?: return false
+        return parts[0].length in 1..2 && parts[1].length == 2 &&
+            hour in 0..23 && minute in 0..59
+    }
+
+    /** Comma-separated weekday numbers 0..6 (0 = Sunday, panel convention). */
+    fun isValidScheduleDays(value: String): Boolean {
+        val text = normalizeDigits(value).trim()
+        if (text.isEmpty()) return false
+        val days = text.split(",").map { it.trim().toIntOrNull() }
+        return days.all { it != null && it in 0..6 } &&
+            days.distinct().size == days.size
+    }
+
+    /**
+     * Panel login password rule (jquery.validate `login_password` in the
+     * panel capture): 8..63 chars, at least one digit, one letter and one
+     * special character, no spaces, Latin-1 only.
+     */
+    fun isValidPanelPassword(value: String): Boolean {
+        if (value.length !in 8..63) return false
+        if (value.any { it == ' ' || it.code > 0xFF }) return false
+        val hasDigit = value.any { it.isDigit() }
+        val hasLetter = value.any { it.isLetter() }
+        val hasSpecial = value.any {
+            it in "`~!@%#\$^&*()=|{}':;',\\[\\].<>-_/?+"
+        }
+        return hasDigit && hasLetter && hasSpecial
+    }
+
+    /**
+     * Merge [edits] onto a copy of [original] so unknown fields the modem
+     * sent survive a round-trip untouched.
+     */
+    fun mergedJson(original: JSONObject?, edits: JSONObject): JSONObject {
+        val out = if (original != null) JSONObject(original.toString())
+        else JSONObject()
+        val keys = edits.keys()
+        while (keys.hasNext()) {
+            val key = keys.next()
+            out.put(key, edits.get(key))
+        }
+        return out
+    }
+}

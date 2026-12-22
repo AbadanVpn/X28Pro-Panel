@@ -1,0 +1,268 @@
+package com.abadanvpn.x28manager
+
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ModemClientTest {
+
+    private fun json(text: String) = JSONObject(text)
+
+    @Test
+    fun privateIpOnly() {
+        assertTrue(ModemClient.isPrivateIp("192.168.70.1"))
+        assertTrue(ModemClient.isPrivateIp("10.0.0.5"))
+        assertTrue(ModemClient.isPrivateIp("172.16.0.1"))
+        assertTrue(ModemClient.isPrivateIp("172.31.255.254"))
+        assertFalse(ModemClient.isPrivateIp("172.32.0.1"))
+        assertFalse(ModemClient.isPrivateIp("8.8.8.8"))
+        assertFalse(ModemClient.isPrivateIp("100.64.0.1"))
+        assertFalse(ModemClient.isPrivateIp("127.0.0.1"))
+        assertFalse(ModemClient.isPrivateIp("192.168.70.1:8080"))
+        assertFalse(ModemClient.isPrivateIp("modem.local"))
+        assertFalse(ModemClient.isPrivateIp("192.168.070.1"))
+        assertFalse(ModemClient.isPrivateIp("192.168.70.256"))
+        assertFalse(ModemClient.isPrivateIp(""))
+        // Persian/Arabic digits + Persian decimal separator normalize.
+        assertTrue(ModemClient.isPrivateIp("۱۹۲٫۱۶۸٫۷۰٫۱"))
+        assertTrue(ModemClient.isPrivateIp("١٩٢.١٦٨.٧٠.١"))
+        assertFalse(ModemClient.isPrivateIp("۸٫۸٫۸٫۸"))
+    }
+
+    @Test
+    fun sessionExpiryOnlyInTopLevelMessageOrStatus() {
+        assertTrue(ModemClient.isSessionExpired(json("""{"message":"NO_AUTH"}""")))
+        assertTrue(
+            ModemClient.isSessionExpired(json("""{"status":"LOGIN_TIMEOUT"}"""))
+        )
+        // Nested/arbitrary fields (e.g. SMS text) must not log out.
+        assertFalse(
+            ModemClient.isSessionExpired(
+                json("""{"data":{"state":"LOGIN_TIMEOUT"}}""")
+            )
+        )
+        assertFalse(
+            ModemClient.isSessionExpired(
+                json("""{"sms_list":"NO_AUTH","message":"0"}""")
+            )
+        )
+        assertFalse(ModemClient.isSessionExpired(json("""{"message":"0"}""")))
+    }
+
+    @Test
+    fun successVariants() {
+        assertTrue(ModemClient.successCheck(1, json("""{"success":true}"""), true))
+        assertTrue(ModemClient.successCheck(1, json("""{"success":1}"""), true))
+        assertTrue(ModemClient.successCheck(1, json("""{"success":"1"}"""), true))
+        assertFalse(ModemClient.successCheck(1, json("""{"success":false}"""), true))
+        assertFalse(ModemClient.successCheck(1, json("""{"success":0}"""), true))
+        assertFalse(ModemClient.successCheck(1, json("""{"success":"0"}"""), true))
+        assertTrue(ModemClient.successCheck(1, json("""{"message":"0"}"""), true))
+        assertTrue(ModemClient.successCheck(98, json("""{"message":"success"}"""), true))
+        assertTrue(ModemClient.successCheck(226, json("""{"message":""}"""), true))
+        assertFalse(ModemClient.successCheck(106, json("""{"message":"105"}"""), true))
+        assertFalse(
+            ModemClient.successCheck(340, json("""{"message":"function close"}"""), true)
+        )
+    }
+
+    @Test
+    fun failureIndicatorsAlwaysWin() {
+        assertFalse(
+            ModemClient.successCheck(
+                295, json("""{"success":true,"errorCode":"3"}"""), true
+            )
+        )
+        assertTrue(ModemClient.successCheck(295, json("""{"errorCode":"0"}"""), true))
+        assertTrue(ModemClient.successCheck(262, json("""{"sendInfo":"0"}"""), true))
+        assertFalse(ModemClient.successCheck(262, json("""{"sendInfo":"1"}"""), true))
+        assertFalse(
+            ModemClient.successCheck(
+                1, json("""{"success":true,"message":"NO_AUTH"}"""), true
+            )
+        )
+    }
+
+    @Test
+    fun perCommandFlagSemantics() {
+        // flag=="1" pages
+        assertTrue(ModemClient.successCheck(246, json("""{"flag":"1"}"""), true))
+        assertFalse(ModemClient.successCheck(246, json("""{"flag":"0"}"""), true))
+        // flag=="0" pages
+        assertTrue(ModemClient.successCheck(290, json("""{"flag":"0"}"""), true))
+        assertFalse(ModemClient.successCheck(290, json("""{"flag":"1"}"""), true))
+        // eSIM needs flag 1 and isSuccess 0
+        assertTrue(
+            ModemClient.successCheck(249, json("""{"flag":"1","isSuccess":"0"}"""), true)
+        )
+        assertFalse(
+            ModemClient.successCheck(249, json("""{"flag":"1","isSuccess":"2"}"""), true)
+        )
+        // AT command: flag is result text, not a status
+        assertTrue(ModemClient.successCheck(270, json("""{"flag":"OK"}"""), true))
+    }
+
+    @Test
+    fun dataGetToleratesMessageButNotFailure() {
+        assertTrue(
+            ModemClient.successCheck(
+                205, json("""{"message":"LTE","signal_lvl":"4"}"""), false
+            )
+        )
+        assertFalse(
+            ModemClient.successCheck(205, json("""{"success":false}"""), false)
+        )
+        // Rescan is judged by message even though it is a GET.
+        assertTrue(ModemClient.successCheck(288, json("""{"message":"0"}"""), false))
+        assertFalse(ModemClient.successCheck(288, json("""{"message":"7"}"""), false))
+    }
+
+    @Test
+    fun maskingCoversIdentifiersAndText() {
+        val input = JSONObject()
+            .put("ssid", "HomeWifi")
+            .put("hostname", "seyed-phone")
+            .put("device_sn", "SN123456")
+            .put("key", "wifi-password")
+            .put("wan_ipv6_ip", "2001:db8:abcd:12::1")
+            .put("url", "http://admin:secret@192.168.70.1:8080/path?token=abc")
+            .put("note", "client 192.168.70.50 mac AA:BB:CC:DD:EE:FF at 12:34:56")
+            .put("network_type_str", "LTE")
+        val masked = ModemClient.maskedCopy(input) as JSONObject
+        assertEquals("***", masked.getString("ssid"))
+        assertEquals("***", masked.getString("hostname"))
+        assertEquals("***", masked.getString("device_sn"))
+        assertEquals("***", masked.getString("key"))
+        assertEquals("2001:x:x:x:x:x:x:x", masked.getString("wan_ipv6_ip"))
+        val url = masked.getString("url")
+        assertFalse(url.contains("secret"))
+        assertFalse(url.contains("abc"))
+        assertFalse(url.contains("192.168.70.1"))
+        val note = masked.getString("note")
+        assertTrue(note.contains("192.168.x.x"))
+        assertFalse(note.contains("AA:BB"))
+        assertTrue(note.contains("12:34:56"))
+        assertEquals("LTE", masked.getString("network_type_str"))
+    }
+
+    @Test
+    fun successFailAndErrorStringsFail() {
+        assertFalse(ModemClient.successCheck(1, json("""{"success":"fail"}"""), true))
+        assertFalse(ModemClient.successCheck(1, json("""{"success":"error"}"""), true))
+        assertFalse(
+            ModemClient.successCheck(205, json("""{"message":"error"}"""), false)
+        )
+        assertFalse(
+            ModemClient.successCheck(
+                205, json("""{"message":"function close"}"""), false
+            )
+        )
+        // Empty message + no success field on POST stays ok with no
+        // error indicators (unchecked panel pages).
+        assertTrue(ModemClient.successCheck(332, json("""{"message":""}"""), true))
+        assertTrue(ModemClient.successCheck(332, json("""{}"""), true))
+    }
+
+    @Test
+    fun flagCmdMissingFlagDoesNotAutoSucceedOnPost() {
+        assertFalse(ModemClient.successCheck(260, json("""{"message":""}"""), true))
+        assertFalse(ModemClient.successCheck(251, json("""{}"""), true))
+        // GET loads of flag pages carry data, not the flag.
+        assertTrue(
+            ModemClient.successCheck(260, json("""{"greSwitch":"0"}"""), false)
+        )
+        assertTrue(ModemClient.successCheck(260, json("""{"flag":"1"}"""), true))
+    }
+
+    @Test
+    fun persianDigitsNormalize() {
+        assertEquals("1234567890", Validators.normalizeDigits("۱۲۳۴۵۶۷۸۹۰"))
+        assertEquals("123", Validators.normalizeDigits("١٢٣"))
+        assertTrue(Validators.isValidPort("۸۰"))
+        assertTrue(Validators.isValidPciList("۱۲۳,٤٥٦"))
+        assertEquals("123,456", Validators.normalizePciList("۱۲۳,٤٥٦"))
+        assertEquals("192.168.70.1", Validators.normalizeDigits("۱۹۲٫۱۶۸٫۷۰٫۱"))
+        // Persian comma is text punctuation, not a decimal separator.
+        assertEquals("سلام، دنیا", Validators.normalizeDigits("سلام، دنیا"))
+    }
+
+    @Test
+    fun emptyPostNeverSucceedsExceptUnchecked() {
+        // Unknown/checked POST pages: {} is not a success.
+        assertFalse(ModemClient.successCheck(1, json("{}"), true))
+        assertFalse(ModemClient.successCheck(226, json("{}"), true))
+        assertFalse(ModemClient.successCheck(270, json("{}"), true))
+        assertTrue(
+            ModemClient.successCheck(270, json("{\"flag\":\"OK\"}"), true)
+        )
+        // Map-documented unchecked POST pages may succeed on {}.
+        for (cmd in listOf(332, 17, 337, 336, 30)) {
+            assertTrue(
+                "cmd $cmd",
+                ModemClient.successCheck(cmd, json("{}"), true)
+            )
+        }
+        // ...but explicit failure indicators still fail them.
+        assertFalse(
+            ModemClient.successCheck(332, json("{\"success\":false}"), true)
+        )
+        // GET data tolerance is kept; 288 needs its message field.
+        assertTrue(ModemClient.successCheck(205, json("{}"), false))
+        assertFalse(ModemClient.successCheck(288, json("{}"), false))
+    }
+
+    @Test
+    fun maskingCoversCellAndPhone() {
+        val input = JSONObject()
+            .put("username", "admin")
+            .put("cell_id", "12345")
+            .put("enodeb_id", "678")
+            .put("ecgi", "43211-123")
+            .put("ncgi", "43211-456")
+            .put("plmn", "43211")
+            .put("tac", "99")
+            .put("lac", "88")
+            .put("error", "call 09123456789 at 12:34:56")
+        val masked = ModemClient.maskedCopy(input) as JSONObject
+        for (key in listOf(
+            "username", "cell_id", "enodeb_id", "ecgi", "ncgi",
+            "plmn", "tac", "lac"
+        )) {
+            assertEquals(key, "***", masked.getString(key))
+        }
+        val error = masked.getString("error")
+        assertFalse(error.contains("09123456789"))
+        assertTrue(error.contains("12:34:56"))
+    }
+
+    @Test
+    fun validatorsWifiPortPciPassword() {
+        assertFalse(Validators.isValidWifiKey("abcd;1234", false))
+        assertTrue(Validators.isValidWifiKey("abcd1234", false))
+        assertEquals("123,456", Validators.normalizePciList("+0123,0456"))
+        assertEquals("80", Validators.normalizePort("+080"))
+        assertEquals("8080", Validators.normalizePort("۸۰۸۰"))
+        // Panel password specials include - _ / ? +
+        assertTrue(Validators.isValidPanelPassword("Abc123-_"))
+        assertTrue(Validators.isValidPanelPassword("Abc123/?"))
+        assertTrue(Validators.isValidPanelPassword("Abc123++"))
+    }
+
+    @Test
+    fun formPayloadRequiresAllWritableFields() {
+        val spec = FormSpec(
+            title = "t", cmd = 1,
+            fields = listOf(
+                FField("a", "a"),
+                FField("b", "b", FType.SWITCH),
+                FField("ro", "ro", FType.READONLY)
+            )
+        )
+        assertTrue(formPayloadOk(spec, json("{\"a\":\"1\",\"b\":\"0\"}")))
+        assertFalse(formPayloadOk(spec, json("{\"a\":\"1\"}")))
+        assertFalse(formPayloadOk(spec, json("{}")))
+        assertFalse(formPayloadOk(spec, null))
+    }
+}
