@@ -808,16 +808,12 @@ private fun WifiRulesCard(
         val result = withContext(Dispatchers.IO) {
             client.getCmd(cmd, title, JSONObject().put("getfun", true))
         }
-        val datasArray = result.json?.optJSONArray("datas")
-        // A non-object entry must block saving, never be silently
-        // dropped from the list that gets written back.
-        val hasNonObject = datasArray != null &&
-            (0 until datasArray.length()).any {
-                datasArray.optJSONObject(it) == null
-            }
+        // Missing/null datas = empty list; malformed datas blocks saving.
+        val datasArray = ModemClient.datasList(result.json)
+        val hasNonObject = result.ok && datasArray == null
         loadedOk = result.ok && result.json != null &&
             !ModemClient.hasErrorIndicators(result.json) &&
-            datasArray != null && !hasNonObject
+            datasArray != null
         if (loadedOk) {
             if (statusError) {
                 status = null
@@ -1776,16 +1772,18 @@ internal fun WifiMacListCard(client: ModemClient, subcmd: String, title: String)
         // Panel behaviour: a missing datas means close + empty list.
         // A non-object maclist entry blocks saving instead of being
         // silently dropped from the list written back.
-        val macListArray = result.json?.optJSONObject("datas")
-            ?.optJSONArray("maclist")
+        val macDatas = result.json?.optJSONObject("datas")
+        val macListArray = macDatas?.optJSONArray("maclist")
         val hasNonObject = macListArray != null &&
             (0 until macListArray.length()).any {
                 macListArray.optJSONObject(it) == null
             }
-        val macDatas = result.json?.optJSONObject("datas")
-        loadedOk = result.ok && result.json != null && macDatas != null &&
-            macDatas.optString("macfilter") in listOf("close", "allow", "deny") &&
-            macDatas.optJSONArray("maclist") != null &&
+        // Panel: no datas at all = close + empty list. Present datas
+        // must still be well-formed (known mode + maclist array).
+        val datasWellFormed = macDatas == null ||
+            (macDatas.optString("macfilter") in
+                listOf("close", "allow", "deny") && macListArray != null)
+        loadedOk = result.ok && result.json != null && datasWellFormed &&
             !ModemClient.hasErrorIndicators(result.json) && !hasNonObject
         if (loadedOk) {
             val datas = result.json?.optJSONObject("datas")
@@ -4435,14 +4433,12 @@ internal fun L2tpv3Card(client: ModemClient) {
         // Missing datas means an empty tunnel list (panel behaviour),
         // as long as the main switch state is known. A non-object entry
         // blocks saving instead of being silently dropped.
-        val datasArray = result.json?.optJSONArray("datas")
-        val hasNonObject = datasArray != null &&
-            (0 until datasArray.length()).any {
-                datasArray.optJSONObject(it) == null
-            }
+        // Panel: datas||[] and switch=="1" (missing = off + empty).
+        val datasArray = ModemClient.datasList(result.json)
+        val hasNonObject = result.ok && datasArray == null
         loadedOk = result.ok && result.json != null &&
             !ModemClient.hasErrorIndicators(result.json) &&
-            result.json.has("l2tpv3Switch") && datasArray != null && !hasNonObject
+            datasArray != null
         if (loadedOk) {
             switchOn = result.json?.optString("l2tpv3Switch") == "1"
             tunnels.clear()
@@ -5176,13 +5172,11 @@ internal fun MeshCard(client: ModemClient) {
                     .ifEmpty { tr("داده‌ی توپولوژی خالی است.") }
                 topologyError = null
             }
-            json.optString("message") == "1" -> {
-                topology = null
-                topologyError = tr("مودم برای نقشه‌ی MESH خطا داد.")
-            }
+            // message "1" = normalError (mesh off), else = noSupport:
+            // both are a plain unsupported/off state, not a read error.
             else -> {
-                topology = null
-                topologyError = tr("نقشه‌ی MESH روی این فریمور پشتیبانی نمی‌شود یا MESH خاموش است.")
+                topology = tr("نقشه‌ی MESH روی این فریمور پشتیبانی نمی‌شود یا MESH خاموش است.")
+                topologyError = null
             }
         }
     }

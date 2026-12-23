@@ -1285,13 +1285,36 @@ internal fun KeyValues(fields: Map<String, String>, wanted: List<Pair<String, St
 
 @Composable
 internal fun KeyValueRow(label: String, value: String) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 3.dp)
-    ) {
-        Text(tr(label), color = Muted, fontSize = 14.sp, modifier = Modifier.weight(1f))
-        Text(value, fontSize = 14.sp, fontWeight = FontWeight.Medium, color = Color.White)
+    // Long values (git_sha, module_swversion, ...) stacked full-width:
+    // side-by-side squeezed the label into vertical single letters.
+    if (value.length > 28) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 3.dp)
+        ) {
+            Text(tr(label), color = Muted, fontSize = 14.sp)
+            Text(
+                value, fontSize = 14.sp, fontWeight = FontWeight.Medium,
+                color = Color.White
+            )
+        }
+    } else {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 3.dp)
+        ) {
+            Text(
+                tr(label), color = Muted, fontSize = 14.sp,
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                value, fontSize = 14.sp, fontWeight = FontWeight.Medium,
+                color = Color.White, modifier = Modifier.weight(1f),
+                textAlign = androidx.compose.ui.text.style.TextAlign.End
+            )
+        }
     }
 }
 

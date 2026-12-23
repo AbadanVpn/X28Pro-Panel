@@ -509,16 +509,12 @@ private fun FwRulesCard(
             val result = withContext(Dispatchers.IO) {
                 client.getCmd(cmd, title, JSONObject().put("getfun", true))
             }
-            val datas = result.json?.optJSONArray("datas")
-            // Every entry must be an object: silently dropping a
-            // non-object entry here would delete it on the next save,
-            // so such a reply blocks saving instead.
+            // Missing/null datas = empty list (panel behaviour);
+            // malformed datas (non-array/non-object entry) blocks saving.
+            val datas = ModemClient.datasList(result.json)
             loadedOk = result.ok && result.json != null &&
                 !ModemClient.hasErrorIndicators(result.json) &&
-                datas != null &&
-                (0 until datas.length()).all {
-                    datas.optJSONObject(it) != null
-                }
+                datas != null
             if (loadedOk && datas != null) {
                 rules.clear()
                 for (i in 0 until datas.length()) {

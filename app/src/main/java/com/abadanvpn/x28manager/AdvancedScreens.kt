@@ -681,12 +681,10 @@ internal fun PortForwardCard(client: ModemClient) {
         // Only a successful load may replace the list / enable Apply;
         // otherwise Apply would wipe modem rules with datas:[].
         // A non-object entry blocks saving instead of being dropped.
-        val datasArray = result.json?.optJSONArray("datas")
-        val hasNonObject = datasArray != null &&
-            (0 until datasArray.length()).any {
-                datasArray.optJSONObject(it) == null
-            }
-        loadedOk = result.ok && datasArray != null && !hasNonObject
+        // Missing/null datas = empty list; malformed datas blocks saving.
+        val datasArray = ModemClient.datasList(result.json)
+        val hasNonObject = result.ok && datasArray == null
+        loadedOk = result.ok && datasArray != null
         if (loadedOk) {
             rules.clear()
             val datas = result.json?.optJSONArray("datas")

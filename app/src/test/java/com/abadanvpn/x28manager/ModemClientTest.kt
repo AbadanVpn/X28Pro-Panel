@@ -265,4 +265,24 @@ class ModemClientTest {
         assertFalse(formPayloadOk(spec, json("{}")))
         assertFalse(formPayloadOk(spec, null))
     }
+
+    @Test
+    fun datasListMissingOrNullIsEmpty() {
+        // Real modem: empty rule lists answer without datas.
+        assertEquals(0, ModemClient.datasList(json("{}"))!!.length())
+        assertEquals(0, ModemClient.datasList(json("{\"datas\":null}"))!!.length())
+        assertEquals(0, ModemClient.datasList(json("{\"datas\":[]}"))!!.length())
+        assertEquals(
+            1,
+            ModemClient.datasList(json("{\"datas\":[{\"ip\":\"1.2.3.4\"}]}"))!!.length()
+        )
+    }
+
+    @Test
+    fun datasListMalformedBlocks() {
+        assertEquals(null, ModemClient.datasList(null))
+        assertEquals(null, ModemClient.datasList(json("{\"datas\":\"x\"}")))
+        assertEquals(null, ModemClient.datasList(json("{\"datas\":[1]}")))
+        assertEquals(null, ModemClient.datasList(json("{\"datas\":[{\"a\":1},null]}")))
+    }
 }

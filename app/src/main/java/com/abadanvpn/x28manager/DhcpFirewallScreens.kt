@@ -370,12 +370,11 @@ internal fun ReservationCard(client: ModemClient) {
             lanIp = network.json.optString("lanIp")
             lanNetMask = network.json.optString("netMask")
         }
-        val leaseDatas = lease.json?.optJSONArray("datas")
-        val bindingDatas = binding.json?.optJSONArray("datas")
-        // A non-object entry must block saving, never be silently dropped.
-        val hasNonObject = listOfNotNull(leaseDatas, bindingDatas).any { datas ->
-            (0 until datas.length()).any { datas.optJSONObject(it) == null }
-        }
+        // Missing/null datas = empty list; malformed datas blocks saving.
+        val leaseDatas = ModemClient.datasList(lease.json)
+        val bindingDatas = ModemClient.datasList(binding.json)
+        val hasNonObject = (lease.ok && leaseDatas == null) ||
+            (binding.ok && bindingDatas == null)
         // cmd 24 AND cmd 115 must both succeed before any save: saving
         // after a failed load would wipe reservations/bindings.
         loadedOk = lease.ok && binding.ok &&

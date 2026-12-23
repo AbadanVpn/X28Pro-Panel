@@ -1307,6 +1307,7 @@ internal val EN_EXTRA: Map<String, String> = mapOf(
     "نسخه‌ی IP معتبر نیست." to "IP version is not valid.",
     "نسخه‌ی IP یکی از WANها معتبر نیست." to "IP version of one of the WANs is not valid.",
     "نقشه‌ی MESH روی این فریمور پشتیبانی نمی‌شود یا MESH خاموش است." to "MESH map is not supported on this firmware or MESH is off.",
+    "این قابلیت روی فریمور مودم تو پشتیبانی نمی‌شود (مودم پاسخ خالی داد)؛ ذخیره غیرفعال است." to "This feature is not supported on your modem firmware (the modem returned an empty response); saving is disabled.",
     "نقشه‌ی شبکه‌ی MESH خوانده نشد." to "MESH network map could not be read.",
     "نوع امنیت انتخاب‌شده معتبر نیست." to "Selected security type is not valid.",
     "نوع رمزنگاری این باند مشخص نیست؛ متن QR ساخته نمی‌شود." to "Encryption type of this band is unknown; no QR text is created.",

@@ -344,9 +344,23 @@ class ModemClient(private val context: Context, ipInput: String) {
                 )
             }
         } catch (e: Exception) {
-            CmdResult(cmd, title, ok = false, error = friendlyError(e))
+            CmdResult(cmd, title, ok = false, error = readError(e))
         }
     }
+
+    /**
+     * An empty HTTP 200 body on a read means this firmware does not
+     * implement the feature (seen on cmd 371/271/293) — say so plainly
+     * instead of a generic read error. Saving stays disabled either way.
+     */
+    private fun readError(e: Exception): String =
+        if (e is ModemException &&
+            e.message?.contains("پاسخ خالی") == true
+        ) {
+            tr("این قابلیت روی فریمور مودم تو پشتیبانی نمی‌شود (مودم پاسخ خالی داد)؛ ذخیره غیرفعال است.")
+        } else {
+            friendlyError(e)
+        }
 
     /** Plain-text read (panel `returnHtml:true` pages). */
     fun getRawCmd(cmd: Int, title: String, extra: JSONObject? = null): CmdResult {
@@ -652,6 +666,23 @@ class ModemClient(private val context: Context, ipInput: String) {
         // 336 WAN link detect, 30 default filter, 168 network tools
         // (PANEL-API-MAP.md). Only these may succeed on an empty {} answer.
         private val UNCHECKED_POST = setOf(332, 17, 337, 336, 30, 168)
+
+        /**
+         * Rule-list `datas` as the panel treats it: missing/null means
+         * an empty list (real modem, 2026-12-23: empty filter/parental/
+         * route lists answer without `datas`). Returns null only for a
+         * malformed answer: non-array `datas`, or a non-object entry
+         * (dropping it would delete it on the next save).
+         */
+        fun datasList(json: JSONObject?): JSONArray? {
+            if (json == null) return null
+            if (!json.has("datas") || json.isNull("datas")) return JSONArray()
+            val datas = json.optJSONArray("datas") ?: return null
+            val allObjects = (0 until datas.length()).all {
+                datas.optJSONObject(it) != null
+            }
+            return if (allObjects) datas else null
+        }
 
         /** Key present with a real value; JSON null counts as absent. */
         private fun present(json: JSONObject, key: String): Boolean =

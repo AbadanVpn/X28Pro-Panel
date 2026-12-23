@@ -127,13 +127,11 @@ internal fun GenericRulesCard(
         val result = withContext(Dispatchers.IO) {
             client.getCmd(cmd, title, JSONObject().put("getfun", true))
         }
-        val datasArray = result.json?.optJSONArray("datas")
-        // A non-object entry blocks saving instead of being dropped.
-        val hasNonObject = datasArray != null &&
-            (0 until datasArray.length()).any {
-                datasArray.optJSONObject(it) == null
-            }
-        val ok = result.ok && datasArray != null && !hasNonObject
+        // Missing/null datas = empty list (panel behaviour); only a
+        // malformed datas blocks saving.
+        val datasArray = ModemClient.datasList(result.json)
+        val hasNonObject = result.ok && datasArray == null
+        val ok = result.ok && datasArray != null
         val failure = if (hasNonObject) {
             tr("فهرست قانون‌ها مورد نامعتبر دارد؛ ذخیره غیرفعال است")
         } else {
