@@ -1430,7 +1430,7 @@ internal fun PhonebookTab(client: ModemClient) {
                     )
                 }
                 val json = result.json
-                val data = json?.optJSONArray("data")
+                val data = ModemClient.phonebookData(json)
                 if (!result.ok || json == null || data == null ||
                     ModemClient.hasErrorIndicators(json)
                 ) {

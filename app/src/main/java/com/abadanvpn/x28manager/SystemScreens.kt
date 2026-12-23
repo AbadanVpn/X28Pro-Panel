@@ -142,29 +142,15 @@ internal fun GenericRulesCard(
             val defaults = withContext(Dispatchers.IO) {
                 client.getCmd(defaultFilterCmd, tr("فیلتر پیش‌فرض"))
             }
-            val defaultDatas = defaults.json?.optJSONArray("datas")
-            val first = defaultDatas?.optJSONObject(0)
-            when {
-                defaults.ok && defaultDatas != null &&
-                    defaultDatas.length() == 0 -> {
-                    // Panel: datas ? !datas[0].acceptAll : false.
-                    newRuleEnableLink = false
-                }
-                defaults.ok && first != null -> {
-                    val acceptAll = first.opt("acceptAll")
-                    val acceptAllOn = acceptAll == true ||
-                        acceptAll?.toString()?.trim() in
-                        listOf("true", "1") ||
-                        (acceptAll is Number && acceptAll.toInt() == 1)
-                    newRuleEnableLink = !acceptAllOn
-                }
-                else -> {
-                    // Unknown default: block only adding a new rule,
-                    // never the whole card.
-                    newRuleEnableLink = null
-                    defaultFilterWarning =
-                        tr("فیلتر پیش‌فرض خوانده نشد؛ افزودن قانون جدید غیرفعال است ولی قانون‌های موجود قابل ویرایش و اعمال‌اند.")
-                }
+            val link = if (defaults.ok) {
+                ModemClient.defaultFilterEnableLink(defaults.json)
+            } else null
+            if (link != null) {
+                newRuleEnableLink = link
+            } else {
+                newRuleEnableLink = null
+                defaultFilterWarning =
+                    tr("فیلتر پیش‌فرض خوانده نشد؛ افزودن قانون جدید غیرفعال است ولی قانون‌های موجود قابل ویرایش و اعمال‌اند.")
             }
         }
         // Only a successful load may replace the list / enable Apply;

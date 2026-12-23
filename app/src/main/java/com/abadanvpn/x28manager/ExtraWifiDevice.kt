@@ -395,7 +395,7 @@ private fun WifiFormCard(
         loaded = true
         if (!loadedOk) {
             status = result.error ?: tr("خواندن از مودم ناموفق بود؛ ذخیره غیرفعال است.")
-            statusError = true
+            statusError = !result.unsupported
         }
         } finally {
             if (generation == loadGeneration) busy = false
@@ -4772,9 +4772,9 @@ internal fun EsimCard(client: ModemClient) {
         info = if (infoOk) json else null
         loaded = true
         if (!infoOk) {
-            status = result.error
-                ?: tr("اطلاعات eSIM خوانده نشد؛ دانلود و بازنشانی غیرفعال است.")
-            statusError = true
+            // Physical-SIM / no-eSIM firmware: informational, not error.
+            status = tr("eSIM روی این مودم فعال نیست یا پشتیبانی نمی‌شود؛ دانلود و بازنشانی غیرفعال است.")
+            statusError = false
         } else if (statusError) {
             status = null
             statusError = false

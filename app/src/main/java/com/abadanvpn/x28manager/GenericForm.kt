@@ -138,7 +138,8 @@ internal fun GenericFormCard(client: ModemClient, spec: FormSpec) {
                 loadedOk = false
                 status = result.error
                     ?: tr("خواندن از مودم ناموفق بود؛ ذخیره غیرفعال است.")
-                statusError = true
+                // Unsupported-on-this-firmware is information, not error.
+                statusError = !result.unsupported
             }
             loaded = true
         } finally {

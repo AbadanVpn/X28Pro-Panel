@@ -1231,6 +1231,7 @@ internal val EN_EXTRA: Map<String, String> = mapOf(
     "آدرس سرور eSIM باید با http:// یا https:// شروع شود." to "eSIM server address must start with http:// or https://.",
     "استراتژی اولویت (priorityStrategy) از مودم خوانده نشده؛ ذخیره انجام نشد." to "Priority strategy was not read from the modem; nothing was saved.",
     "اطلاعات eSIM خوانده نشد؛ دانلود و بازنشانی غیرفعال است." to "eSIM information could not be read; download and reset are disabled.",
+    "eSIM روی این مودم فعال نیست یا پشتیبانی نمی‌شود؛ دانلود و بازنشانی غیرفعال است." to "eSIM is not active or not supported on this modem; download and reset are disabled.",
     "این بخش الان قفل است (MESH روشن یا ویرایش توسط فریمور بسته است)؛ ذخیره غیرفعال است." to "This section is currently locked (MESH is on or editing is closed by the firmware); saving is disabled.",
     "این قابلیت در پنل برای مدل‌های X25/X12 است و روی X28 Pro به احتمال زیاد پشتیبانی نمی‌شود؛ وضعیت بالا فقط خواندنی است و ذخیره‌ای انجام نمی‌شود." to "This feature is for X25/X12 models in the panel and is most likely unsupported on the X28 Pro; the status above is read-only and nothing is saved.",
     "این متن را در هر برنامه‌ی ساخت QR بگذار تا کد اتصال وای‌فای ساخته شود؛ رمز وای‌فای داخلش هست، مراقب اشتراک‌گذاری‌اش باش." to "Put this text into any QR maker app to create the Wi-Fi connection code; it contains the Wi-Fi password, so be careful sharing it.",

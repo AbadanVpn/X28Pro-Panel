@@ -45,10 +45,15 @@ data class CmdResult(
     /** Plain-text body for raw commands (266/267/273/421/17 GET). */
     val rawText: String? = null,
     /** Success notice to show instead of the generic saved text. */
-    val notice: String? = null
+    val notice: String? = null,
+    /** Empty-body read: feature not implemented on this firmware. */
+    val unsupported: Boolean = false
 )
 
-class ModemException(message: String) : Exception(message)
+open class ModemException(message: String) : Exception(message)
+
+/** Empty HTTP 200 body; typed so language of message cannot break checks. */
+class EmptyResponseException(message: String) : ModemException(message)
 
 /**
  * Talks to the ZLT X28 Pro vendor panel exactly the way its own web UI does:
@@ -165,7 +170,7 @@ class ModemClient(private val context: Context, ipInput: String) {
             throw ModemException(tr("مودم خطای HTTP %s داد").format(code))
         }
         if (text.isEmpty()) {
-            throw ModemException(tr("مودم پاسخ خالی داد (HTTP %s)").format(code))
+            throw EmptyResponseException(tr("مودم پاسخ خالی داد (HTTP %s)").format(code))
         }
         return try {
             JSONObject(text)
@@ -344,7 +349,10 @@ class ModemClient(private val context: Context, ipInput: String) {
                 )
             }
         } catch (e: Exception) {
-            CmdResult(cmd, title, ok = false, error = readError(e))
+            CmdResult(
+                cmd, title, ok = false, error = readError(e),
+                unsupported = e is EmptyResponseException
+            )
         }
     }
 
@@ -354,9 +362,7 @@ class ModemClient(private val context: Context, ipInput: String) {
      * instead of a generic read error. Saving stays disabled either way.
      */
     private fun readError(e: Exception): String =
-        if (e is ModemException &&
-            e.message?.contains("پاسخ خالی") == true
-        ) {
+        if (e is EmptyResponseException) {
             tr("این قابلیت روی فریمور مودم تو پشتیبانی نمی‌شود (مودم پاسخ خالی داد)؛ ذخیره غیرفعال است.")
         } else {
             friendlyError(e)
@@ -682,6 +688,39 @@ class ModemClient(private val context: Context, ipInput: String) {
                 datas.optJSONObject(it) != null
             }
             return if (allObjects) datas else null
+        }
+
+        /**
+         * New-rule enableLink from a default-filter (28/29/30) answer.
+         * Panel: no `datas` (or empty) means its default value, so
+         * enableLink=false; datas[0].acceptAll truthy also gives false.
+         * Null only for malformed datas / non-object first entry.
+         */
+        fun defaultFilterEnableLink(json: JSONObject?): Boolean? {
+            if (json == null || hasErrorIndicators(json)) return null
+            val datas = datasList(json) ?: return null
+            if (datas.length() == 0) return false
+            val first = datas.optJSONObject(0) ?: return null
+            val acceptAll = first.opt("acceptAll")
+            val on = acceptAll == true ||
+                acceptAll?.toString()?.trim() in listOf("true", "1") ||
+                (acceptAll is Number && acceptAll.toInt() == 1)
+            return !on
+        }
+
+        /**
+         * Phonebook `data`: missing/null = empty phonebook (modem omits
+         * it when no contacts, like rule-list `datas`). Null only when
+         * malformed (non-array or non-object entry).
+         */
+        fun phonebookData(json: JSONObject?): JSONArray? {
+            if (json == null) return null
+            if (!json.has("data") || json.isNull("data")) return JSONArray()
+            val data = json.optJSONArray("data") ?: return null
+            val allObjects = (0 until data.length()).all {
+                data.optJSONObject(it) != null
+            }
+            return if (allObjects) data else null
         }
 
         /** Key present with a real value; JSON null counts as absent. */

@@ -285,4 +285,25 @@ class ModemClientTest {
         assertEquals(null, ModemClient.datasList(json("{\"datas\":[1]}")))
         assertEquals(null, ModemClient.datasList(json("{\"datas\":[{\"a\":1},null]}")))
     }
+
+    @Test
+    fun defaultFilterMissingDatasIsPanelDefault() {
+        assertEquals(false, ModemClient.defaultFilterEnableLink(json("{}")))
+        assertEquals(false, ModemClient.defaultFilterEnableLink(json("{\"datas\":null}")))
+        assertEquals(false, ModemClient.defaultFilterEnableLink(json("{\"datas\":[]}")))
+        assertEquals(false, ModemClient.defaultFilterEnableLink(json("{\"datas\":[{\"acceptAll\":true}]}")))
+        assertEquals(true, ModemClient.defaultFilterEnableLink(json("{\"datas\":[{\"acceptAll\":false}]}")))
+        assertEquals(true, ModemClient.defaultFilterEnableLink(json("{\"datas\":[{\"acceptAll\":\"false\"}]}")))
+        assertEquals(null, ModemClient.defaultFilterEnableLink(json("{\"datas\":\"x\"}")))
+        assertEquals(null, ModemClient.defaultFilterEnableLink(null))
+    }
+
+    @Test
+    fun phonebookMissingDataIsEmpty() {
+        assertEquals(0, ModemClient.phonebookData(json("{}"))!!.length())
+        assertEquals(0, ModemClient.phonebookData(json("{\"data\":null}"))!!.length())
+        assertEquals(1, ModemClient.phonebookData(json("{\"data\":[{\"Id\":1}]}"))!!.length())
+        assertEquals(null, ModemClient.phonebookData(json("{\"data\":\"x\"}")))
+        assertEquals(null, ModemClient.phonebookData(json("{\"data\":[1]}")))
+    }
 }
