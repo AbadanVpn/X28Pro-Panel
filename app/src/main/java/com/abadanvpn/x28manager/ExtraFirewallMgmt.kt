@@ -1461,13 +1461,24 @@ internal fun DefaultFilterCard(client: ModemClient) {
                                 JSONObject().put("getfun", true)
                             )
                         }
-                        if (!result.ok || result.json == null) {
+                        // Malformed datas (non-array / non-object entry)
+                        // or any error indicator blocks the whole chain
+                        // before anything is written: treating it as an
+                        // empty list would wipe that rule list on save.
+                        val datas = ModemClient.datasList(result.json)
+                        if (!result.ok || result.json == null ||
+                            ModemClient.hasErrorIndicators(result.json) ||
+                            datas == null
+                        ) {
                             ok = false
-                            error = result.error
+                            error = result.error ?: tr(
+                                "فهرست قانون‌ها مورد نامعتبر دارد؛ ذخیره غیرفعال است"
+                            )
                             break
                         }
-                        ruleLists[cmd] =
-                            result.json.optJSONArray("datas") ?: JSONArray()
+                        // Copy: enableLink is edited before posting, and
+                        // the loaded answer must not be mutated in place.
+                        ruleLists[cmd] = JSONArray(datas.toString())
                     }
                     // 28/29 take boolean acceptAll; the MAC path (30) takes
                     // the strings "true"/"false", exactly like the panel.
@@ -2709,7 +2720,8 @@ private fun UpgradeNowCard(client: ModemClient) {
                 scope.launch {
                     try {
                         val start = withContext(Dispatchers.IO) {
-                            client.getCmd(
+                            // Write-like GET: serialized via actionCmd.
+                            client.actionCmd(
                                 239, tr("به‌روزرسانی آنلاین"),
                                 JSONObject().put("subcmd", 1)
                             )

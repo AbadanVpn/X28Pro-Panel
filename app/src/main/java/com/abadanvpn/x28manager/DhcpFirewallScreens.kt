@@ -318,7 +318,7 @@ internal fun DhcpCard(client: ModemClient) {
                     val result = withContext(Dispatchers.IO) {
                         client.postCmd(3, tr("تنظیمات DHCP"), extra)
                     }
-                    busy = false
+                    // busy held through the reload delay.
                     if (result.ok) {
                         delay(3000)
                         if (load(keepFormOnFailure = true)) {
@@ -329,6 +329,7 @@ internal fun DhcpCard(client: ModemClient) {
                         status = result.error ?: tr("ذخیره ناموفق بود")
                         statusError = true
                     }
+                    busy = false
                 }
             }
         )
@@ -648,51 +649,53 @@ internal fun ReservationCard(client: ModemClient) {
                             )
                         )
                     }
-                    // Order: lease (115) first, then binding (24), then
-                    // apply-filter (20); stop at the first failed stage
-                    // and report exactly which stage failed.
-                    val leaseResult = withContext(Dispatchers.IO) {
+                    // Panel order: binding (24) first, then apply-filter
+                    // (20), then the lease itself (115, judged flag=="0").
+                    // Stop at the first failed stage and report exactly
+                    // which stages already went through.
+                    val bindingResult = withContext(Dispatchers.IO) {
                         client.postCmd(
-                            115, tr("رزرو IP"),
-                            JSONObject().put("success", true).put("datas", datas)
+                            24, tr("اتصال IP و مک"),
+                            JSONObject().put("success", true)
+                                .put("datas", bindingDatas)
                         )
                     }
-                    val bindingResult = if (leaseResult.ok) {
-                        withContext(Dispatchers.IO) {
-                            client.postCmd(
-                                24, tr("اتصال IP و مک"),
-                                JSONObject().put("success", true)
-                                    .put("datas", bindingDatas)
-                            )
-                        }
-                    } else {
-                        null
-                    }
-                    val applyResult = if (bindingResult?.ok == true) {
+                    val applyResult = if (bindingResult.ok) {
                         withContext(Dispatchers.IO) {
                             client.postCmd(20, tr("اعمال فیلتر"), JSONObject())
                         }
                     } else {
                         null
                     }
-                    busy = false
-                    val ok = leaseResult.ok && bindingResult?.ok == true &&
-                        applyResult?.ok == true
+                    val leaseResult = if (applyResult?.ok == true) {
+                        withContext(Dispatchers.IO) {
+                            client.postCmd(
+                                115, tr("رزرو IP"),
+                                JSONObject().put("success", true)
+                                    .put("datas", datas)
+                            )
+                        }
+                    } else {
+                        null
+                    }
+                    val ok = bindingResult.ok && applyResult?.ok == true &&
+                        leaseResult?.ok == true
                     val stageError = when {
                         ok -> null
-                        !leaseResult.ok -> leaseResult.error
-                            ?: tr("ذخیره‌ی رزرو IP (مرحله‌ی اول) ناموفق بود؛ چیزی اعمال نشد")
-                        bindingResult?.ok != true -> bindingResult?.error
-                            ?: tr("رزرو ذخیره شد ولی اتصال IP و مک (مرحله‌ی دوم) ناموفق بود؛ فهرست دوباره خوانده شد")
-                        else -> applyResult?.error
-                            ?: tr("رزرو و اتصال ذخیره شد ولی اعمال فیلتر (مرحله‌ی سوم) ناموفق بود؛ فهرست دوباره خوانده شد")
+                        !bindingResult.ok -> bindingResult.error
+                            ?: tr("اتصال IP و مک (مرحله‌ی اول) ناموفق بود؛ چیزی اعمال نشد")
+                        applyResult?.ok != true -> applyResult?.error
+                            ?: tr("اتصال IP و مک ذخیره شد ولی اعمال فیلتر (مرحله‌ی دوم) ناموفق بود و رزرو IP فرستاده نشد؛ فهرست دوباره خوانده شد")
+                        else -> leaseResult?.error
+                            ?: tr("اتصال و فیلتر اعمال شد ولی ذخیره‌ی رزرو IP (مرحله‌ی سوم) ناموفق بود؛ فهرست دوباره خوانده شد")
                     }
+                    // busy held through the delay and the reload.
                     if (ok) {
                         delay(5000)
                         load()
                         status = tr("رزروها ذخیره شد؛ چند ثانیه طول می‌کشد تا مودم اعمال کند.")
                         statusError = false
-                    } else if (leaseResult.ok) {
+                    } else if (bindingResult.ok) {
                         // Partial success: reload so the list shows the
                         // modem's real state, then keep the stage error.
                         load()
@@ -702,6 +705,7 @@ internal fun ReservationCard(client: ModemClient) {
                         status = stageError
                         statusError = true
                     }
+                    busy = false
                 }
             }
         )

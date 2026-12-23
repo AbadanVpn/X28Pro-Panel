@@ -14,7 +14,7 @@ android {
         applicationId = "com.abadanvpn.x28manager"
         minSdk = 26
         targetSdk = 34
-        versionCode = 31
+        versionCode = 32
         versionName = "0.8.0"
     }
 
@@ -87,15 +87,11 @@ dependencies {
 
 // A release build must never silently fall back to an unsigned/debug-signed
 // APK: updates would not install over the published app. Fail loudly when
-// a release assemble/bundle is requested without complete signing config.
-val releaseTaskRequested = gradle.startParameter.taskNames.any { task ->
-    val name = task.substringAfterLast(':').lowercase()
-    // Plain assemble/bundle also build the release variant.
-    name == "assemble" || name == "bundle" ||
-        name.contains("assemblerelease") || name.contains("bundlerelease") ||
-        name.contains("packagerelease") || name.contains("installrelease")
-}
-if (releaseTaskRequested) {
+// release packaging is in the task graph without complete signing config.
+// Checking only the requested task names is not enough: `build`, plain
+// `assemble` and abbreviated names (e.g. `assR`) all pull the release
+// variant in without naming it, so the graph itself is inspected.
+fun requireReleaseSigning() {
     val propsFile = rootProject.file("../signing/keystore.properties")
     val props = Properties()
     if (propsFile.exists()) {
@@ -104,8 +100,13 @@ if (releaseTaskRequested) {
     val missing = listOf("storeFile", "storePassword", "keyAlias", "keyPassword")
         .filter { props.getProperty(it).isNullOrBlank() }
     val storeFilePath = props.getProperty("storeFile")
+    val signingConfig = android.signingConfigs.getByName("release")
+    val configComplete = signingConfig.storeFile?.exists() == true &&
+        !signingConfig.storePassword.isNullOrBlank() &&
+        !signingConfig.keyAlias.isNullOrBlank() &&
+        !signingConfig.keyPassword.isNullOrBlank()
     if (missing.isNotEmpty() || storeFilePath == null ||
-        !rootProject.file(storeFilePath).exists()
+        !rootProject.file(storeFilePath).exists() || !configComplete
     ) {
         throw GradleException(
             "Release signing is not configured: ../signing/keystore.properties " +
@@ -114,4 +115,25 @@ if (releaseTaskRequested) {
                 "). Refusing to build an unsigned release."
         )
     }
+}
+
+// Fast path for explicitly named release tasks.
+val releaseTaskRequested = gradle.startParameter.taskNames.any { task ->
+    val name = task.substringAfterLast(':').lowercase()
+    name == "assemble" || name == "bundle" || name == "build" ||
+        name.contains("assemblerelease") || name.contains("bundlerelease") ||
+        name.contains("packagerelease") || name.contains("installrelease")
+}
+if (releaseTaskRequested) requireReleaseSigning()
+
+// Authoritative check: any release packaging task in the resolved graph
+// (however it was requested) requires the release signing config.
+gradle.taskGraph.whenReady {
+    val releasePackaging = Regex(
+        "^(package|assemble|bundle|install|sign)Release.*"
+    )
+    val inGraph = allTasks.any { task ->
+        task.project == project && releasePackaging.matches(task.name)
+    }
+    if (inGraph) requireReleaseSigning()
 }

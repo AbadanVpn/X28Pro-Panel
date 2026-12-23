@@ -29,15 +29,17 @@ English (LTR). Essentially every panel section is included:
   PCI/frequency, operator, SIM, uptime, firmware, connected devices,
   neighbor cells, calibration and diagnostics (masked report)
 - **Internet** — network mode (3G/4G/5G, TDD/FDD, Auto), roaming/flight/CA,
-  APN list and settings, SIM PIN/PUK, SIM switch, traffic limit and
+  APN list and settings, SIM PIN/PUK, SIM switch, eSIM, traffic limit and
   usage, PLMN scan/select, mobile data on/off
-- **Wi-Fi** — 2.4/5 GHz primary and extra SSIDs, security, advanced
-  radio settings, power control, WPS, MAC blacklist/whitelist, scannable Wi-Fi QR code,
-  schedule, NFC
+- **Wi-Fi** — 2.4/5 GHz primary and extra SSIDs (the security type is
+  selectable on the extra SSIDs; the main SSID's security type is shown
+  but not changeable and its current value is resent unchanged),
+  advanced radio settings, power control, WPS, MAC blacklist/whitelist,
+  scannable Wi-Fi QR code image, NFC
 - **Device** — DHCP and IP reservation, VLAN, static routing,
   temperature, auto sleep, VPN and tunnels (L2TP/PPTP, GRE, L2TPv3,
   VXLAN, 5G slice), voice, TR-069/TR-369, portal, SNMP, IP passthrough,
-  multi-WAN, DDNS, band lock, PCI lock, SIM unlock, eSIM, MESH, antenna,
+  multi-WAN, DDNS, band lock, PCI lock, SIM unlock, MESH, antenna,
   DM/MQTT platform, SIP ALG, ARP aging, WAN link detection,
   5G signal thresholds
 - **USSD, SMS, Phonebook** — USSD with replies, SMS inbox/outbox/send,
@@ -49,7 +51,8 @@ English (LTR). Essentially every panel section is included:
   per-device speed limits
 - **Management** — username and password, config backup, system
   switches (ADB/SSH/telnet/logs/lights), time and DST, scheduled
-  reboot, logs, FOTA/auto-upgrade, AT commands, diagnosis tools,
+  reboot, Wi-Fi on/off schedule, logs, FOTA/auto-upgrade, AT commands,
+  diagnosis tools,
   self-check, SFP/IPA mode, factory reset, reboot
 
 Every setting change asks for confirmation first and re-reads the value

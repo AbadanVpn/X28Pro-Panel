@@ -1172,7 +1172,18 @@ private fun DiagnosticsTab(
                 val clipboard = context.getSystemService(
                     Context.CLIPBOARD_SERVICE
                 ) as ClipboardManager
-                clipboard.setPrimaryClip(ClipData.newPlainText("X28 report", report))
+                // Masked, but still modem data: mark the clip sensitive
+                // so Android hides its preview, like the Wi-Fi QR copy.
+                val clip = ClipData.newPlainText("X28 report", report)
+                if (android.os.Build.VERSION.SDK_INT >= 33) {
+                    clip.description.extras =
+                        android.os.PersistableBundle().apply {
+                            putBoolean(
+                                "android.content.extra.IS_SENSITIVE", true
+                            )
+                        }
+                }
+                clipboard.setPrimaryClip(clip)
             }) { Text(tr("کپی گزارش")) }
             OutlinedButton(onClick = {
                 val intent = Intent(Intent.ACTION_SEND).apply {

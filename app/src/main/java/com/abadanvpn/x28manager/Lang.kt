@@ -11,6 +11,23 @@ object Lang {
 
 fun tr(fa: String): String = if (Lang.en) EN[fa] ?: EN_EXTRA[fa] ?: fa else fa
 
+private val EN_REVERSE: Map<String, String> by lazy {
+    val out = mutableMapOf<String, String>()
+    // First (shortest-context) mapping wins on duplicate English text.
+    for ((fa, en) in EN) out.putIfAbsent(en, fa)
+    for ((fa, en) in EN_EXTRA) out.putIfAbsent(en, fa)
+    out
+}
+
+/**
+ * Re-localize a stored status message after a FA/EN switch. Exact
+ * dictionary strings translate in both directions; formatted or
+ * modem-supplied text (with substituted values) cannot be matched
+ * safely and is shown as-is until the next action/reload.
+ */
+fun trStatus(message: String): String =
+    if (Lang.en) tr(message) else EN_REVERSE[message] ?: message
+
 private val EN: Map<String, String> = mapOf(
     " • پیش‌فرض" to " • default",
     "APN اشتباه یعنی قطع اینترنت؛ APN فعلی ایرانسل تو mtnirancell است. " to
@@ -410,7 +427,6 @@ private val EN: Map<String, String> = mapOf(
     "نسخه فریمور" to "Firmware version",
     "نسخه ماژول" to "Module version",
     "نسخه واقعی فریمور" to "Real firmware version",
-    "نسخه ۰٫۶٫۲ — پوشش کامل پنل" to "Version 0.6.2 — full panel coverage",
     "نسخه" to "Version",
     "نشست بسته شد؛ دوباره وارد شو." to "Session closed; log in again.",
     "نشست منقضی شده؛ دوباره وارد شو" to "Session expired; log in again",

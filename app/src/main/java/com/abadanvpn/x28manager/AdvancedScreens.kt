@@ -148,7 +148,7 @@ internal fun NetworkModeCard(client: ModemClient) {
                             JSONObject().put("networkMode", mode)
                         )
                     }
-                    busy = false
+                    // busy held through the reload delay.
                     if (result.ok) {
                         delay(3000)
                         if (load(keepFormOnFailure = true)) {
@@ -159,6 +159,7 @@ internal fun NetworkModeCard(client: ModemClient) {
                         status = result.error ?: tr("اعمال ناموفق بود")
                         statusError = true
                     }
+                    busy = false
                 }
             }
         )
@@ -402,7 +403,7 @@ internal fun BandLockCard(client: ModemClient) {
                                 .put("lock4gBand", mask4g)
                         )
                     }
-                    busy = false
+                    // busy held through the reload delay.
                     if (result.ok) {
                         delay(3000)
                         if (load(keepFormOnFailure = true)) {
@@ -413,6 +414,7 @@ internal fun BandLockCard(client: ModemClient) {
                         status = result.error ?: tr("اعمال ناموفق بود")
                         statusError = true
                     }
+                    busy = false
                 }
             }
         )

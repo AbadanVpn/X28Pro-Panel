@@ -886,7 +886,7 @@ internal fun VpnCard(client: ModemClient) {
                     val result = withContext(Dispatchers.IO) {
                         client.postCmd(272, tr("VPN مودم"), extra)
                     }
-                    busy = false
+                    // busy held through the reload delay.
                     if (result.ok) {
                         delay(2000)
                         if (load(keepFormOnFailure = true)) {
@@ -897,6 +897,7 @@ internal fun VpnCard(client: ModemClient) {
                         status = result.error ?: tr("اعمال ناموفق بود")
                         statusError = true
                     }
+                    busy = false
                 }
             }
         )

@@ -366,7 +366,8 @@ private fun WifiFormCard(
             .map { it.key }.toSet()
         loadedOk = result.ok && json != null &&
             !ModemClient.hasErrorIndicators(json) &&
-            required.all { json.has(it) }
+            // JSON null counts as absent, not as a loaded value.
+            required.all { ModemClient.present(json, it) }
         locked = json != null && (
             sw01(json.optString("meshDisabled")) == "1" ||
                 json.optString("meshDisabled") == "true" ||
@@ -584,18 +585,20 @@ private fun DynamicIndexedCard(
         val json = result.json
         val rawCount = if (json == null) -1 else detectCount(json)
         val counterOk = counterKey == null || (
-            json != null && json.has(counterKey) &&
+            json != null && ModemClient.present(json, counterKey) &&
                 normInt(json.optString(counterKey)) != null
             )
         val fieldsOk = json != null && rawCount in 0..16 &&
             (indexBase until indexBase + rawCount).all { i ->
                 fieldsFor(i).all { field ->
-                    field.type == FType.READONLY || json.has(field.key)
+                    field.type == FType.READONLY ||
+                        ModemClient.present(json, field.key)
                 }
             }
         loadedOk = result.ok && json != null &&
             !ModemClient.hasErrorIndicators(json) && counterOk &&
-            requiredExtraKeys.all { json.has(it) } && fieldsOk &&
+            requiredExtraKeys.all { ModemClient.present(json, it) } &&
+            fieldsOk &&
             !(requireNonEmptyCount && rawCount == 0)
         if (loadedOk) {
             count = rawCount
@@ -1223,11 +1226,12 @@ internal fun AuxSsidCard(client: ModemClient, cmd: Int, subcmd: Int, title: Stri
                     }
                     val ok = wifiMessageZero(result)
                     if (ok) delay(6000)
-                    busy = false
                     status = if (ok) tr("ذخیره شد.")
                     else result.error ?: tr("ذخیره ناموفق بود")
                     statusError = !ok
-                    if (ok) load()
+                    // busy stays held through the delay and the reload
+                    // (load() clears it when done).
+                    if (ok) load() else busy = false
                 }
             }
         )
@@ -1599,12 +1603,13 @@ internal fun WpsCard(client: ModemClient, subcmd: Int, title: String) {
                         JSONObject().put("subcmd", subcmd)
                             .put(switchKey, if (wpsOn) "1" else "0")
                     )
-                    // Panel sends cmd 243 with no method field (= GET default).
-                    "pin" -> client.getCmd(
+                    // Panel sends cmd 243 with no method field (= GET
+                    // default); write-like, so serialized via actionCmd.
+                    "pin" -> client.actionCmd(
                         243, title,
                         JSONObject().put("subcmd", subcmd).put("wpsPin", norm(pin))
                     )
-                    "pbc" -> client.getCmd(
+                    "pbc" -> client.actionCmd(
                         243, title, JSONObject().put("subcmd", subcmd + 2)
                     )
                     else -> {
@@ -1634,11 +1639,11 @@ internal fun WpsCard(client: ModemClient, subcmd: Int, title: String) {
                 }
             }
             if (action == "switch" && ok) delay(6000)
-            busy = false
             status = if (ok) tr("انجام شد؛ روی دستگاه مقصد هم WPS را فعال کن.")
             else result.error ?: tr("ناموفق بود")
             statusError = !ok
-            if (action == "switch" && ok) load()
+            // busy held through delay+reload; load() clears it.
+            if (action == "switch" && ok) load() else busy = false
             if (ok && action != "switch") pollWpsCompletion()
         }
     }
@@ -2056,17 +2061,20 @@ internal fun WifiQrCard(client: ModemClient) {
             val ssid = b64Decode(json.optString("ssid"))
             val key = json.optString("key")
             val auth = json.optString("authenticationType")
+            // Non-WIFI payloads are stored as the Persian source text
+            // and translated at render time, so a FA/EN switch
+            // re-renders them in the new language.
             val payload = when {
                 json.optString("wifiOpen") != "1" ->
-                    tr("این باند خاموش است؛ متن QR ساخته نمی‌شود.")
+                    "این باند خاموش است؛ متن QR ساخته نمی‌شود."
                 json.optString("broadcast") == "0" ->
-                    tr("نام این شبکه مخفی است؛ متن QR ساخته نمی‌شود.")
+                    "نام این شبکه مخفی است؛ متن QR ساخته نمی‌شود."
                 auth == "0" ->
-                    tr("این شبکه بدون رمز است؛ متن QR لازم نیست.")
+                    "این شبکه بدون رمز است؛ متن QR لازم نیست."
                 auth !in listOf("1", "2", "3", "4", "5", "6") ->
-                    tr("نوع رمزنگاری این باند مشخص نیست؛ متن QR ساخته نمی‌شود.")
+                    "نوع رمزنگاری این باند مشخص نیست؛ متن QR ساخته نمی‌شود."
                 key.isEmpty() ->
-                    tr("رمز این شبکه روی مودم خالی است؛ متن QR ساخته نمی‌شود.")
+                    "رمز این شبکه روی مودم خالی است؛ متن QR ساخته نمی‌شود."
                 auth == "4" ->
                     "WIFI:T:SAE;S:${escapeQr(ssid)};P:${escapeQr(key)};;"
                 auth == "6" ->
@@ -2110,7 +2118,11 @@ internal fun WifiQrCard(client: ModemClient) {
                 }
             } else {
                 Text(
-                    payload.ifEmpty { tr("خواندن از مودم ناموفق بود؛ ذخیره غیرفعال است.") },
+                    if (payload.isEmpty()) {
+                        tr("خواندن از مودم ناموفق بود؛ ذخیره غیرفعال است.")
+                    } else {
+                        tr(payload)
+                    },
                     fontSize = 14.sp, color = Muted
                 )
             }
@@ -2262,8 +2274,10 @@ internal fun VlanCard(client: ModemClient) {
         } else null,
         detectCount = { json ->
             var n = 0
-            while (json?.has("vlanId$n") == true) n++
-            val mark = norm(json?.optString("lanMark")).toLongOrNull(16) ?: 0L
+            while (json != null && ModemClient.present(json, "vlanId$n")) n++
+            val mark = norm(json?.optString("lanMark"))
+                .removePrefix("0x").removePrefix("0X")
+                .toLongOrNull(16) ?: 0L
             val fromMark = if (mark ushr 16 == 0L) 0
             else 64 - java.lang.Long.numberOfLeadingZeros(mark ushr 16)
             maxOf(n, fromMark)
@@ -2298,6 +2312,8 @@ internal fun VlanCard(client: ModemClient) {
             val ids = (0 until count).map { normInt(values["vlanId$it"]) }
             val support = norm(json?.optString("supprtList"))
                 .removePrefix("0x").removePrefix("0X").toLongOrNull(16)
+            val lanMark = norm(json?.optString("lanMark"))
+                .removePrefix("0x").removePrefix("0X").toLongOrNull(16)
             fun bindProblem(i: Int): Boolean {
                 val bind = norm(values["vlanbindPort$i"])
                     .removePrefix("0x").removePrefix("0X")
@@ -2321,6 +2337,11 @@ internal fun VlanCard(client: ModemClient) {
                 return false
             }
             when {
+                // Unparseable lanMark/supprtList: the payload would
+                // silently rewrite lanMark from 0 / skip the port
+                // check, so saving is blocked instead.
+                lanMark == null || support == null ->
+                    tr("اطلاعات VLAN از مودم کامل خوانده نشد؛ ذخیره غیرفعال است.")
                 count > 16 ->
                     tr("حداکثر ۱۶ VLAN مجاز است.")
                 ids.any { it == null || it !in 10..4095 } ->
@@ -2395,6 +2416,7 @@ internal fun VlanCard(client: ModemClient) {
                 else payload.put("vlanbindPort$i", bind)
             }
             val low = norm(json?.optString("lanMark"))
+                .removePrefix("0x").removePrefix("0X")
                 .toLongOrNull(16)?.and(0xFFFFL) ?: 0L
             val mark = if (count == 0) low
             else (((1L shl count) - 1L) shl 16) or low
@@ -2992,8 +3014,8 @@ internal fun SnmpCard(client: ModemClient) {
             fields = listOf(
                 sw("enable", "SNMP فعال باشد"),
                 nm("port", "پورت"),
-                tx("readCommunity", "Community خواندن"),
-                tx("writeCommunity", "Community نوشتن"),
+                pw("readCommunity", "Community خواندن"),
+                pw("writeCommunity", "Community نوشتن"),
                 tx("trapIp", "IP مقصد Trap"),
                 nm("trapPort", "پورت Trap"),
                 tx("authUsername", "نام کاربری احراز هویت"),
@@ -3660,9 +3682,14 @@ internal fun NetChangeCard(client: ModemClient) {
     /** Bindings from counters; missing indices keep GET value or empty. */
     fun buildBindings(mobileMode: Boolean): Map<String, String> {
         val out = mutableMapOf<String, String>()
-        out["wanRouter"] = bindings["wanRouter"] ?: "0"
-        out["wifi2Router"] = bindings["wifi2Router"] ?: "0"
-        out["wifi5Router"] = bindings["wifi5Router"] ?: "0"
+        // Mobile mode zeroes every WAN/Wi-Fi router binding, the
+        // un-indexed ones included, exactly like the panel.
+        out["wanRouter"] = if (mobileMode) "0"
+        else bindings["wanRouter"] ?: "0"
+        out["wifi2Router"] = if (mobileMode) "0"
+        else bindings["wifi2Router"] ?: "0"
+        out["wifi5Router"] = if (mobileMode) "0"
+        else bindings["wifi5Router"] ?: "0"
         val apnCount = normInt(apnNum) ?: 0
         val wanCount = normInt(wanNum) ?: 0
         for (i in 0..apnCount) {
@@ -4791,7 +4818,8 @@ internal fun EsimCard(client: ModemClient) {
         scope.launch {
             val cmd = if (action == "download") 250 else 249
             val result = withContext(Dispatchers.IO) {
-                client.getCmd(
+                // Write-like GET: serialized under the POST mutex.
+                client.actionCmd(
                     cmd,
                     if (action == "download") tr("دانلود eSIM")
                     else tr("بازنشانی eSIM")
@@ -4802,7 +4830,6 @@ internal fun EsimCard(client: ModemClient) {
                 !ModemClient.hasErrorIndicators(json) &&
                 json.has("flag") && json.optString("flag") == "1" &&
                 json.has("isSuccess") && json.optString("isSuccess") == "0"
-            busy = false
             status = if (ok) {
                 if (action == "download") tr("eSIM نصب شد.")
                 else tr("eSIM بازنشانی شد.")
@@ -4813,7 +4840,9 @@ internal fun EsimCard(client: ModemClient) {
                 result.error ?: tr("بازنشانی eSIM ناموفق بود")
             }
             statusError = !ok
+            // busy held through the reload.
             if (ok) loadInfo()
+            busy = false
         }
     }
 

@@ -306,4 +306,128 @@ class ModemClientTest {
         assertEquals(null, ModemClient.phonebookData(json("{\"data\":\"x\"}")))
         assertEquals(null, ModemClient.phonebookData(json("{\"data\":[1]}")))
     }
+
+    @Test
+    fun reservationLeaseFlagZeroSuccess() {
+        // cmd 115 lease save is judged flag=="0" like the panel.
+        assertTrue(ModemClient.successCheck(115, json("{\"flag\":\"0\"}"), true))
+        assertFalse(ModemClient.successCheck(115, json("{\"flag\":\"1\"}"), true))
+        // Missing flag on the POST is not an automatic success.
+        assertFalse(ModemClient.successCheck(115, json("{}"), true))
+        // The lease GET load is not judged by the save flag.
+        assertTrue(
+            ModemClient.successCheck(
+                115, json("{\"flag\":\"1\",\"datas\":[]}"), false
+            )
+        )
+    }
+
+    @Test
+    fun unicodeDigitsRejectedInIpValidators() {
+        // Devanagari digits: Char.isDigit() is true for them, but only
+        // ASCII/Persian/Arabic digits are accepted (normalized first).
+        val devanagari = "\u0967\u096f\u0968.\u0967\u096c\u096e.\u096d\u0966.\u0967"
+        assertFalse(Validators.isValidIpv4(devanagari))
+        assertEquals(null, Validators.ipv4ToLong(devanagari))
+        assertFalse(ModemClient.isPrivateIp(devanagari))
+        assertFalse(Validators.isValidIpv4("192.168.70.\u0967"))
+        // Persian/Arabic digits still normalize and pass.
+        assertTrue(Validators.isValidIpv4("۱۹۲٫۱۶۸٫۷۰٫۱"))
+        assertTrue(ModemClient.isPrivateIp("١٩٢.١٦٨.٧٠.١"))
+    }
+
+    @Test
+    fun datasMalformedAndErrorIndicatorsBlockChain() {
+        // Default-filter chain reads (23/32/21/26): malformed datas or
+        // an error indicator must block before any write.
+        assertEquals(null, ModemClient.datasList(json("{\"datas\":\"x\"}")))
+        assertEquals(null, ModemClient.datasList(json("{\"datas\":[1]}")))
+        assertEquals(
+            null,
+            ModemClient.datasList(json("{\"datas\":[{\"a\":1},null]}"))
+        )
+        assertTrue(
+            ModemClient.hasErrorIndicators(
+                json("{\"success\":false,\"datas\":[]}")
+            )
+        )
+        assertFalse(
+            ModemClient.hasErrorIndicators(json("{\"datas\":[]}"))
+        )
+        // Missing/null datas is still the legitimate empty list.
+        assertEquals(0, ModemClient.datasList(json("{}"))!!.length())
+        assertEquals(
+            0, ModemClient.datasList(json("{\"datas\":null}"))!!.length()
+        )
+    }
+
+    @Test
+    fun trafficGateAndPreserve() {
+        // Limit on: limitSize/unit/startDate all required.
+        assertTrue(trafficLoadedOk("1", "100", "1", "5"))
+        assertFalse(trafficLoadedOk("1", null, "1", "5"))
+        assertFalse(trafficLoadedOk("1", "100", null, "5"))
+        assertFalse(trafficLoadedOk("1", "100", "1", null))
+        assertFalse(trafficLoadedOk(null, "100", "1", "5"))
+        assertFalse(trafficLoadedOk("", null, null, null))
+        // Limit off: panel reads nothing else, save stays possible.
+        assertTrue(trafficLoadedOk("0", null, null, null))
+        assertTrue(trafficLoadedOk("0", "100", "1", "5"))
+        // Blank/invalid while off preserves the loaded values.
+        assertEquals(
+            Triple("100", "2", "5"),
+            trafficSaveValues(false, "", "9", "", "100", "2", "5")
+        )
+        assertEquals(
+            Triple("50", "0", "3"),
+            trafficSaveValues(true, "50", "0", "3", "100", "2", "5")
+        )
+        // Nothing ever loaded: panel-like defaults, never blanks.
+        assertEquals(
+            Triple("1", "1", "1"),
+            trafficSaveValues(false, "", "", "", "", "", "")
+        )
+    }
+
+    @Test
+    fun phonebookIdGate() {
+        assertTrue(phonebookIdValid(json("{\"Id\":3}")))
+        assertTrue(phonebookIdValid(json("{\"Id\":\"3\"}")))
+        assertFalse(phonebookIdValid(json("{}")))
+        assertFalse(phonebookIdValid(json("{\"Id\":null}")))
+        assertFalse(phonebookIdValid(json("{\"Id\":\"\"}")))
+        // Comma-carrying Id could delete several contacts via delId.
+        assertFalse(phonebookIdValid(json("{\"Id\":\"1,2\"}")))
+        assertFalse(phonebookIdValid(null))
+    }
+
+    @Test
+    fun maskingNumericIdentifiers() {
+        val input = JSONObject()
+            .put("imei_number", 356789012345678L)
+            .put("subscriber_ref", 989123456789L)
+            .put("signal", -85)
+            .put("frequency", 1850)
+        val masked = ModemClient.maskedCopy(input) as JSONObject
+        assertEquals("***", masked.getString("imei_number"))
+        assertEquals("***", masked.getString("subscriber_ref"))
+        assertEquals(-85, masked.getInt("signal"))
+        assertEquals(1850, masked.getInt("frequency"))
+    }
+
+    @Test
+    fun formPayloadJsonNullCountsAbsent() {
+        val spec = FormSpec(
+            title = "t", cmd = 1,
+            fields = listOf(FField("a", "a"), FField("b", "b"))
+        )
+        assertFalse(
+            formPayloadOk(spec, json("{\"a\":\"1\",\"b\":null}"))
+        )
+        assertTrue(
+            formPayloadOk(spec, json("{\"a\":\"1\",\"b\":\"\"}"))
+        )
+        assertFalse(ModemClient.present(json("{\"a\":null}"), "a"))
+        assertTrue(ModemClient.present(json("{\"a\":0}"), "a"))
+    }
 }

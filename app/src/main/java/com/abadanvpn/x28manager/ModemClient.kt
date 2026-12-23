@@ -47,13 +47,22 @@ data class CmdResult(
     /** Success notice to show instead of the generic saved text. */
     val notice: String? = null,
     /** Empty-body read: feature not implemented on this firmware. */
-    val unsupported: Boolean = false
+    val unsupported: Boolean = false,
+    /**
+     * The request was sent but its response was lost (timeout/EOF/empty
+     * or unreadable body): the action may already be applied. Callers
+     * must not blindly retry a non-idempotent action; [error] says so.
+     */
+    val uncertain: Boolean = false
 )
 
 open class ModemException(message: String) : Exception(message)
 
 /** Empty HTTP 200 body; typed so language of message cannot break checks. */
 class EmptyResponseException(message: String) : ModemException(message)
+
+/** Request bytes were sent but the response never (fully) arrived. */
+class UncertainResponseException(message: String) : ModemException(message)
 
 /**
  * Talks to the ZLT X28 Pro vendor panel exactly the way its own web UI does:
@@ -127,9 +136,17 @@ class ModemClient(private val context: Context, ipInput: String) {
         return out.toByteArray()
     }
 
-    private fun rawRequest(payload: JSONObject, refererPath: String): Pair<Int, String> {
+    private fun rawRequest(
+        payload: JSONObject,
+        refererPath: String,
+        uncertainOnLostResponse: Boolean = false
+    ): Pair<Int, String> {
         val url = URL("http://$ip/cgi-bin/http.cgi")
         val connection = openConnection(url)
+        // Once the body is written the modem may apply the action even
+        // if the answer is then lost; failures before that point (DNS/
+        // connect/refused) mean nothing was sent.
+        var sent = false
         try {
             connection.requestMethod = "POST"
             connection.connectTimeout = 8000
@@ -149,6 +166,7 @@ class ModemClient(private val context: Context, ipInput: String) {
             val body = payload.toString().toByteArray(Charsets.UTF_8)
             connection.setRequestProperty("Content-Length", body.size.toString())
             connection.outputStream.use { it.write(body) }
+            sent = true
 
             val code = connection.responseCode
             val stream = if (code in 200..299) {
@@ -159,22 +177,46 @@ class ModemClient(private val context: Context, ipInput: String) {
             val text = readCapped(stream, MAX_RESPONSE_BYTES)
                 .toString(Charsets.UTF_8).trim()
             return code to text
+        } catch (e: Exception) {
+            if (sent && uncertainOnLostResponse &&
+                e !is UncertainResponseException
+            ) {
+                throw UncertainResponseException(uncertainMessage())
+            }
+            throw e
         } finally {
             connection.disconnect()
         }
     }
 
-    private fun rawPost(payload: JSONObject, refererPath: String): JSONObject {
-        val (code, text) = rawRequest(payload, refererPath)
+    private fun uncertainMessage(): String = tr(
+        "ارسال شد ولی پاسخ مودم نرسید؛ ممکن است انجام شده باشد. " +
+            "قبل از تکرار، وضعیت فعلی را دوباره بخوان و بررسی کن."
+    )
+
+    private fun rawPost(
+        payload: JSONObject,
+        refererPath: String,
+        uncertainOnLostResponse: Boolean = false
+    ): JSONObject {
+        val (code, text) = rawRequest(payload, refererPath, uncertainOnLostResponse)
         if (code !in 200..299) {
             throw ModemException(tr("مودم خطای HTTP %s داد").format(code))
         }
         if (text.isEmpty()) {
+            // On a write, an empty 200 body is a lost answer, not proof
+            // the action did not happen.
+            if (uncertainOnLostResponse) {
+                throw UncertainResponseException(uncertainMessage())
+            }
             throw EmptyResponseException(tr("مودم پاسخ خالی داد (HTTP %s)").format(code))
         }
         return try {
             JSONObject(text)
         } catch (e: Exception) {
+            if (uncertainOnLostResponse) {
+                throw UncertainResponseException(uncertainMessage())
+            }
             throw ModemException(tr("پاسخ مودم قابل خواندن نبود: %s").format(text.take(120)))
         }
     }
@@ -331,13 +373,31 @@ class ModemClient(private val context: Context, ipInput: String) {
         )
     }
 
-    fun getCmd(cmd: Int, title: String, extra: JSONObject? = null): CmdResult {
+    fun getCmd(cmd: Int, title: String, extra: JSONObject? = null): CmdResult =
+        getCmdImpl(cmd, title, extra, writeLike = false)
+
+    /**
+     * Write-like action the panel sends as a GET (eSIM download/reset,
+     * WPS PIN/PBC, online-upgrade start, network rescan). Serialized
+     * under [postMutex] like a POST so it can never race a POST's
+     * rotating token or another action, and a lost response is
+     * reported as sent-but-unconfirmed instead of a plain failure.
+     */
+    fun actionCmd(cmd: Int, title: String, extra: JSONObject? = null): CmdResult =
+        postMutex.withLock { getCmdImpl(cmd, title, extra, writeLike = true) }
+
+    private fun getCmdImpl(
+        cmd: Int,
+        title: String,
+        extra: JSONObject?,
+        writeLike: Boolean
+    ): CmdResult {
         // Calibration / ENDC / system-log reads answer plain text, not JSON.
         if (cmd in RAW_TEXT_COMMANDS) return getRawCmd(cmd, title, extra)
         return try {
             val payload = basePayload(cmd, "GET")
             mergeExtra(payload, extra)
-            val result = rawPost(payload, "index.html")
+            val result = rawPost(payload, "index.html", writeLike)
             if (isSessionExpired(result)) {
                 expiredResult(cmd, title, result)
             } else if (successCheck(cmd, result, isPost = false)) {
@@ -348,6 +408,11 @@ class ModemClient(private val context: Context, ipInput: String) {
                     error = errorText(result)
                 )
             }
+        } catch (e: UncertainResponseException) {
+            CmdResult(
+                cmd, title, ok = false, error = e.message,
+                notice = e.message, uncertain = true
+            )
         } catch (e: Exception) {
             CmdResult(
                 cmd, title, ok = false, error = readError(e),
@@ -441,7 +506,7 @@ class ModemClient(private val context: Context, ipInput: String) {
                 val payload = basePayload(cmd, "POST").put("token", postToken)
                 mergeExtra(payload, extra)
                 val json = try {
-                    rawPost(payload, "index.html")
+                    rawPost(payload, "index.html", uncertainOnLostResponse = true)
                 } catch (e: Exception) {
                     // Rotate even when the request itself blew up: the
                     // panel may still have consumed the single-use token.
@@ -456,7 +521,17 @@ class ModemClient(private val context: Context, ipInput: String) {
                         )
                         return@withLock CmdResult(
                             cmd, title, ok = true, error = notice,
-                            sessionExpired = true, notice = notice
+                            sessionExpired = true, notice = notice,
+                            uncertain = true
+                        )
+                    }
+                    // Sent but the answer was lost (timeout/EOF/empty or
+                    // unreadable body): not a plain failure and never an
+                    // invitation to retry a non-idempotent action.
+                    if (e is UncertainResponseException) {
+                        return@withLock CmdResult(
+                            cmd, title, ok = false, error = e.message,
+                            notice = e.message, uncertain = true
                         )
                     }
                     throw e
@@ -622,10 +697,10 @@ class ModemClient(private val context: Context, ipInput: String) {
             if (parts.size != 4) return false
             val octets = parts.map { part ->
                 if (part.isEmpty() || part.length > 3 ||
-                    !part.all { it.isDigit() } ||
+                    !part.all { it in '0'..'9' } ||
                     (part.length > 1 && part.startsWith("0"))
                 ) return false
-                part.toInt()
+                part.toIntOrNull() ?: return false
             }
             if (octets.any { it !in 0..255 }) return false
             return when (octets[0]) {
@@ -664,7 +739,8 @@ class ModemClient(private val context: Context, ipInput: String) {
         // would misjudge half of them, so unknown commands ignore `flag`
         // (e.g. cmd 270 AT, where flag carries the result text).
         private val FLAG_ONE_SUCCESS = setOf(246, 260, 249, 250)
-        private val FLAG_ZERO_SUCCESS = setOf(290, 251, 458, 363, 255)
+        // 115 = IP-reservation lease save: panel judges it flag=="0".
+        private val FLAG_ZERO_SUCCESS = setOf(290, 251, 458, 363, 255, 115)
         // GET-shaped commands the panel still judges by message=="0".
         private val MESSAGE_ZERO_GET = setOf(288)
         // POST pages with no field check at all in the panel (any success
@@ -724,7 +800,7 @@ class ModemClient(private val context: Context, ipInput: String) {
         }
 
         /** Key present with a real value; JSON null counts as absent. */
-        private fun present(json: JSONObject, key: String): Boolean =
+        fun present(json: JSONObject, key: String): Boolean =
             json.has(key) && !json.isNull(key)
 
         /** Trimmed string form of a present value, else null. */
@@ -811,7 +887,11 @@ class ModemClient(private val context: Context, ipInput: String) {
             if (cmd in FLAG_ONE_SUCCESS && flag != null && flag != "1") {
                 return false
             }
-            if (cmd in FLAG_ZERO_SUCCESS && flag != null && flag != "0") {
+            // 115's flag=="0" rule is the lease *save* judgement; a
+            // lease GET carrying some other flag must not fail the load.
+            if (cmd in FLAG_ZERO_SUCCESS && flag != null && flag != "0" &&
+                (cmd != 115 || isPost)
+            ) {
                 return false
             }
             if (cmd == 244 && json.optString("random_ping").isEmpty()) return false
@@ -880,7 +960,9 @@ class ModemClient(private val context: Context, ipInput: String) {
             "session", "auth", "mac", "phone", "msisdn", "pin", "puk",
             "ssid", "hostname", "host_name", "device_sn", "module_sn",
             "psk", "secret", "community", "mobilnumber", "email",
-            "user", "cell", "enodeb", "ecgi", "ncgi", "plmn", "tac", "lac"
+            "user", "cell", "enodeb", "ecgi", "ncgi", "plmn", "tac", "lac",
+            "identifier", "subscriber", "account", "eid", "meid", "esn",
+            "uuid", "guid", "barcode"
         )
 
         private fun isSensitiveKey(key: String): Boolean {
@@ -927,6 +1009,17 @@ class ModemClient(private val context: Context, ipInput: String) {
                     out
                 }
                 is String -> maskString(value)
+                // Numeric identifiers (IMEI/IMSI/ICCID/phone sent as JSON
+                // numbers under an innocuous key) must not slip through
+                // just because they are not strings.
+                is Number -> {
+                    val digits = value.toString()
+                        .substringBefore('.').substringBefore('E')
+                        .substringBefore('e').trimStart('-', '+')
+                    if (digits.length >= 10 &&
+                        digits.all { it in '0'..'9' }
+                    ) "***" else value
+                }
                 else -> value
             }
         }

@@ -92,7 +92,8 @@ internal fun formPayloadOk(spec: FormSpec, json: JSONObject?): Boolean =
         // enable saving defaults over the fields the modem omitted.
         // Missing fields keep saving disabled; the retry button remains.
         spec.fields.filter { it.type != FType.READONLY }
-            .all { json.has(it.key) }
+            // JSON null counts as absent, not as a loaded value.
+            .all { ModemClient.present(json, it.key) }
 
 @Composable
 internal fun GenericFormCard(client: ModemClient, spec: FormSpec) {
@@ -336,7 +337,8 @@ internal fun GenericFormCard(client: ModemClient, spec: FormSpec) {
                         statusError = !result.ok
                         if (result.ok) {
                             if (spec.reloadDelayMs > 0) delay(spec.reloadDelayMs)
-                            busy = false
+                            // busy held through delay+reload; load()
+                            // clears it, finally{} below is the backstop.
                             load(keepStatus = true)
                         }
                     } finally {

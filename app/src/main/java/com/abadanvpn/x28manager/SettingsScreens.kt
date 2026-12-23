@@ -74,7 +74,9 @@ internal fun ConfirmDialog(
 internal fun StatusLine(message: String?, isError: Boolean = false) {
     if (!message.isNullOrEmpty()) {
         Text(
-            message,
+            // Stored statuses re-localize on a FA/EN switch where the
+            // exact string is in the dictionary (see trStatus).
+            trStatus(message),
             color = if (isError) Color(0xFFFCA5A5) else Color(0xFF6EE7B7),
             fontSize = 14.sp
         )
@@ -285,7 +287,8 @@ private fun WifiBandCard(client: ModemClient, cmd: Int, title: String) {
                     val result = withContext(Dispatchers.IO) {
                         client.postCmd(cmd, title, extra)
                     }
-                    busy = false
+                    // busy held through the reload delay so the form
+                    // cannot be edited/re-saved while the modem applies.
                     if (result.ok) {
                         status = tr("ذخیره شد؛ در حال خواندن دوباره از مودم…")
                         statusError = false
@@ -298,6 +301,7 @@ private fun WifiBandCard(client: ModemClient, cmd: Int, title: String) {
                         status = result.error ?: tr("ذخیره ناموفق بود")
                         statusError = true
                     }
+                    busy = false
                 }
             }
         )
@@ -648,7 +652,7 @@ internal fun ApnTab(client: ModemClient) {
                             JSONObject().put("apn_list", array)
                         )
                     }
-                    busy = false
+                    // busy held through the reload delay.
                     if (result.ok) {
                         delay(2000)
                         load(keepFormOnFailure = true)
@@ -660,6 +664,7 @@ internal fun ApnTab(client: ModemClient) {
                         status = result.error ?: tr("ذخیره‌ی APN ناموفق بود")
                         statusError = true
                     }
+                    busy = false
                 }
             }
         )
@@ -1497,15 +1502,16 @@ internal fun NetworkSystemTab(
                             JSONObject().put("dialMode", if (target) "1" else "0")
                         )
                     }
-                    busy = false
                     status = if (result.ok) {
                         if (target) tr("دیتا روشن شد.") else tr("دیتا خاموش شد.")
                     } else {
                         result.error ?: tr("تغییر دیتا ناموفق بود")
                     }
                     statusError = !result.ok
+                    // busy held through the reload delay.
                     delay(3000)
                     load()
+                    busy = false
                 }
             }
         )

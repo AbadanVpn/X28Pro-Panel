@@ -341,6 +341,51 @@ private fun InternetFormCard(
 
 // ------------------------------------------------------------ traffic
 
+/**
+ * Traffic load gate. The panel reads nothing but limitSwitch while the
+ * limit is off, so limitSize/unit/startDate are only required when the
+ * loaded limit is on; when it is on, all three must be present or a
+ * save would overwrite them with defaults.
+ */
+internal fun trafficLoadedOk(
+    limitSwitch: String?,
+    limitSize: String?,
+    unit: String?,
+    startDate: String?
+): Boolean {
+    if (limitSwitch.isNullOrBlank()) return false
+    val on = limitSwitch.trim() == "1" || limitSwitch.trim() == "true"
+    if (!on) return true
+    return !limitSize.isNullOrBlank() && !unit.isNullOrBlank() &&
+        !startDate.isNullOrBlank()
+}
+
+/**
+ * Values actually posted for a traffic save: a blank/invalid field
+ * while the limit is off preserves the loaded value instead of wiping
+ * it (panel defaults only when nothing was ever loaded).
+ */
+internal fun trafficSaveValues(
+    limitOn: Boolean,
+    limitSize: String,
+    unit: String,
+    startDate: String,
+    loadedLimitSize: String,
+    loadedUnit: String,
+    loadedStartDate: String
+): Triple<String, String, String> {
+    val size = Validators.normalizeDigits(limitSize).trim()
+        .ifEmpty { loadedLimitSize.ifEmpty { "1" } }
+    val unitValue = unit.trim().takeIf { it in listOf("0", "1", "2") }
+        ?: loadedUnit.takeIf { it in listOf("0", "1", "2") } ?: "1"
+    val day = Validators.normalizeDigits(startDate).trim()
+    val dayValue = if (day.toIntOrNull() in 1..28) day
+    else loadedStartDate.takeIf {
+        Validators.normalizeDigits(it).trim().toIntOrNull() in 1..28
+    }?.let { Validators.normalizeDigits(it).trim() } ?: "1"
+    return Triple(size, unitValue, dayValue)
+}
+
 @Composable
 internal fun TrafficCard(client: ModemClient) {
     val scope = rememberCoroutineScope()
@@ -350,6 +395,10 @@ internal fun TrafficCard(client: ModemClient) {
     var limitSize by remember { mutableStateOf("") }
     var unit by remember { mutableStateOf("1") }
     var startDate by remember { mutableStateOf("1") }
+    // As loaded from the modem, for preserve-on-save while off.
+    var loadedLimitSize by remember { mutableStateOf("") }
+    var loadedUnit by remember { mutableStateOf("") }
+    var loadedStartDate by remember { mutableStateOf("") }
     var usedMb by remember { mutableStateOf<Double?>(null) }
     var calibrateValue by remember { mutableStateOf("") }
     var calibrateUnit by remember { mutableStateOf("1") }
@@ -363,17 +412,27 @@ internal fun TrafficCard(client: ModemClient) {
         try {
             val result = withContext(Dispatchers.IO) { client.getCmd(337, tr("ترافیک")) }
             val json = result.json
-            // limitSwitch is required; with the limit on, startDate too.
-            // An empty/partial reply must not enable saving defaults.
+            // limitSwitch is required; with the limit on, limitSize,
+            // unit and startDate too. While off the panel reads
+            // nothing else, so a save stays possible and preserves
+            // whatever was loaded. An empty/partial reply with the
+            // limit on must not enable saving defaults over it.
             loadedOk = result.ok && json != null &&
                 !ModemClient.hasErrorIndicators(json) &&
-                json.hasValue("limitSwitch") &&
-                json.hasValue("startDate")
+                trafficLoadedOk(
+                    json.str("limitSwitch").ifEmpty { null },
+                    json.str("limitSize").ifEmpty { null },
+                    json.str("flow_limit_unit").ifEmpty { null },
+                    json.str("startDate").ifEmpty { null }
+                )
             if (loadedOk && json != null) {
                 limitOn = json.switchOn("limitSwitch")
-                limitSize = json.str("limitSize")
-                unit = json.str("flow_limit_unit").ifEmpty { "1" }
-                startDate = json.str("startDate").ifEmpty { "1" }
+                loadedLimitSize = json.str("limitSize")
+                loadedUnit = json.str("flow_limit_unit")
+                loadedStartDate = json.str("startDate")
+                limitSize = loadedLimitSize
+                unit = loadedUnit.ifEmpty { "1" }
+                startDate = loadedStartDate.ifEmpty { "1" }
                 usedMb = json.str("mon_download_flow").toDoubleOrNull()
                 if (!keepStatus) {
                     status = null
@@ -393,7 +452,10 @@ internal fun TrafficCard(client: ModemClient) {
 
     fun validate(action: String): String? {
         val day = Validators.normalizeDigits(startDate).trim().toIntOrNull()
-        if (action == "save" && (day == null || day !in 1..28)) {
+        // While the limit is off the panel does not read startDate, so
+        // saving (e.g. just turning the limit off) is not blocked by a
+        // missing/invalid day; the loaded day is preserved instead.
+        if (action == "save" && limitOn && (day == null || day !in 1..28)) {
             return tr("روز شروع دوره باید بین ۱ تا ۲۸ باشد.")
         }
         if (action == "save" && limitOn) {
@@ -548,11 +610,19 @@ internal fun TrafficCard(client: ModemClient) {
                                 .put("statisticsReset", "1")
                                 .put("usedFlow", mb.toLong().toString())
                         }
-                        else -> JSONObject()
-                            .put("limitSwitch", if (limitOn) 1 else 0)
-                            .put("limitSize", Validators.normalizeDigits(limitSize).trim())
-                            .put("flow_limit_unit", unit)
-                            .put("startDate", Validators.normalizeDigits(startDate).trim())
+                        else -> {
+                            val (size, unitValue, dayValue) =
+                                trafficSaveValues(
+                                    limitOn, limitSize, unit, startDate,
+                                    loadedLimitSize, loadedUnit,
+                                    loadedStartDate
+                                )
+                            JSONObject()
+                                .put("limitSwitch", if (limitOn) 1 else 0)
+                                .put("limitSize", size)
+                                .put("flow_limit_unit", unitValue)
+                                .put("startDate", dayValue)
+                        }
                     }
                     val result = withContext(Dispatchers.IO) {
                         client.postCmd(337, tr("ترافیک"), payload)
@@ -623,7 +693,24 @@ internal fun SimPinCard(client: ModemClient) {
         }
     }
 
+    // Attempts left, parsed as a number: unknown (missing/non-numeric)
+    // or exhausted (<= 0) disables the action instead of guessing.
+    val pinLeftCount = Validators.normalizeDigits(pinLeft).trim()
+        .toIntOrNull()
+    val pukLeftCount = Validators.normalizeDigits(pukLeft).trim()
+        .toIntOrNull()
+    val pinActionEnabled = pinLeftCount != null && pinLeftCount > 0
+    val pukActionEnabled = pukLeftCount != null && pukLeftCount > 0
+
     fun validate(action: String): String? {
+        if (action in listOf("enable", "disable", "unlock", "change") &&
+            !pinActionEnabled
+        ) {
+            return tr("تعداد تلاش باقی‌مانده‌ی PIN مشخص نیست یا تمام شده است؛ PIN وارد نکن.")
+        }
+        if (action == "puk" && !pukActionEnabled) {
+            return tr("تعداد تلاش باقی‌مانده‌ی PUK مشخص نیست یا تمام شده است؛ PUK وارد نکن.")
+        }
         val validPin = pin.length in 4..8
         val validNew = newPin.length in 4..8 && newPin == confirmPin
         return when (action) {
@@ -693,13 +780,18 @@ internal fun SimPinCard(client: ModemClient) {
             tr("هشدار: PIN اشتباه چند بار پشت سر هم، سیم‌کارت را قفل می‌کند و PUK اشتباه آن را برای همیشه می‌سوزاند."),
             color = Color(0xFFFCA5A5), fontSize = 13.sp
         )
-        if (pinLeft == "0") {
+        if (pinLeftCount != null && pinLeftCount <= 0) {
             Text(
                 tr("تلاش PIN تمام شده است؛ دیگر PIN وارد نکن و فقط از PUK استفاده کن."),
                 color = Color(0xFFFCA5A5), fontSize = 13.sp
             )
+        } else if (loadedOk && pinLeftCount == null) {
+            Text(
+                tr("تعداد تلاش باقی‌مانده‌ی PIN از مودم خوانده نشد؛ برای امنیت، کارهای PIN غیرفعال است."),
+                color = Color(0xFFFCA5A5), fontSize = 13.sp
+            )
         }
-        if (pukLeft == "0") {
+        if (pukLeftCount != null && pukLeftCount <= 0) {
             Text(
                 tr("تلاش PUK تمام شده است؛ سیم‌کارت ممکن است برای همیشه سوخته باشد."),
                 color = Color(0xFFFCA5A5), fontSize = 13.sp
@@ -710,12 +802,12 @@ internal fun SimPinCard(client: ModemClient) {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
                 onClick = { requestConfirm(if (pinSwitchOn) "disable" else "enable") },
-                enabled = !busy && loadedOk && pinLeft != "0"
+                enabled = !busy && loadedOk && pinActionEnabled
             ) {
                 Text(if (pinSwitchOn) tr("خاموش کردن بررسی PIN") else tr("روشن کردن بررسی PIN"))
             }
             if (pinLocked) {
-                OutlinedButton(onClick = { requestConfirm("unlock") }, enabled = !busy && loadedOk && pinLeft != "0") {
+                OutlinedButton(onClick = { requestConfirm("unlock") }, enabled = !busy && loadedOk && pinActionEnabled) {
                     Text(tr("باز کردن قفل با PIN"))
                 }
             }
@@ -725,7 +817,7 @@ internal fun SimPinCard(client: ModemClient) {
         Spacer(Modifier.height(6.dp))
         pinField(tr("PIN جدید"), newPin) { newPin = it }
         pinField(tr("تکرار PIN جدید"), confirmPin) { confirmPin = it }
-        Button(onClick = { requestConfirm("change") }, enabled = !busy && loadedOk && pinLeft != "0") {
+        Button(onClick = { requestConfirm("change") }, enabled = !busy && loadedOk && pinActionEnabled) {
             Text(tr("تغییر PIN"))
         }
         if (pukLocked) {
@@ -733,7 +825,7 @@ internal fun SimPinCard(client: ModemClient) {
             Text(tr("باز کردن با PUK"), fontWeight = FontWeight.Bold, color = Color.White)
             Spacer(Modifier.height(6.dp))
             pinField(tr("کد PUK (۸ رقم)"), puk) { puk = it }
-            Button(onClick = { requestConfirm("puk") }, enabled = !busy && loadedOk && pukLeft != "0") {
+            Button(onClick = { requestConfirm("puk") }, enabled = !busy && loadedOk && pukActionEnabled) {
                 Text(tr("باز کردن قفل با PUK و ثبت PIN جدید"))
             }
         }
@@ -1072,7 +1164,8 @@ internal fun NetworkExtrasCard(client: ModemClient) {
                 scope.launch {
                     if (action == "rescan") {
                         val result = withContext(Dispatchers.IO) {
-                            client.getCmd(288, tr("جست‌وجوی شبکه"))
+                            // Write-like GET: serialized via actionCmd.
+                            client.actionCmd(288, tr("جست‌وجوی شبکه"))
                         }
                         val ok = result.ok && result.json.str("message") == "0"
                         status = if (ok) tr("انجام شد.")
@@ -1381,6 +1474,21 @@ internal fun PlmnCard(client: ModemClient) {
 
 // ------------------------------------------------------------ phonebook
 
+/**
+ * A phonebook row Id is only usable for edit/delete when it is a plain
+ * non-negative number (JSON number or digit string). Missing, null,
+ * blank or comma-carrying values are rejected: delId accepts a
+ * comma-joined list, so a crafted Id could delete several contacts.
+ */
+internal fun phonebookIdValid(contact: JSONObject?): Boolean {
+    if (contact == null || !ModemClient.present(contact, "Id")) {
+        return false
+    }
+    val raw = contact.opt("Id")
+    val text = Validators.normalizeDigits(raw?.toString().orEmpty()).trim()
+    return text.isNotEmpty() && text.all { it in '0'..'9' }
+}
+
 @Composable
 internal fun PhonebookTab(client: ModemClient) {
     val scope = rememberCoroutineScope()
@@ -1558,6 +1666,10 @@ internal fun PhonebookTab(client: ModemClient) {
             Text(tr("مخاطبی ثبت نشده است."), color = Muted)
         }
         contacts.forEach { contact ->
+            // Edit/delete need a valid numeric Id: a missing/blank/
+            // comma-carrying Id could edit or delete the wrong (or
+            // several) contacts, so those rows stay read-only.
+            val validId = phonebookIdValid(contact)
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
@@ -1577,11 +1689,23 @@ internal fun PhonebookTab(client: ModemClient) {
                         ).filter { it.isNotBlank() }.joinToString(" • "),
                         fontSize = 12.sp, color = Muted
                     )
+                    if (!validId) {
+                        Text(
+                            tr("شناسه‌ی این مخاطب معتبر نیست؛ ویرایش و حذف آن غیرفعال است."),
+                            fontSize = 12.sp, color = Color(0xFFFCA5A5)
+                        )
+                    }
                 }
-                TextButton(onClick = { editing = contact }, enabled = !busy && loadedOk) {
+                TextButton(
+                    onClick = { editing = contact },
+                    enabled = !busy && loadedOk && validId
+                ) {
                     Text(tr("ویرایش"))
                 }
-                TextButton(onClick = { deleting = contact }, enabled = !busy && loadedOk) {
+                TextButton(
+                    onClick = { deleting = contact },
+                    enabled = !busy && loadedOk && validId
+                ) {
                     Text(tr("حذف"), color = Color(0xFFFCA5A5))
                 }
             }
@@ -1618,6 +1742,13 @@ internal fun PhonebookTab(client: ModemClient) {
             },
             onSave = { payload ->
                 val isEdit = editing != null
+                if (isEdit && !phonebookIdValid(editing)) {
+                    adding = false
+                    editing = null
+                    status = tr("شناسه‌ی این مخاطب معتبر نیست؛ ویرایش و حذف آن غیرفعال است.")
+                    statusError = true
+                    return@PhonebookEditDialog
+                }
                 adding = false
                 editing = null
                 busy = true
@@ -1642,6 +1773,11 @@ internal fun PhonebookTab(client: ModemClient) {
             onDismiss = { deleting = null },
             onConfirm = {
                 deleting = null
+                if (!phonebookIdValid(contact)) {
+                    status = tr("شناسه‌ی این مخاطب معتبر نیست؛ ویرایش و حذف آن غیرفعال است.")
+                    statusError = true
+                    return@ConfirmDialog
+                }
                 busy = true
                 scope.launch {
                     val result = withContext(Dispatchers.IO) {

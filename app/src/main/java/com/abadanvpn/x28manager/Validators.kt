@@ -31,9 +31,13 @@ internal object Validators {
         val parts = normalizeDigits(value).trim().split(".")
         if (parts.size != 4) return false
         return parts.all { part ->
-            part.isNotEmpty() && part.length <= 3 && part.all { it.isDigit() } &&
+            // Only ASCII digits after Persian/Arabic normalization:
+            // Char.isDigit() also accepts other Unicode digits (e.g.
+            // Devanagari), which must not reach toInt()/the modem.
+            part.isNotEmpty() && part.length <= 3 &&
+                part.all { it in '0'..'9' } &&
                 (part.length == 1 || !part.startsWith("0")) &&
-                part.toInt() in 0..255
+                (part.toIntOrNull() ?: -1) in 0..255
         }
     }
 
@@ -41,7 +45,9 @@ internal object Validators {
     fun ipv4ToLong(value: String): Long? {
         if (!isValidIpv4(value)) return null
         return normalizeDigits(value).trim().split(".")
-            .fold(0L) { acc, part -> (acc shl 8) or part.toLong() }
+            .fold(0L) { acc, part ->
+                (acc shl 8) or (part.toLongOrNull() ?: return null)
+            }
     }
 
     /** Single IPv4 or an inclusive "begin-end" IPv4 range with begin <= end. */
@@ -71,7 +77,8 @@ internal object Validators {
     /** Canonical AA:BB:CC:DD:EE:FF form, or the input unchanged if invalid. */
     fun normalizeMac(value: String): String {
         if (!isValidMac(value)) return value.trim()
-        val hex = normalizeDigits(value).filter { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' }
+        val hex = normalizeDigits(value)
+            .filter { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
         return hex.uppercase().chunked(2).joinToString(":")
     }
 
@@ -197,7 +204,7 @@ internal object Validators {
     fun isValidPanelPassword(value: String): Boolean {
         if (value.length !in 8..63) return false
         if (value.any { it == ' ' || it.code > 0xFF }) return false
-        val hasDigit = value.any { it.isDigit() }
+        val hasDigit = value.any { it in '0'..'9' }
         val hasLetter = value.any { it.isLetter() }
         val hasSpecial = value.any {
             it in "`~!@%#\$^&*()=|{}':;',\\[\\].<>-_/?+"
