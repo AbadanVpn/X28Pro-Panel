@@ -1,13 +1,16 @@
 package com.abadanvpn.x28manager
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -30,8 +33,11 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
@@ -792,6 +798,7 @@ private fun WifiRulesCard(
     var adding by remember(cmd, title) { mutableStateOf(false) }
 
     suspend fun load() {
+        busy = true
         val result = withContext(Dispatchers.IO) {
             client.getCmd(cmd, title, JSONObject().put("getfun", true))
         }
@@ -818,6 +825,7 @@ private fun WifiRulesCard(
                 }
             }
         }
+        busy = false
         loaded = true
         if (!loadedOk) {
             status = if (hasNonObject) {
@@ -1031,6 +1039,7 @@ internal fun AuxSsidCard(client: ModemClient, cmd: Int, subcmd: Int, title: Stri
     var confirm by remember(title) { mutableStateOf(false) }
 
     suspend fun load() {
+        busy = true
         // Panel first reads the main SSID: aux is forced off while main is off.
         val main = withContext(Dispatchers.IO) {
             client.getCmd(cmd, title, JSONObject().put("subcmd", 0))
@@ -1069,6 +1078,7 @@ internal fun AuxSsidCard(client: ModemClient, cmd: Int, subcmd: Int, title: Stri
             else listObj.keys().asSequence()
                 .map { b64Decode(listObj.optString(it)) }.toList()
         }
+        busy = false
         loaded = true
         if (!loadedOk) {
             status = result.error ?: main.error
@@ -1345,6 +1355,7 @@ internal fun WifiPowerCard(client: ModemClient) {
     var confirm by remember { mutableStateOf(false) }
 
     suspend fun load() {
+        busy = true
         val result = withContext(Dispatchers.IO) {
             client.getCmd(411, tr("پوشش وای‌فای (قدرت آنتن)"))
         }
@@ -1363,6 +1374,7 @@ internal fun WifiPowerCard(client: ModemClient) {
                 statusError = false
             }
         }
+        busy = false
         loaded = true
         if (!loadedOk) {
             status = result.error ?: tr("خواندن از مودم ناموفق بود؛ ذخیره غیرفعال است.")
@@ -1486,6 +1498,7 @@ internal fun WpsCard(client: ModemClient, subcmd: Int, title: String) {
     var pendingAction by remember(title) { mutableStateOf<String?>(null) }
 
     suspend fun load() {
+        busy = true
         val result = withContext(Dispatchers.IO) {
             client.getCmd(132, title, JSONObject().put("subcmd", subcmd))
         }
@@ -1514,6 +1527,7 @@ internal fun WpsCard(client: ModemClient, subcmd: Int, title: String) {
                 statusError = false
             }
         }
+        busy = false
         loaded = true
         if (!loadedOk) {
             status = result.error ?: main.error
@@ -1749,6 +1763,7 @@ internal fun WifiMacListCard(client: ModemClient, subcmd: String, title: String)
     var confirm by remember(title) { mutableStateOf(false) }
 
     suspend fun load() {
+        busy = true
         val result = withContext(Dispatchers.IO) {
             client.getCmd(278, title, JSONObject().put("subcmd", subcmd))
         }
@@ -1764,7 +1779,10 @@ internal fun WifiMacListCard(client: ModemClient, subcmd: String, title: String)
             (0 until macListArray.length()).any {
                 macListArray.optJSONObject(it) == null
             }
-        loadedOk = result.ok && result.json != null &&
+        val macDatas = result.json?.optJSONObject("datas")
+        loadedOk = result.ok && result.json != null && macDatas != null &&
+            macDatas.optString("macfilter") in listOf("close", "allow", "deny") &&
+            macDatas.optJSONArray("maclist") != null &&
             !ModemClient.hasErrorIndicators(result.json) && !hasNonObject
         if (loadedOk) {
             val datas = result.json?.optJSONObject("datas")
@@ -1788,6 +1806,7 @@ internal fun WifiMacListCard(client: ModemClient, subcmd: String, title: String)
                 statusError = false
             }
         }
+        busy = false
         loaded = true
         if (!loadedOk) {
             status = if (hasNonObject) {
@@ -1973,7 +1992,38 @@ internal fun WifiMacListCard(client: ModemClient, subcmd: String, title: String)
     }
 }
 
-/** Wi-Fi QR payload as copyable text (panel builds it client-side; no QR library here). */
+/** Renders the QR code image (white background, quiet zone) for [payload]. */
+@Composable
+internal fun QrImage(payload: String) {
+    val matrix = remember(payload) {
+        runCatching { QrCode.encode(payload) }.getOrNull()
+    }
+    if (matrix == null) {
+        Text(tr("ساخت تصویر QR ناموفق بود."), color = Muted, fontSize = 13.sp)
+        return
+    }
+    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+        Canvas(Modifier.size(220.dp)) {
+            val quiet = 4
+            val total = matrix.size + quiet * 2
+            val cell = size.minDimension / total
+            drawRect(Color.White, size = Size(cell * total, cell * total))
+            for (y in matrix.indices) {
+                for (x in matrix.indices) {
+                    if (matrix[y][x]) {
+                        drawRect(
+                            Color.Black,
+                            topLeft = Offset((x + quiet) * cell, (y + quiet) * cell),
+                            size = Size(cell, cell)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** Wi-Fi QR code image + copyable payload text for both bands. */
 @Composable
 internal fun WifiQrCard(client: ModemClient) {
     val clipboard = LocalClipboardManager.current
@@ -2031,7 +2081,7 @@ internal fun WifiQrCard(client: ModemClient) {
     }
 
     LaunchedEffect(Unit) { load() }
-    SectionCard(tr("متن QR وای‌فای")) {
+    SectionCard(tr("کد QR وای‌فای")) {
         if (!loaded) {
             Text(tr("در حال خواندن از مودم…"), color = Muted)
             return@SectionCard
@@ -2039,8 +2089,22 @@ internal fun WifiQrCard(client: ModemClient) {
         payloads.forEach { (label, payload) ->
             Text(tr(label), color = Muted, fontSize = 13.sp)
             if (payload.startsWith("WIFI:")) {
+                QrImage(payload)
+                Spacer(Modifier.height(6.dp))
                 Text(payload, fontSize = 14.sp)
-                OutlinedButton(onClick = { clipboard.setText(AnnotatedString(payload)) }) {
+                val ctx = LocalContext.current
+                OutlinedButton(onClick = {
+                    // QR payload contains the Wi-Fi password: mark the
+                    // clip sensitive so Android hides its preview.
+                    val clip = android.content.ClipData.newPlainText("wifi-qr", payload)
+                    if (android.os.Build.VERSION.SDK_INT >= 33) {
+                        clip.description.extras = android.os.PersistableBundle().apply {
+                            putBoolean("android.content.extra.IS_SENSITIVE", true)
+                        }
+                    }
+                    (ctx.getSystemService(android.content.Context.CLIPBOARD_SERVICE)
+                        as android.content.ClipboardManager).setPrimaryClip(clip)
+                }) {
                     Text(tr("کپی متن QR"))
                 }
             } else {
@@ -2056,7 +2120,7 @@ internal fun WifiQrCard(client: ModemClient) {
         }
         Spacer(Modifier.height(6.dp))
         Text(
-            tr("این متن را در هر برنامه‌ی ساخت QR بگذار تا کد اتصال وای‌فای ساخته شود؛ رمز وای‌فای داخلش هست، مراقب اشتراک‌گذاری‌اش باش."),
+            tr("با دوربین گوشی این کد را اسکن کن تا به وای‌فای وصل شوی؛ رمز وای‌فای داخلش هست، مراقب اشتراک‌گذاری‌اش باش."),
             color = Muted, fontSize = 13.sp
         )
     }
@@ -3135,10 +3199,12 @@ internal fun IpPassthroughCard(client: ModemClient) {
         successCheck = { result ->
             val json = wifiStrictBase(result)
             json != null && (
-                (json.has("flag") &&
-                    json.opt("flag")?.toString()?.trim() == "0") ||
-                    (json.has("message") &&
-                        json.opt("message")?.toString()?.trim() == "")
+                if (json.has("flag")) {
+                    json.opt("flag")?.toString()?.trim() == "0"
+                } else {
+                    json.has("message") &&
+                        json.opt("message")?.toString()?.trim() == ""
+                }
                 )
         },
         buildPayload = { values, _ ->
@@ -3189,10 +3255,12 @@ internal fun IpPassthroughCard(client: ModemClient) {
         successCheck = { result ->
             val json = wifiStrictBase(result)
             json != null && (
-                (json.has("flag") &&
-                    json.opt("flag")?.toString()?.trim() == "0") ||
-                    (json.has("message") &&
-                        json.opt("message")?.toString()?.trim() == "")
+                if (json.has("flag")) {
+                    json.opt("flag")?.toString()?.trim() == "0"
+                } else {
+                    json.has("message") &&
+                        json.opt("message")?.toString()?.trim() == ""
+                }
                 )
         },
         buildPayloadFor = { values, count, _ ->
@@ -3330,6 +3398,7 @@ internal fun ArpAgingCard(client: ModemClient) {
     var confirm by remember { mutableStateOf(false) }
 
     suspend fun load() {
+        busy = true
         val result = withContext(Dispatchers.IO) { client.getCmd(258, tr("زمان ماندگاری ARP")) }
         loadedOk = result.ok && result.json != null &&
             !ModemClient.hasErrorIndicators(result.json) &&
@@ -3341,6 +3410,7 @@ internal fun ArpAgingCard(client: ModemClient) {
                 statusError = false
             }
         }
+        busy = false
         loaded = true
         if (!loadedOk) {
             status = result.error ?: tr("خواندن از مودم ناموفق بود؛ ذخیره غیرفعال است.")
@@ -3605,6 +3675,7 @@ internal fun NetChangeCard(client: ModemClient) {
     }
 
     suspend fun load() {
+        busy = true
         val r277 = withContext(Dispatchers.IO) {
             client.getCmd(277, tr("حالت شبکه — وضعیت فعلی"))
         }
@@ -3639,8 +3710,7 @@ internal fun NetChangeCard(client: ModemClient) {
         // mobile mode, which only needs cmd 277.
         loaded302Ok = r302.ok && j302 != null &&
             !ModemClient.hasErrorIndicators(j302) &&
-            listOf("NatEnable", "IpVersion", "IpMode", "uisMode")
-                .all { j302.has(it) }
+            bbKeys.all { j302.has(it) }
         loadedOk = r277.ok && j277 != null &&
             !ModemClient.hasErrorIndicators(j277) &&
             j277.optString("networkMode") in listOf("1", "2", "3", "4", "5", "7") &&
@@ -3686,6 +3756,7 @@ internal fun NetChangeCard(client: ModemClient) {
                 statusError = false
             }
         }
+        busy = false
         loaded = true
         when {
             !loadedOk -> {
@@ -4204,8 +4275,11 @@ internal fun NetChangeCard(client: ModemClient) {
                                         JSONObject().put("sfpIpaSwitch", "0")
                                     )
                                 }
-                                sideOk = wifiFlagIs(side, "0") ||
+                                sideOk = if (side.json?.has("flag") == true) {
+                                    wifiFlagIs(side, "0")
+                                } else {
                                     wifiSuccessTruthy(side)
+                                }
                                 sideMessage = if (sideOk) {
                                     tr("تنظیم جانبی SFP/IPA هم اعمال شد.")
                                 } else {
@@ -4348,6 +4422,7 @@ internal fun L2tpv3Card(client: ModemClient) {
     )
 
     suspend fun load() {
+        busy = true
         val result = withContext(Dispatchers.IO) {
             client.getCmd(279, tr("L2TPv3 — تونل‌ها"))
         }
@@ -4367,7 +4442,7 @@ internal fun L2tpv3Card(client: ModemClient) {
             }
         loadedOk = result.ok && result.json != null &&
             !ModemClient.hasErrorIndicators(result.json) &&
-            result.json.has("l2tpv3Switch") && !hasNonObject
+            result.json.has("l2tpv3Switch") && datasArray != null && !hasNonObject
         if (loadedOk) {
             switchOn = result.json?.optString("l2tpv3Switch") == "1"
             tunnels.clear()
@@ -4382,6 +4457,7 @@ internal fun L2tpv3Card(client: ModemClient) {
                 statusError = false
             }
         }
+        busy = false
         loaded = true
         if (!loadedOk) {
             status = if (hasNonObject) {
@@ -4862,6 +4938,7 @@ internal fun SimUnlockCard(client: ModemClient) {
     var confirm by remember { mutableStateOf(false) }
 
     suspend fun load() {
+        busy = true
         val result = withContext(Dispatchers.IO) {
             client.getCmd(
                 340, tr("آنلاک سیم‌کارت (NCK)"),
@@ -4880,6 +4957,7 @@ internal fun SimUnlockCard(client: ModemClient) {
                 statusError = false
             }
         }
+        busy = false
         loaded = true
         if (!loadedOk) {
             status = result.error ?: tr("خواندن از مودم ناموفق بود؛ ذخیره غیرفعال است.")
@@ -5129,7 +5207,7 @@ internal fun MeshCard(client: ModemClient) {
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
-                onClick = { pairConfirm = true },
+                onClick = { scope.launch { loadMeshState(); if (meshSavedOn) pairConfirm = true } },
                 enabled = !pairBusy && meshStateKnown && meshSavedOn
             ) { Text(tr("شروع جفت‌سازی")) }
             OutlinedButton(

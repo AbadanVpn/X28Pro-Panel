@@ -89,7 +89,7 @@ class LogicTest {
     @Test
     fun networkModeListExact() {
         assertEquals(
-            listOf("2", "4", "40", "20", "6", "C", "10", "1C", "1F"),
+            listOf("2", "4", "40", "20", "6", "C", "10", "1C", "1E"),
             NETWORK_MODES.map { it.first }
         )
     }

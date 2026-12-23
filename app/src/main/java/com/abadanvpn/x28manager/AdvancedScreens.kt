@@ -46,7 +46,7 @@ import org.json.JSONObject
 internal val NETWORK_MODES = listOf(
     "2" to "فقط 3G", "4" to "فقط 4G", "40" to "فقط 4G TDD",
     "20" to "فقط 4G FDD", "6" to "4G/3G", "C" to "فقط 5G NSA",
-    "10" to "فقط 5G SA", "1C" to "5G (SA+NSA)/4G", "1F" to "خودکار"
+    "10" to "فقط 5G SA", "1C" to "5G (SA+NSA)/4G", "1E" to "خودکار"
 )
 
 @OptIn(ExperimentalLayoutApi::class)

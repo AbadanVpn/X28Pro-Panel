@@ -92,7 +92,7 @@ private fun successOne(result: CmdResult): Boolean {
     val json = result.json ?: return false
     if (ModemClient.hasErrorIndicators(json)) return false
     val v = json.opt("success") ?: return false
-    return v == 1 || v == true || v.toString() == "1" || v.toString() == "true"
+    return v == 1 || v == true || v.toString() == "1"
 }
 
 private fun successTruthy(result: CmdResult): Boolean {
@@ -362,7 +362,7 @@ internal fun TrafficCard(client: ModemClient) {
             loadedOk = result.ok && json != null &&
                 !ModemClient.hasErrorIndicators(json) &&
                 json.hasValue("limitSwitch") &&
-                (!json.switchOn("limitSwitch") || json.hasValue("startDate"))
+                json.hasValue("startDate")
             if (loadedOk && json != null) {
                 limitOn = json.switchOn("limitSwitch")
                 limitSize = json.str("limitSize")

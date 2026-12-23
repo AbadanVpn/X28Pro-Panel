@@ -113,7 +113,7 @@ private fun fwSuccessOne(result: CmdResult): Boolean {
     val json = result.json ?: return false
     if (ModemClient.hasErrorIndicators(json)) return false
     val v = json.opt("success") ?: return false
-    return v == 1 || v == true || v.toString() == "1" || v.toString() == "true"
+    return v == 1 || v == true || v.toString() == "1"
 }
 
 private fun fwSuccessTruthy(result: CmdResult): Boolean {
@@ -121,7 +121,7 @@ private fun fwSuccessTruthy(result: CmdResult): Boolean {
     if (ModemClient.hasErrorIndicators(json)) return false
     val v = json.opt("success") ?: return false
     return v == true || (v is Number && v.toInt() != 0) ||
-        v.toString() == "1" || v.toString() == "true"
+        v.toString() == "1"
 }
 
 /** Switch fields arrive as "1"/"0" or "true"/"false" depending on the
@@ -1682,7 +1682,7 @@ internal fun UsernameCard(client: ModemClient) {
                             }
                             busy = false
                             val message = result.json?.optString("message").orEmpty()
-                            val ok = message == "success"
+                            val ok = result.ok && message == "success"
                             status = when {
                                 ok -> tr("نام کاربری عوض شد؛ دفعه‌ی بعد با نام جدید وارد شو.")
                                 message == "-1" -> tr("این نام کاربری قبلاً استفاده شده است.")
@@ -1691,10 +1691,12 @@ internal fun UsernameCard(client: ModemClient) {
                                 else -> result.error ?: tr("تغییر نام کاربری ناموفق بود")
                             }
                             statusError = !ok
-                            if (ok) {
-                                // Keep the login prefill in sync.
+                            if (ok && client.level == "3") {
+                                // Own account renamed: keep login prefill in
+                                // sync (trimmed). Renaming another account
+                                // (level 1/2) must not change the prefill.
                                 val ctx = context
-                                val chosen = newUsername
+                                val chosen = name
                                 kotlinx.coroutines.withContext(
                                     kotlinx.coroutines.Dispatchers.IO
                                 ) { SecureStore(ctx).username = chosen }
@@ -2218,8 +2220,10 @@ internal fun SfpCard(client: ModemClient) {
             note = tr("فقط برای اتصال‌های خاص فیبر/شبکه است؛ اگر نمی‌دانی چیست، خاموش بماند.")
         ),
         successCheck = { it.json?.optString("flag") == "0" },
-        // Panel defaults a missing sfpIpaSwitch to "0".
-        loadedCheck = { true },
+        loadedCheck = { json ->
+            json != null && (json.has("sfpIpaSwitch") || json.has("flag") ||
+                json.has("success"))
+        },
         confirmTextFor = { values ->
             when (values["sfpIpaSwitch"]) {
                 "1" -> tr("هشدار: حالت SFP روشن می‌شود؛ این فقط برای اتصال خاص فیبر است و روی اتصال معمولی ممکن است اینترنت را قطع کند. مطمئنی؟")

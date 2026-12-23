@@ -226,10 +226,9 @@ internal fun DhcpCard(client: ModemClient) {
                         ) ->
                         tr("بازه DHCP باید داخل زیرشبکه‌ی LAN مودم باشد")
                     dhcpServer && (
-                        Validators.normalizeDigits(ipBegin).trim() ==
-                            raw?.optString("lanIp") ||
-                            Validators.normalizeDigits(ipEnd).trim() ==
-                            raw?.optString("lanIp") ||
+                        ipRangeContains(
+                            ipBegin, ipEnd, raw?.optString("lanIp").orEmpty()
+                        ) ||
                             isLanNetworkOrBroadcast(
                                 ipBegin,
                                 raw?.optString("lanIp").orEmpty(),
@@ -891,4 +890,23 @@ internal fun FirewallSwitchCard(client: ModemClient) {
             }
         )
     }
+}
+
+/** True when [target] lies inside the inclusive IPv4 range begin..end. */
+internal fun ipRangeContains(begin: String, end: String, target: String): Boolean {
+    fun toLong(ip: String): Long? {
+        val parts = Validators.normalizeDigits(ip).trim().split(".")
+        if (parts.size != 4) return null
+        var value = 0L
+        for (part in parts) {
+            val octet = part.toIntOrNull() ?: return null
+            if (octet !in 0..255) return null
+            value = (value shl 8) or octet.toLong()
+        }
+        return value
+    }
+    val b = toLong(begin) ?: return false
+    val e = toLong(end) ?: return false
+    val t = toLong(target) ?: return false
+    return t in minOf(b, e)..maxOf(b, e)
 }
