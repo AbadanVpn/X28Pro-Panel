@@ -6,7 +6,6 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
-import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.Canvas
@@ -99,15 +98,68 @@ internal val Accent2 = Color(0xFF818CF8)
 internal val Accent3 = Color(0xFFFB923C)
 internal val Muted = Color(0xFF94A3B8)
 
+
+/** Eye toggle shown inside every password field. */
+@Composable
+internal fun PasswordEyeToggle(visible: Boolean, onToggle: () -> Unit) {
+    TextButton(
+        onClick = onToggle,
+        modifier = Modifier.size(48.dp)
+    ) {
+        Canvas(modifier = Modifier.size(24.dp)) {
+            val stroke = 1.8.dp.toPx()
+            drawOval(
+                color = Muted,
+                topLeft = androidx.compose.ui.geometry.Offset(1.dp.toPx(), 5.dp.toPx()),
+                size = androidx.compose.ui.geometry.Size(size.width - 2.dp.toPx(), size.height - 10.dp.toPx()),
+                style = Stroke(width = stroke)
+            )
+            drawCircle(color = Muted, radius = 3.2.dp.toPx(), center = center)
+            if (!visible) {
+                drawLine(
+                    color = Muted,
+                    start = androidx.compose.ui.geometry.Offset(3.dp.toPx(), size.height - 3.dp.toPx()),
+                    end = androidx.compose.ui.geometry.Offset(size.width - 3.dp.toPx(), 3.dp.toPx()),
+                    strokeWidth = stroke,
+                    cap = StrokeCap.Round
+                )
+            }
+        }
+    }
+}
+
+
+/** Password text field with an eye toggle to show/hide the value. */
+@Composable
+internal fun EyePasswordField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    label: String,
+    enabled: Boolean = true,
+    modifier: Modifier = Modifier.fillMaxWidth()
+) {
+    var visible by remember { mutableStateOf(false) }
+    OutlinedTextField(
+        value = value,
+        onValueChange = onValueChange,
+        label = { Text(label) },
+        singleLine = true,
+        enabled = enabled,
+        visualTransformation = if (visible) {
+            VisualTransformation.None
+        } else {
+            PasswordVisualTransformation()
+        },
+        trailingIcon = {
+            PasswordEyeToggle(visible) { visible = !visible }
+        },
+        modifier = modifier
+    )
+}
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // Panel passwords and modem data must not leak into screenshots,
-        // screen recordings or the recents thumbnail.
-        window.setFlags(
-            WindowManager.LayoutParams.FLAG_SECURE,
-            WindowManager.LayoutParams.FLAG_SECURE
-        )
         setContent {
             MaterialTheme(
                 colorScheme = darkColorScheme(
@@ -446,9 +498,7 @@ private fun AppContent(store: SecureStore) {
                     PasswordVisualTransformation()
                 },
                 trailingIcon = {
-                    TextButton(onClick = { showPassword = !showPassword }) {
-                        Text(if (showPassword) tr("پنهان") else tr("نمایش"))
-                    }
+                    PasswordEyeToggle(showPassword) { showPassword = !showPassword }
                 },
                 modifier = Modifier.fillMaxWidth()
             )
@@ -618,13 +668,13 @@ private fun AppContent(store: SecureStore) {
     val groups = listOf(
         tr("داشبورد") to listOf(tr("داشبورد")),
         tr("وضعیت سیستم") to listOf(tr("اطلاعات شبکه"), tr("دستگاه‌ها"), tr("دکل‌های همسایه"), tr("کالیبراسیون"), tr("تشخیص")),
-        tr("اینترنت") to listOf(tr("تنظیمات شبکه"), "APN", tr("سیم‌کارت"), tr("ترافیک"), tr("اپراتور و PLMN"), tr("دیتای موبایل")),
-        tr("وای‌فای") to listOf(tr("اصلی"), tr("SSID اضافی"), tr("پیشرفته"), tr("WPS و لیست مک"), tr("پوشش و زمان‌بندی")),
-        tr("دستگاه") to listOf(tr("DHCP و رزرو"), tr("VLAN و مسیریابی"), tr("دما و خواب خودکار"), tr("VPN و تونل"), tr("صدا"), tr("TR069 و TR369"), tr("پورتال و SNMP و تبادل"), tr("IP Passthrough و چند WAN"), tr("پیشرفته"), tr("آنلاک سیم و eSIM"), tr("MESH و آنتن")),
+        tr("اینترنت") to listOf(tr("تنظیمات شبکه"), "APN", tr("سیم‌کارت"), "eSIM", tr("ترافیک"), tr("اپراتور و PLMN"), tr("دیتای موبایل")),
+        tr("وای‌فای") to listOf(tr("اصلی"), tr("SSID اضافی"), tr("پیشرفته"), tr("WPS و لیست مک"), tr("پوشش و NFC")),
+        tr("دستگاه") to listOf(tr("DHCP و رزرو"), tr("VLAN و مسیریابی"), tr("دما"), tr("VPN و تونل"), tr("صدا"), tr("TR069 و TR369"), tr("پورتال و خواب و SNMP و تبادل"), tr("IP Passthrough و چند WAN"), tr("پیشرفته"), tr("آنلاک سیم"), tr("MESH و آنتن")),
         "USSD" to listOf("USSD"),
         tr("پیامک") to listOf(tr("پیامک")),
         tr("دفترچه تلفن") to listOf(tr("دفترچه تلفن")),
-        tr("فایروال") to listOf(tr("کلید و DMZ و UPnP"), tr("فیلترها"), tr("پیشرفته فایروال")),
+        tr("فایروال") to listOf(tr("کلید و DMZ و فوروارد پورت"), tr("فیلترها"), tr("پیشرفته فایروال")),
         tr("والدین") to listOf(tr("کنترل والدین")),
         tr("مدیریت") to listOf(tr("تنظیمات سیستم"), tr("زمان و DST"), tr("زمان‌بندی"), tr("لاگ"), tr("به‌روزرسانی"), tr("دستور AT"), tr("ابزار تشخیص"), tr("ری‌استارت"))
     )
@@ -708,10 +758,12 @@ private fun AppContent(store: SecureStore) {
                 Text("☰", fontSize = 22.sp, color = Accent)
             }
             Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    groups[tab].first, color = Muted, fontSize = 12.sp,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis
-                )
+                if (groups[tab].second.size > 1) {
+                    Text(
+                        groups[tab].first, color = Muted, fontSize = 12.sp,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis
+                    )
+                }
                 Text(
                     groups[tab].second[subTab],
                     color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold,
@@ -749,9 +801,10 @@ private fun AppContent(store: SecureStore) {
                 2 to 0 -> { NetworkModeCard(activeClient); NetworkExtrasCard(activeClient) }
                 2 to 1 -> ApnTab(activeClient)
                 2 to 2 -> { SimPinCard(activeClient); SimSwitchCard(activeClient); DisplaySolutionCard(activeClient); UeConfigCard(activeClient) }
-                2 to 3 -> TrafficCard(activeClient)
-                2 to 4 -> PlmnCard(activeClient)
-                2 to 5 -> NetworkSystemTab(activeClient, results, showReboot = false) {}
+                2 to 3 -> EsimCard(activeClient)
+                2 to 4 -> TrafficCard(activeClient)
+                2 to 5 -> PlmnCard(activeClient)
+                2 to 6 -> NetworkSystemTab(activeClient, results, showReboot = false) {}
                 3 to 0 -> { WifiSettingsTab(activeClient); WifiQrCard(activeClient) }
                 3 to 1 -> {
                     AuxSsidCard(activeClient, 2, 1, tr("SSID اضافی ۱ — ۲٫۴ گیگاهرتز"))
@@ -772,33 +825,33 @@ private fun AppContent(store: SecureStore) {
                     WifiMacListCard(activeClient, "1", tr("لیست سیاه/سفید مک — ۲٫۴ گیگاهرتز"))
                     WifiMacListCard(activeClient, "0", tr("لیست سیاه/سفید مک — ۵ گیگاهرتز"))
                 }
-                3 to 4 -> { WifiPowerCard(activeClient); WifiScheduleCard(activeClient); NfcCard(activeClient) }
+                3 to 4 -> { WifiPowerCard(activeClient); NfcCard(activeClient) }
                 4 to 0 -> { DhcpCard(activeClient); ReservationCard(activeClient) }
                 4 to 1 -> { VlanCard(activeClient); RouteCard(activeClient) }
-                4 to 2 -> { TemperatureCard(activeClient); AutoSleepCard(activeClient) }
+                4 to 2 -> TemperatureCard(activeClient)
                 4 to 3 -> { VpnCard(activeClient); GreCard(activeClient); L2tpv3Card(activeClient); VxlanCard(activeClient); SliceCard(activeClient) }
                 4 to 4 -> VoiceCard(activeClient)
                 4 to 5 -> { Tr069Card(activeClient); Tr369Card(activeClient) }
-                4 to 6 -> { PortalCard(activeClient); SnmpCard(activeClient); ExchangeCard(activeClient) }
+                4 to 6 -> { PortalCard(activeClient); AutoSleepCard(activeClient); SnmpCard(activeClient); ExchangeCard(activeClient) }
                 4 to 7 -> { IpPassthroughCard(activeClient); MultiWanCard(activeClient); NetChangeCard(activeClient) }
                 4 to 8 -> {
                     DdnsCard(activeClient); BandLockCard(activeClient); PciLockCard(activeClient)
                     AlgCard(activeClient); ArpAgingCard(activeClient)
                     NrThresholdCard(activeClient); WanLinkDetectCard(activeClient)
                 }
-                4 to 9 -> { SimUnlockCard(activeClient); EsimCard(activeClient) }
+                4 to 9 -> SimUnlockCard(activeClient)
                 4 to 10 -> { MeshCard(activeClient); AntennaCard(activeClient) }
                 5 to 0 -> UssdCard(activeClient)
                 6 to 0 -> SmsUssdTab(activeClient, showUssd = false)
                 7 to 0 -> PhonebookTab(activeClient)
                 8 to 0 -> {
                     FirewallSwitchCard(activeClient); DmzCard(activeClient)
-                    UpnpCard(activeClient); PortForwardCard(activeClient)
+                    PortForwardCard(activeClient)
                 }
                 8 to 1 -> FiltersTab(activeClient)
                 8 to 2 -> {
                     IpMacBindingCard(activeClient); DdosCard(activeClient); SpeedLimitCard(activeClient)
-                    GameAccelCard(activeClient); RemoteWebCard(activeClient); AccessControlCard(activeClient)
+                    GameAccelCard(activeClient); UpnpCard(activeClient); RemoteWebCard(activeClient); AccessControlCard(activeClient)
                     AclCard(activeClient); StaticArpCard(activeClient); DefaultFilterCard(activeClient)
                 }
                 9 to 0 -> ParentalTab(activeClient)
@@ -820,7 +873,7 @@ private fun AppContent(store: SecureStore) {
                     }
                 }
                 10 to 1 -> { TimeCard(activeClient); DstCard(activeClient); SfpCard(activeClient) }
-                10 to 2 -> ScheduleRebootCard(activeClient)
+                10 to 2 -> { ScheduleRebootCard(activeClient); WifiScheduleCard(activeClient) }
                 10 to 3 -> LogsCard(activeClient)
                 10 to 4 -> { FotaCard(activeClient); AutoUpgradeCard(activeClient); FirmwareNoteCard() }
                 10 to 5 -> AtCommandCard(activeClient)
@@ -869,7 +922,13 @@ private fun AppContent(store: SecureStore) {
                                 RoundedCornerShape(12.dp)
                             )
                             .clickable {
-                                expandedGroup = if (expanded) -1 else groupIndex
+                                if (subs.size == 1) {
+                                    tab = groupIndex
+                                    subTab = 0
+                                    drawerOpen = false
+                                } else {
+                                    expandedGroup = if (expanded) -1 else groupIndex
+                                }
                             }
                             .padding(horizontal = 12.dp, vertical = 12.dp)
                     ) {
@@ -878,9 +937,11 @@ private fun AppContent(store: SecureStore) {
                             color = Color.White, fontSize = 16.sp,
                             fontWeight = FontWeight.Bold
                         )
-                        Text(if (expanded) "▾" else "◂", color = Accent, fontSize = 16.sp)
+                        if (subs.size > 1) {
+                            Text(if (expanded) "▾" else "◂", color = Accent, fontSize = 16.sp)
+                        }
                     }
-                    if (expanded) {
+                    if (expanded && subs.size > 1) {
                         subs.forEachIndexed { subIndex, subTitle ->
                             val selected = tab == groupIndex && subTab == subIndex
                             Text(

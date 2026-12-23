@@ -1430,4 +1430,9 @@ internal val EN_EXTRA: Map<String, String> = mapOf(
     "خواندن دفترچه تلفن کامل نشد؛ فهرست ممکن است ناقص باشد و ویرایش غیرفعال است." to "The phonebook could not be read completely; the list may be incomplete and editing is disabled.",
     "فهرست مک‌آدرس‌ها مورد نامعتبر دارد؛ ذخیره غیرفعال است" to "The MAC address list contains an invalid item; saving is disabled",
     "مودم درخواست را رد کرد: %s" to "The modem rejected the request: %s",
+    "پوشش و NFC" to "Coverage & NFC",
+    "دما" to "Temperature",
+    "پورتال و خواب و SNMP و تبادل" to "Portal, Sleep, SNMP & Exchange",
+    "آنلاک سیم" to "SIM Unlock",
+    "کلید و DMZ و فوروارد پورت" to "Switch, DMZ & Port Forwarding",
 )

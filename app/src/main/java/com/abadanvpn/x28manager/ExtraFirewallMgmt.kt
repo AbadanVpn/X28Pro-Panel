@@ -96,13 +96,19 @@ private fun ExtraTextField(
     password: Boolean = false,
     onChange: (String) -> Unit
 ) {
+    var showPassword by remember(label) { mutableStateOf(false) }
     OutlinedTextField(
         value = value,
         onValueChange = onChange,
         label = { Text(tr(label)) },
         singleLine = true,
-        visualTransformation = if (password) PasswordVisualTransformation()
+        visualTransformation = if (password && !showPassword) PasswordVisualTransformation()
         else androidx.compose.ui.text.input.VisualTransformation.None,
+        trailingIcon = if (password) {
+            { PasswordEyeToggle(showPassword) { showPassword = !showPassword } }
+        } else {
+            null
+        },
         modifier = Modifier.fillMaxWidth()
     )
     Spacer(Modifier.height(6.dp))
@@ -203,6 +209,7 @@ private fun FwFieldRow(
     values: MutableMap<String, String>
 ) {
     val value = values[field.key].orEmpty()
+    var showPassword by remember(field.key) { mutableStateOf(false) }
     when (field.type) {
         FType.SWITCH -> {
             val on = (value == "1" || value == "true") != field.invert
@@ -242,9 +249,14 @@ private fun FwFieldRow(
             onValueChange = { values[field.key] = it },
             label = { Text(tr(field.label)) },
             singleLine = true,
-            visualTransformation = if (field.type == FType.PASSWORD)
+            visualTransformation = if (field.type == FType.PASSWORD && !showPassword)
                 PasswordVisualTransformation() else
                 androidx.compose.ui.text.input.VisualTransformation.None,
+            trailingIcon = if (field.type == FType.PASSWORD) {
+                { PasswordEyeToggle(showPassword) { showPassword = !showPassword } }
+            } else {
+                null
+            },
             modifier = Modifier.fillMaxWidth()
         )
     }

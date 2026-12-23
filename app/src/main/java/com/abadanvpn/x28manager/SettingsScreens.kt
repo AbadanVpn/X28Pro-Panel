@@ -209,12 +209,9 @@ private fun WifiBandCard(client: ModemClient, cmd: Int, title: String) {
             modifier = Modifier.fillMaxWidth()
         )
         Spacer(Modifier.height(8.dp))
-        OutlinedTextField(
+        EyePasswordField(
             value = key, onValueChange = { key = it },
-            label = { Text(tr("رمز وای‌فای")) },
-            singleLine = true,
-            visualTransformation = PasswordVisualTransformation(),
-            enabled = !busy, modifier = Modifier.fillMaxWidth()
+            label = tr("رمز وای‌فای"), enabled = !busy
         )
         Spacer(Modifier.height(6.dp))
         KeyValueRow(tr("کد نوع امنیت فعلی"), authType.ifEmpty { "-" })
@@ -764,10 +761,9 @@ private fun ApnEditDialog(
                         label = { Text(tr("نام کاربری APN")) }, singleLine = true
                     )
                     Spacer(Modifier.height(8.dp))
-                    OutlinedTextField(
+                    EyePasswordField(
                         value = password, onValueChange = { password = it },
-                        label = { Text(tr("رمز APN")) }, singleLine = true,
-                        visualTransformation = PasswordVisualTransformation()
+                        label = tr("رمز APN")
                     )
                 }
             }

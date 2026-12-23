@@ -221,21 +221,13 @@ internal fun GenericFormCard(client: ModemClient, spec: FormSpec) {
                         },
                     trailingIcon = if (field.type == FType.PASSWORD) {
                         {
-                            TextButton(onClick = {
+                            PasswordEyeToggle(field.key in visiblePasswords) {
                                 visiblePasswords =
                                     if (field.key in visiblePasswords) {
                                         visiblePasswords - field.key
                                     } else {
                                         visiblePasswords + field.key
                                     }
-                            }) {
-                                Text(
-                                    if (field.key in visiblePasswords) {
-                                        tr("پنهان")
-                                    } else {
-                                        tr("نمایش")
-                                    }
-                                )
                             }
                         }
                     } else {

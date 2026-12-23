@@ -200,6 +200,7 @@ private fun WifiFieldRow(
     enabled: Boolean = true
 ) {
     val value = values[field.key].orEmpty()
+    var showPassword by remember(field.key) { mutableStateOf(false) }
     when (field.type) {
         FType.SWITCH -> {
             val on = (value == "1" || value == "true") != field.invert
@@ -241,9 +242,14 @@ private fun WifiFieldRow(
             label = { Text(tr(field.label)) },
             singleLine = true,
             enabled = enabled,
-            visualTransformation = if (field.type == FType.PASSWORD)
+            visualTransformation = if (field.type == FType.PASSWORD && !showPassword)
                 PasswordVisualTransformation() else
                 androidx.compose.ui.text.input.VisualTransformation.None,
+            trailingIcon = if (field.type == FType.PASSWORD) {
+                { PasswordEyeToggle(showPassword) { showPassword = !showPassword } }
+            } else {
+                null
+            },
             modifier = Modifier.fillMaxWidth()
         )
     }
@@ -1135,12 +1141,10 @@ internal fun AuxSsidCard(client: ModemClient, cmd: Int, subcmd: Int, title: Stri
             }
         }
         if (auth != "0") {
-            OutlinedTextField(
+            EyePasswordField(
                 value = key, onValueChange = { key = it },
-                label = { Text(tr("رمز وای‌فای (۸ تا ۶۳ حرف)")) }, singleLine = true,
-                enabled = loadedOk && !busy && !meshLocked,
-                visualTransformation = PasswordVisualTransformation(),
-                modifier = Modifier.fillMaxWidth()
+                label = tr("رمز وای‌فای (۸ تا ۶۳ حرف)"),
+                enabled = loadedOk && !busy && !meshLocked
             )
         }
         Spacer(Modifier.height(6.dp))
@@ -1679,12 +1683,11 @@ internal fun WpsCard(client: ModemClient, subcmd: Int, title: String) {
             Text(tr("ذخیره‌ی وضعیت WPS"))
         }
         Spacer(Modifier.height(10.dp))
-        OutlinedTextField(
+        EyePasswordField(
             value = pin, onValueChange = { pin = it },
-            label = { Text(tr("PIN هشت‌رقمی دستگاه")) }, singleLine = true,
+            label = tr("PIN هشت‌رقمی دستگاه"),
             enabled = loadedOk && !busy && savedWpsOn && wpsOn == savedWpsOn &&
-                wifiOpen && !wpsBlocked && !meshLocked,
-            modifier = Modifier.fillMaxWidth()
+                wifiOpen && !wpsBlocked && !meshLocked
         )
         Spacer(Modifier.height(6.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -4090,14 +4093,11 @@ internal fun NetChangeCard(client: ModemClient) {
                 modifier = Modifier.fillMaxWidth()
             )
             Spacer(Modifier.height(6.dp))
-            OutlinedTextField(
+            EyePasswordField(
                 value = wlanPassword[sub].orEmpty(),
                 onValueChange = { wlanPassword[sub] = it },
-                label = { Text(tr("رمز شبکه‌ی مقصد")) },
-                singleLine = true,
-                enabled = loadedOk && loaded285Ok && !busy,
-                visualTransformation = PasswordVisualTransformation(),
-                modifier = Modifier.fillMaxWidth()
+                label = tr("رمز شبکه‌ی مقصد"),
+                enabled = loadedOk && loaded285Ok && !busy
             )
             Spacer(Modifier.height(6.dp))
         }

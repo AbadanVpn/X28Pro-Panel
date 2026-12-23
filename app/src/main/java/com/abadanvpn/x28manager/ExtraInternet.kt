@@ -228,14 +228,20 @@ private fun InternetFormCard(
                 }
                 FType.READONLY -> KeyValueRow(field.label, value.ifEmpty { "-" })
                 else -> {
+                    var showPassword by remember(field.key) { mutableStateOf(false) }
                     OutlinedTextField(
                         value = value,
                         onValueChange = { values[field.key] = it },
                         label = { Text(tr(field.label)) },
                         singleLine = true,
-                        visualTransformation = if (field.type == FType.PASSWORD)
+                        visualTransformation = if (field.type == FType.PASSWORD && !showPassword)
                             PasswordVisualTransformation() else
                             androidx.compose.ui.text.input.VisualTransformation.None,
+                        trailingIcon = if (field.type == FType.PASSWORD) {
+                            { PasswordEyeToggle(showPassword) { showPassword = !showPassword } }
+                        } else {
+                            null
+                        },
                         modifier = Modifier.fillMaxWidth()
                     )
                     Spacer(Modifier.height(6.dp))
@@ -652,12 +658,18 @@ internal fun SimPinCard(client: ModemClient) {
 
     @Composable
     fun pinField(label: String, value: String, onChange: (String) -> Unit) {
+        var showPin by remember(label) { mutableStateOf(false) }
         OutlinedTextField(
             value = value,
             onValueChange = { onChange(Validators.normalizeDigits(it).filter { c -> c in '0'..'9' }.take(8)) },
             label = { Text(tr(label)) },
             singleLine = true,
-            visualTransformation = PasswordVisualTransformation(),
+            visualTransformation = if (showPin) {
+                androidx.compose.ui.text.input.VisualTransformation.None
+            } else {
+                PasswordVisualTransformation()
+            },
+            trailingIcon = { PasswordEyeToggle(showPin) { showPin = !showPin } },
             modifier = Modifier.fillMaxWidth()
         )
         Spacer(Modifier.height(6.dp))

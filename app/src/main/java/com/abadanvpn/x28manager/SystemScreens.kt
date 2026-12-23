@@ -809,12 +809,9 @@ internal fun VpnCard(client: ModemClient) {
                 modifier = Modifier.fillMaxWidth()
             )
             Spacer(Modifier.height(8.dp))
-            OutlinedTextField(
+            EyePasswordField(
                 value = passwd, onValueChange = { passwd = it },
-                label = { Text(tr("رمز VPN")) },
-                singleLine = true,
-                visualTransformation = PasswordVisualTransformation(),
-                enabled = !busy, modifier = Modifier.fillMaxWidth()
+                label = tr("رمز VPN"), enabled = !busy
             )
             Spacer(Modifier.height(8.dp))
             OutlinedTextField(
@@ -939,28 +936,19 @@ internal fun ChangePasswordCard(
 
     SectionCard(tr("تغییر رمز پنل مودم")) {
         StatusLine(status, statusError)
-        OutlinedTextField(
+        EyePasswordField(
             value = oldPass, onValueChange = { oldPass = it },
-            label = { Text(tr("رمز فعلی")) },
-            singleLine = true,
-            visualTransformation = PasswordVisualTransformation(),
-            enabled = !busy, modifier = Modifier.fillMaxWidth()
+            label = tr("رمز فعلی"), enabled = !busy
         )
         Spacer(Modifier.height(8.dp))
-        OutlinedTextField(
+        EyePasswordField(
             value = newPass, onValueChange = { newPass = it },
-            label = { Text(tr("رمز جدید")) },
-            singleLine = true,
-            visualTransformation = PasswordVisualTransformation(),
-            enabled = !busy, modifier = Modifier.fillMaxWidth()
+            label = tr("رمز جدید"), enabled = !busy
         )
         Spacer(Modifier.height(8.dp))
-        OutlinedTextField(
+        EyePasswordField(
             value = newPass2, onValueChange = { newPass2 = it },
-            label = { Text(tr("تکرار رمز جدید")) },
-            singleLine = true,
-            visualTransformation = PasswordVisualTransformation(),
-            enabled = !busy, modifier = Modifier.fillMaxWidth()
+            label = tr("تکرار رمز جدید"), enabled = !busy
         )
         Spacer(Modifier.height(10.dp))
         Button(
