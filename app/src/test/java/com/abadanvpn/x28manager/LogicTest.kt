@@ -37,6 +37,8 @@ class LogicTest {
         assertFalse(Validators.isValidPciList("1008"))
         assertEquals("5,12", Validators.normalizePciList("+005, ۱۲"))
         assertTrue(Validators.isValidHost("vpn.example.com"))
+        assertFalse(Validators.isValidHost("999.999.999.999"))
+        assertTrue(Validators.isValidHost("192.168.70.1"))
         assertFalse(Validators.isValidHost("-bad.example.com"))
         assertTrue(Validators.isValidDomain("*.example.com"))
         assertFalse(Validators.isValidDomain("localhost"))

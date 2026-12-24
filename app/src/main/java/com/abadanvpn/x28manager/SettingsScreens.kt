@@ -114,6 +114,11 @@ private fun WifiBandCard(client: ModemClient, cmd: Int, title: String) {
     var loadFailed by remember(cmd) { mutableStateOf(false) }
     var ssidList by remember(cmd) { mutableStateOf<List<String>>(emptyList()) }
     var loadedSsid by remember(cmd) { mutableStateOf("") }
+    // Loaded values, resent unchanged when turning Wi-Fi off so a
+    // half-edited form is never persisted by the turn-off save.
+    var loadedKey by remember(cmd) { mutableStateOf("") }
+    var loadedAuthType by remember(cmd) { mutableStateOf("") }
+    var loadedBroadcast by remember(cmd) { mutableStateOf(true) }
 
     suspend fun load(keepFormOnFailure: Boolean = false): Boolean {
         val result = withContext(Dispatchers.IO) {
@@ -136,7 +141,10 @@ private fun WifiBandCard(client: ModemClient, cmd: Int, title: String) {
             ssid = b64Decode(json.optString("ssid"))
             loadedSsid = ssid
             key = json.optString("key")
+            loadedKey = key
             authType = json.optString("authenticationType")
+            loadedAuthType = authType
+            loadedBroadcast = broadcast
             wifiSames = json.optString("wifiSames") == "1"
             // ssidList is an object (values) on the panel, array on some
             // firmware; accept both for the duplicate-SSID check.
@@ -221,7 +229,11 @@ private fun WifiBandCard(client: ModemClient, cmd: Int, title: String) {
         Button(
             onClick = {
                 when {
-                    ssid.isBlank() || !Validators.isValidSsid(ssid) -> {
+                    // Turning off (or saving while off) must not be
+                    // blocked by a blank/invalid stored or edited SSID:
+                    // the loaded values are resent unchanged instead.
+                    wifiOpen && (ssid.isBlank() ||
+                        !Validators.isValidSsid(ssid)) -> {
                         status = tr("نام شبکه نباید خالی باشد، نباید ; داشته باشد و حداکثر ۳۲ بایت است")
                         statusError = true
                     }
@@ -268,13 +280,30 @@ private fun WifiBandCard(client: ModemClient, cmd: Int, title: String) {
                         busy = false
                         return@launch
                     }
+                    // Turning off must not persist half-edited fields
+                    // (validation is skipped while off): send the
+                    // loaded ssid/key/auth/broadcast back unchanged,
+                    // like the extra-SSID save does.
                     val extra = JSONObject()
                         .put("subcmd", 0)
                         .put("wifiOpen", if (wifiOpen) "1" else "0")
-                        .put("broadcast", if (broadcast) "1" else "0")
-                        .put("ssid", b64Encode(ssid))
-                        .put("key", key)
-                        .put("authenticationType", authType)
+                        .put(
+                            "broadcast",
+                            if (if (wifiOpen) broadcast else loadedBroadcast) {
+                                "1"
+                            } else {
+                                "0"
+                            }
+                        )
+                        .put(
+                            "ssid",
+                            b64Encode(if (wifiOpen) ssid else loadedSsid)
+                        )
+                        .put("key", if (wifiOpen) key else loadedKey)
+                        .put(
+                            "authenticationType",
+                            if (wifiOpen) authType else loadedAuthType
+                        )
                         .put("wifiSames", if (wifiSames) "1" else "0")
                     // Panel map B3: on the 5 GHz save (cmd 211) with
                     // wifiSames on, mirror open/broadcast to the 2.4 GHz
@@ -282,7 +311,16 @@ private fun WifiBandCard(client: ModemClient, cmd: Int, title: String) {
                     // has no mirror fields in the panel protocol.
                     if (cmd == 211 && wifiSames) {
                         extra.put("wifiOpen_24", if (wifiOpen) "1" else "0")
-                            .put("broadcast_24", if (broadcast) "1" else "0")
+                            .put(
+                                "broadcast_24",
+                                if (if (wifiOpen) broadcast
+                                    else loadedBroadcast
+                                ) {
+                                    "1"
+                                } else {
+                                    "0"
+                                }
+                            )
                     }
                     val result = withContext(Dispatchers.IO) {
                         client.postCmd(cmd, title, extra)
@@ -1535,7 +1573,9 @@ internal fun NetworkSystemTab(
                         )
                     }
                     busy = false
-                    if (result.ok) {
+                    if (result.ok || result.uncertain) {
+                        // Reboot drops the connection; a lost answer most
+                        // likely means it is already restarting.
                         onRebooted()
                     } else {
                         status = result.error ?: tr("ری‌استارت ناموفق بود")

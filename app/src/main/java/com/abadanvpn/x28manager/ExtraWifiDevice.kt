@@ -119,16 +119,48 @@ private fun normForKey(key: String, value: String?): String =
 private fun sw01(value: String?): String =
     if (norm(value) == "1" || norm(value).equals("true", true)) "1" else "0"
 
-private fun isValidNetmask(value: String?): Boolean {
-    val ip = Validators.ipv4ToLong(norm(value)) ?: return false
-    val inv = ip.inv() and 0xFFFFFFFFL
-    return inv and (inv + 1) == 0L
-}
+private fun isValidNetmask(value: String?): Boolean =
+    Validators.isValidNetmask(norm(value))
 
-private fun isValidIpv6Loose(value: String?): Boolean {
+/**
+ * Strict IPv6 literal check: exactly 8 groups, or one "::" compression
+ * standing for at least one zero group (so at most 7 explicit groups).
+ * An embedded IPv4 tail counts as two groups and is only allowed as
+ * the final component. Rejects ":::", "1:2:3", a lone leading or
+ * trailing colon, and an IPv4 part anywhere but the end.
+ */
+internal fun isValidIpv6Loose(value: String?): Boolean {
     val text = norm(value)
-    return text.contains(":") && text.length in 2..45 &&
-        text.all { it.isDigit() || it in 'a'..'f' || it in 'A'..'F' || it == ':' || it == '.' }
+    if (!text.contains(":") || text.length !in 2..45) return false
+    if (!text.all {
+            it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' ||
+                it == ':' || it == '.'
+        }
+    ) {
+        return false
+    }
+    if (text.contains(":::")) return false
+    val compressed = text.contains("::")
+    if (compressed && text.split("::").size > 2) return false
+    if ((text.startsWith(":") && !text.startsWith("::")) ||
+        (text.endsWith(":") && !text.endsWith("::"))
+    ) {
+        return false
+    }
+    val groups = text.split(":").filter { it.isNotEmpty() }
+    // Embedded IPv4: only as the very last component.
+    val hasIpv4Tail = text.contains(".")
+    if (hasIpv4Tail) {
+        val tail = text.substringAfterLast(":")
+        if (!Validators.isValidIpv4(tail)) return false
+        if (groups.lastOrNull() != tail) return false
+        if (groups.dropLast(1).any { it.contains(".") }) return false
+    }
+    val hexGroups = if (hasIpv4Tail) groups.dropLast(1) else groups
+    if (hexGroups.any { it.length !in 1..4 }) return false
+    // IPv4 tail counts as two groups.
+    val effective = hexGroups.size + if (hasIpv4Tail) 2 else 0
+    return if (compressed) effective <= 7 else effective == 8
 }
 
 private fun isMulticastOrBroadcastMac(value: String?): Boolean {
@@ -1037,7 +1069,10 @@ internal fun AuxSsidCard(client: ModemClient, cmd: Int, subcmd: Int, title: Stri
     var ssid by remember(title) { mutableStateOf("") }
     var loadedSsid by remember(title) { mutableStateOf("") }
     var key by remember(title) { mutableStateOf("") }
+    var loadedKey by remember(title) { mutableStateOf("") }
     var auth by remember(title) { mutableStateOf("5") }
+    var loadedAuth by remember(title) { mutableStateOf("5") }
+    var loadedBroadcast by remember(title) { mutableStateOf(true) }
     var status by remember(title) { mutableStateOf<String?>(null) }
     var statusError by remember(title) { mutableStateOf(false) }
     var busy by remember(title) { mutableStateOf(false) }
@@ -1070,10 +1105,13 @@ internal fun AuxSsidCard(client: ModemClient, cmd: Int, subcmd: Int, title: Stri
         if (loadedOk && json != null) {
             wifiOpen = json.optString("wifiOpen") == "1"
             broadcast = json.optString("broadcast") != "0"
+            loadedBroadcast = broadcast
             ssid = b64Decode(json.optString("ssid"))
             loadedSsid = ssid
             key = json.optString("key")
+            loadedKey = key
             auth = json.optString("authenticationType")
+            loadedAuth = auth
             if (statusError) {
                 status = null
                 statusError = false
@@ -1214,13 +1252,29 @@ internal fun AuxSsidCard(client: ModemClient, cmd: Int, subcmd: Int, title: Stri
                         statusError = true
                         return@launch
                     }
+                    // Turning off must not persist half-edited fields:
+                    // validation is skipped while off, so send the loaded
+                    // values back unchanged instead of the edited ones.
                     val payload = JSONObject()
                         .put("subcmd", subcmd)
                         .put("wifiOpen", if (wifiOpen) "1" else "0")
-                        .put("broadcast", if (broadcast) "1" else "0")
-                        .put("ssid", b64Encode(ssid))
-                        .put("key", key)
-                        .put("authenticationType", auth)
+                        .put(
+                            "broadcast",
+                            if (if (wifiOpen) broadcast else loadedBroadcast) {
+                                "1"
+                            } else {
+                                "0"
+                            }
+                        )
+                        .put(
+                            "ssid",
+                            b64Encode(if (wifiOpen) ssid else loadedSsid)
+                        )
+                        .put("key", if (wifiOpen) key else loadedKey)
+                        .put(
+                            "authenticationType",
+                            if (wifiOpen) auth else loadedAuth
+                        )
                     val result = withContext(Dispatchers.IO) {
                         client.postCmd(cmd, title, payload)
                     }
@@ -4308,7 +4362,7 @@ internal fun NetChangeCard(client: ModemClient) {
                                 sideMessage = if (sideOk) {
                                     tr("تنظیم جانبی SFP/IPA هم اعمال شد.")
                                 } else {
-                                    tr("تنظیم اصلی ذخیره شد ولی تنظیم جانبی SFP/IPA ناموفق بود.")
+                                    tr("تنظیم اصلی ذخیره شد ولی تنظیم جانبی SFP/IPA ناموفق بود؛ همان انتخاب را دوباره ذخیره کن تا تنظیم جانبی دوباره تلاش شود.")
                                 }
                             }
                             mainResult
@@ -4325,12 +4379,17 @@ internal fun NetChangeCard(client: ModemClient) {
                             tr("ذخیره شد؛ برای دیدن وضعیت تازه «خواندن دوباره» را بزن.")
                     }
                     statusError = !ok || !sideOk
-                    if (ok) {
+                    if (ok && sideOk) {
                         // Do not reload immediately: it would overwrite the
                         // success/reboot notice (and fail while rebooting).
                         loadedSnapshot = snapshot()
                         currentMode = targetMode
                     }
+                    // Main step ok but the SFP/IPA side-step failed:
+                    // loadedSnapshot/currentMode deliberately stay at
+                    // the old values, so saving the same selection
+                    // again is not swallowed as "no change" and the
+                    // whole chain (side-step included) is retried.
                 }
             }
         )
@@ -5107,7 +5166,20 @@ internal fun SimUnlockCard(client: ModemClient) {
                     }
                     statusError = !ok
                     code = ""
+                    // Reload only for remainCount; keep the result text
+                    // (a wrong code must stay visible, it spent an
+                    // attempt) even when the reload itself fails.
+                    val keepStatus = status
+                    val keepError = statusError
                     load()
+                    if (loadedOk) {
+                        status = keepStatus
+                        statusError = keepError
+                    } else {
+                        status = tr("%s خواندن دوباره ناموفق بود؛ مقادیر نمایش‌داده‌شده ممکن است قدیمی باشند.")
+                            .format(keepStatus.orEmpty())
+                        statusError = true
+                    }
                 }
             }
         )

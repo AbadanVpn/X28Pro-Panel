@@ -87,21 +87,12 @@ private fun JSONObject?.str(key: String): String {
     return if (v == "null" || v == "NULL") "" else v
 }
 
-/** Panel success `1==success` (int 1, bool true or string "1"). */
-private fun successOne(result: CmdResult): Boolean {
-    val json = result.json ?: return false
-    if (ModemClient.hasErrorIndicators(json)) return false
-    val v = json.opt("success") ?: return false
-    return v == 1 || v == true || v.toString() == "1"
-}
+/** Panel success `1==success`, judged strictly (see ModemClient). */
+private fun successOne(result: CmdResult): Boolean =
+    ModemClient.successOneSuccess(result)
 
-private fun successTruthy(result: CmdResult): Boolean {
-    val json = result.json ?: return false
-    if (ModemClient.hasErrorIndicators(json)) return false
-    val v = json.opt("success") ?: return false
-    return v == true || (v is Number && v.toInt() != 0) ||
-        v.toString() == "1" || v.toString() == "true"
-}
+private fun successTruthy(result: CmdResult): Boolean =
+    ModemClient.successTruthySuccess(result)
 
 /** Switch fields arrive as "1"/"0" on some pages and "true"/"false" on
  * others; normalize to "1"/"0" on load so an unchanged save never turns
@@ -361,6 +352,32 @@ internal fun trafficLoadedOk(
 }
 
 /**
+ * Canonical traffic-limit value, or null when invalid. The panel
+ * itself treats limitSize as a decimal (its default is "0.00" and
+ * only a numeric range is checked), so decimals such as 2.5 GB are
+ * accepted end to end and posted as entered (canonicalised only in
+ * spelling: "2.50" -> "2.5", ".5" -> "0.5"). Exponent/hex/NaN forms
+ * the modem may not parse are rejected, never silently replaced.
+ */
+internal fun trafficDecimalValue(text: String): String? {
+    val normalized = Validators.normalizeDigits(text).trim()
+    if (!normalized.matches(Regex("^\\+?(\\d+(\\.\\d*)?|\\.\\d+)$"))) {
+        return null
+    }
+    val value = try {
+        java.math.BigDecimal(normalized.removePrefix("+"))
+    } catch (e: NumberFormatException) {
+        return null
+    }
+    if (value.signum() <= 0 ||
+        value > java.math.BigDecimal("99999")
+    ) {
+        return null
+    }
+    return value.stripTrailingZeros().toPlainString()
+}
+
+/**
  * Values actually posted for a traffic save: a blank/invalid field
  * while the limit is off preserves the loaded value instead of wiping
  * it (panel defaults only when nothing was ever loaded).
@@ -374,8 +391,12 @@ internal fun trafficSaveValues(
     loadedUnit: String,
     loadedStartDate: String
 ): Triple<String, String, String> {
-    val size = Validators.normalizeDigits(limitSize).trim()
-        .ifEmpty { loadedLimitSize.ifEmpty { "1" } }
+    // A valid entered value (decimal included) is posted as entered.
+    // Blank/invalid while off must not overwrite the stored limit;
+    // while on, the validator rejects invalid input before this runs,
+    // so no entered value is ever silently substituted.
+    val size = trafficDecimalValue(limitSize)
+        ?: trafficDecimalValue(loadedLimitSize) ?: "1"
     val unitValue = unit.trim().takeIf { it in listOf("0", "1", "2") }
         ?: loadedUnit.takeIf { it in listOf("0", "1", "2") } ?: "1"
     val day = Validators.normalizeDigits(startDate).trim()
@@ -458,17 +479,15 @@ internal fun TrafficCard(client: ModemClient) {
         if (action == "save" && limitOn && (day == null || day !in 1..28)) {
             return tr("روز شروع دوره باید بین ۱ تا ۲۸ باشد.")
         }
-        if (action == "save" && limitOn) {
-            val limit = Validators.normalizeDigits(limitSize).trim().toDoubleOrNull()
-            if (limit == null || !limit.isFinite() || limit <= 0.0 || limit > 99999.0) {
-                return tr("مقدار سقف باید عددی بزرگ‌تر از صفر و حداکثر ۹۹۹۹۹ باشد.")
-            }
+        if (action == "save" && limitOn &&
+            trafficDecimalValue(limitSize) == null
+        ) {
+            return tr("مقدار سقف باید عددی بزرگ‌تر از صفر و حداکثر ۹۹۹۹۹ باشد.")
         }
         if (action == "calibrate") {
             // Never send usedFlow=0 for a typo or a sub-megabyte value:
             // after conversion to MB at least 1 MB must remain.
-            val parsed = Validators.normalizeDigits(calibrateValue).trim()
-                .toDoubleOrNull()
+            val parsed = trafficDecimalValue(calibrateValue)?.toDoubleOrNull()
             if (parsed == null || !parsed.isFinite() || parsed <= 0.0 ||
                 parsed > 99999.0
             ) {
@@ -593,8 +612,8 @@ internal fun TrafficCard(client: ModemClient) {
                     statusError = true
                     return@ConfirmDialog
                 }
-                val calibrateParsed = Validators.normalizeDigits(calibrateValue)
-                    .trim().toDoubleOrNull()
+                val calibrateParsed = trafficDecimalValue(calibrateValue)
+                    ?.toDoubleOrNull()
                 busy = true
                 scope.launch {
                     val payload = when (action) {
@@ -868,7 +887,7 @@ internal fun SimPinCard(client: ModemClient) {
                     val result = withContext(Dispatchers.IO) {
                         client.postCmd(51, tr("PIN سیم‌کارت"), payload)
                     }
-                    val ok = result.json?.str("message") == "0"
+                    val ok = ModemClient.messageZeroSuccess(result)
                     status = if (ok) tr("انجام شد؛ چند ثانیه صبر کن و دوباره بخوان.")
                     else result.error ?: tr("ناموفق بود؛ PIN را بررسی کن.")
                     statusError = !ok
@@ -1453,9 +1472,13 @@ internal fun PlmnCard(client: ModemClient) {
                         }
                     }
                     val ok = if (action == "scan") {
-                        result.json.str("sccan_plmn_list").isNotEmpty()
+                        // Trust the returned list only on a strict
+                        // success: a failed/expired scan can still
+                        // carry a stale cached list.
+                        ModemClient.strictSuccessBase(result) &&
+                            result.json.str("sccan_plmn_list").isNotEmpty()
                     } else {
-                        result.json.str("message") == "0"
+                        ModemClient.messageZeroSuccess(result)
                     }
                     status = if (ok) tr("انجام شد؛ لیست را دوباره بخوان.")
                     else result.error ?: tr("ناموفق بود")
@@ -1757,7 +1780,7 @@ internal fun PhonebookTab(client: ModemClient) {
                     val result = withContext(Dispatchers.IO) {
                         client.postCmd(360, tr("دفترچه تلفن"), payload)
                     }
-                    val ok = result.json.str("message") == "0"
+                    val ok = ModemClient.messageZeroSuccess(result)
                     status = if (ok) tr("ذخیره شد.") else result.error ?: tr("ذخیره ناموفق بود")
                     statusError = !ok
                     if (ok) load(keepStatus = true) else busy = false
@@ -1787,7 +1810,7 @@ internal fun PhonebookTab(client: ModemClient) {
                                 .put("delId", contact.opt("Id") ?: contact.str("Id"))
                         )
                     }
-                    val ok = result.json.str("message") == "0"
+                    val ok = ModemClient.messageZeroSuccess(result)
                     status = if (ok) tr("حذف شد.") else result.error ?: tr("حذف ناموفق بود")
                     statusError = !ok
                     if (ok) load(keepStatus = true) else busy = false

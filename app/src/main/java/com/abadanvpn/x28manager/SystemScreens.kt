@@ -988,10 +988,12 @@ internal fun ChangePasswordCard(
                         )
                     }
                     busy = false
-                    if (result.ok &&
-                        result.json?.optString("message") == "success"
+                    if ((result.ok &&
+                            result.json?.optString("message") == "success") ||
+                        result.uncertain
                     ) {
-                        // Saved password is now stale; never auto-fill it.
+                        // Saved password may now be stale (uncertain =
+                        // request sent, answer lost); never auto-fill it.
                         SecureStore(context).clearPassword()
                         onLoggedOut()
                     } else {
@@ -1098,6 +1100,7 @@ internal fun FactoryResetCard(
     client: ModemClient,
     onLoggedOut: () -> Unit
 ) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var confirmStep by remember { mutableStateOf(0) }
     var busy by remember { mutableStateOf(false) }
@@ -1143,7 +1146,10 @@ internal fun FactoryResetCard(
                         client.postCmd(112, tr("ریست کارخانه‌ای"), JSONObject())
                     }
                     busy = false
-                    if (result.ok) {
+                    if (result.ok || result.uncertain) {
+                        // A reset kills the session, so a lost answer is
+                        // expected; the saved password is stale either way.
+                        SecureStore(context).clearPassword()
                         onLoggedOut()
                     } else {
                         status = result.error ?: tr("ریست کارخانه‌ای ناموفق بود")

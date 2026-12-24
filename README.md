@@ -39,7 +39,7 @@ English (LTR). Essentially every panel section is included:
 - **Device** — DHCP and IP reservation, VLAN, static routing,
   temperature, auto sleep, VPN and tunnels (L2TP/PPTP, GRE, L2TPv3,
   VXLAN, 5G slice), voice, TR-069/TR-369, portal, SNMP, IP passthrough,
-  multi-WAN, DDNS, band lock, PCI lock, SIM unlock, MESH, antenna,
+  multi-WAN, DDNS, band lock, PCI lock, SIM unlock, MESH, antenna status (read-only),
   DM/MQTT platform, SIP ALG, ARP aging, WAN link detection,
   5G signal thresholds
 - **USSD, SMS, Phonebook** — USSD with replies, SMS inbox/outbox/send,

@@ -512,7 +512,8 @@ private fun AppContent(store: SecureStore) {
 
             error?.let {
                 Spacer(Modifier.height(8.dp))
-                Text(it, color = Color(0xFFFCA5A5), fontSize = 14.sp)
+                // Stored login error re-localizes on a FA/EN switch.
+                Text(trStatus(it), color = Color(0xFFFCA5A5), fontSize = 14.sp)
             }
             Spacer(Modifier.height(16.dp))
             Button(
@@ -737,7 +738,8 @@ private fun AppContent(store: SecureStore) {
             )
             notice?.let {
                 Text(
-                    it, color = Color(0xFFFDBA74), fontSize = 12.sp,
+                    // Stored notice re-localizes on a FA/EN switch.
+                    trStatus(it), color = Color(0xFFFDBA74), fontSize = 12.sp,
                     maxLines = 2, overflow = TextOverflow.Ellipsis
                 )
             }
@@ -856,7 +858,9 @@ private fun AppContent(store: SecureStore) {
                 }
                 9 to 0 -> ParentalTab(activeClient)
                 10 to 0 -> {
-                    UsernameCard(activeClient)
+                    UsernameCard(activeClient) { message ->
+                        clearSession(message)
+                    }
                     ChangePasswordCard(activeClient) {
                         clearSession(
                             tr("نشست بسته شد؛ دوباره وارد شو."),

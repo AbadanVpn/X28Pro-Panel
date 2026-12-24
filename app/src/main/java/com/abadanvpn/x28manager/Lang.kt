@@ -21,12 +21,54 @@ private val EN_REVERSE: Map<String, String> by lazy {
 
 /**
  * Re-localize a stored status message after a FA/EN switch. Exact
- * dictionary strings translate in both directions; formatted or
- * modem-supplied text (with substituted values) cannot be matched
- * safely and is shown as-is until the next action/reload.
+ * dictionary strings translate in both directions. Formatted
+ * statuses (a dictionary template with %s/%d placeholders plus
+ * substituted values) are matched against the templates and
+ * re-rendered in the other language with the same values, longest
+ * template first so a specific template wins over a generic one.
+ * Anything unmatched (modem-supplied text) is shown as-is.
  */
-fun trStatus(message: String): String =
-    if (Lang.en) tr(message) else EN_REVERSE[message] ?: message
+fun trStatus(message: String): String = localizeStatus(message, Lang.en)
+
+internal fun localizeStatus(message: String, en: Boolean): String {
+    val exact = if (en) EN[message] ?: EN_EXTRA[message]
+    else EN_REVERSE[message]
+    if (exact != null) return exact
+    val templates = if (en) FA_TEMPLATES else EN_TEMPLATES
+    for ((regex, target) in templates) {
+        val match = regex.matchEntire(message) ?: continue
+        var rendered = target
+        for (group in match.groupValues.drop(1)) {
+            rendered = rendered.replaceFirst(
+                Regex("%[sd]"), Regex.escapeReplacement(group)
+            )
+        }
+        return rendered
+    }
+    return message
+}
+
+private fun templateRegex(template: String): Regex? {
+    if (!template.contains('%')) return null
+    val parts = template.split(Regex("%[sd]"))
+    if (parts.size < 2) return null
+    // A placeholder at either end would match almost anything.
+    if (parts.first().isEmpty() && parts.last().isEmpty()) return null
+    val pattern = parts.joinToString("(.+?)") { Regex.escape(it) }
+    return Regex(pattern, RegexOption.DOT_MATCHES_ALL)
+}
+
+private val FA_TEMPLATES: List<Pair<Regex, String>> by lazy {
+    (EN.entries + EN_EXTRA.entries)
+        .sortedByDescending { it.key.length }
+        .mapNotNull { (fa, en) -> templateRegex(fa)?.let { it to en } }
+}
+
+private val EN_TEMPLATES: List<Pair<Regex, String>> by lazy {
+    (EN.entries + EN_EXTRA.entries)
+        .sortedByDescending { it.value.length }
+        .mapNotNull { (fa, en) -> templateRegex(en)?.let { it to fa } }
+}
 
 private val EN: Map<String, String> = mapOf(
     " • پیش‌فرض" to " • default",

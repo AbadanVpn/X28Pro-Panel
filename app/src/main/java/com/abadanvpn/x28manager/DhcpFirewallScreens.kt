@@ -44,15 +44,17 @@ private data class Reservation(
 )
 
 /** True/false when [lanIp]/[netMask] are known, null when unknown. */
-private fun ipInLanSubnet(ip: String, lanIp: String, netMask: String): Boolean? {
+internal fun ipInLanSubnet(ip: String, lanIp: String, netMask: String): Boolean? {
     val ipValue = Validators.ipv4ToLong(ip) ?: return false
     val lanValue = Validators.ipv4ToLong(lanIp) ?: return null
+    // An invalid mask (0.0.0.0, non-contiguous, /32) makes subnet
+    // membership unverifiable: null, never a guessed true/false.
+    if (!Validators.isValidNetmask(netMask)) return null
     val maskValue = Validators.ipv4ToLong(netMask) ?: return null
-    if (maskValue == 0L) return null
     return (ipValue and maskValue) == (lanValue and maskValue)
 }
 
-private fun isLanNetworkOrBroadcast(
+internal fun isLanNetworkOrBroadcast(
     ip: String,
     lanIp: String,
     netMask: String
@@ -107,7 +109,9 @@ internal fun DhcpCard(client: ModemClient) {
                 "lanIp", "netMask"
             ).all { json.has(it) } &&
             Validators.isValidIpv4(json.optString("lanIp")) &&
-            Validators.isValidIpv4(json.optString("netMask"))
+            // A 0.0.0.0 or non-contiguous mask would make every
+            // subnet check below meaningless; never save with it.
+            Validators.isValidNetmask(json.optString("netMask"))
         if (gateOk && json != null) {
             raw = json
             dhcpServer = json.optString("dhcpServer") == "1"
@@ -212,6 +216,19 @@ internal fun DhcpCard(client: ModemClient) {
                         tr("DNS دوم معتبر نیست")
                     dhcpServer && !Validators.isPositiveInt(expireHours, 8760) ->
                         tr("مدت اجاره IP باید عددی مثبت (ساعت) باشد")
+                    dhcpServer && (
+                        ipInLanSubnet(
+                            ipBegin,
+                            raw?.optString("lanIp").orEmpty(),
+                            raw?.optString("netMask").orEmpty()
+                        ) == null ||
+                            ipInLanSubnet(
+                                ipEnd,
+                                raw?.optString("lanIp").orEmpty(),
+                                raw?.optString("netMask").orEmpty()
+                            ) == null
+                        ) ->
+                        tr("آدرس LAN مودم خوانده نشد؛ اول «خواندن دوباره» را بزن تا زیرشبکه بررسی شود.")
                     dhcpServer && (
                         ipInLanSubnet(
                             ipBegin,
@@ -362,14 +379,22 @@ internal fun ReservationCard(client: ModemClient) {
         val binding = withContext(Dispatchers.IO) {
             client.getCmd(24, tr("اتصال IP و مک"), JSONObject().put("getfun", true))
         }
-        // LAN address is only for subnet validation; not part of the
-        // save gate (the panel reads it the same way, cmd 3).
+        // LAN address (cmd 3) is part of the save gate: without a
+        // verified LAN subnet a reservation cannot be checked, and
+        // an unverifiable reservation must never be saved.
         val network = withContext(Dispatchers.IO) {
             client.getCmd(3, tr("تنظیمات DHCP"))
         }
-        if (network.ok && network.json != null) {
+        val lanKnown = network.ok && network.json != null &&
+            !ModemClient.hasErrorIndicators(network.json) &&
+            Validators.isValidIpv4(network.json.optString("lanIp")) &&
+            Validators.isValidNetmask(network.json.optString("netMask"))
+        if (lanKnown && network.json != null) {
             lanIp = network.json.optString("lanIp")
             lanNetMask = network.json.optString("netMask")
+        } else {
+            lanIp = ""
+            lanNetMask = ""
         }
         // Missing/null datas = empty list; malformed datas blocks saving.
         val leaseDatas = ModemClient.datasList(lease.json)
@@ -378,7 +403,7 @@ internal fun ReservationCard(client: ModemClient) {
             (binding.ok && bindingDatas == null)
         // cmd 24 AND cmd 115 must both succeed before any save: saving
         // after a failed load would wipe reservations/bindings.
-        loadedOk = lease.ok && binding.ok &&
+        loadedOk = lease.ok && binding.ok && lanKnown &&
             leaseDatas != null && bindingDatas != null && !hasNonObject
         if (loadedOk && leaseDatas != null && bindingDatas != null) {
             reservations.clear()
@@ -415,6 +440,8 @@ internal fun ReservationCard(client: ModemClient) {
             status = when {
                 hasNonObject ->
                     tr("فهرست رزرو یا اتصال IP و مک مورد نامعتبر دارد؛ ذخیره غیرفعال است")
+                !lanKnown ->
+                    tr("آدرس LAN مودم خوانده نشد؛ اول «خواندن دوباره» را بزن تا زیرشبکه بررسی شود.")
                 else -> lease.error ?: binding.error
                     ?: tr("خواندن رزروها ناموفق بود")
             }
@@ -533,11 +560,18 @@ internal fun ReservationCard(client: ModemClient) {
                         reservations.map {
                             Validators.normalizeMac(it.mac)
                         }.distinct().size != reservations.size
+                    val lanUnknown = reservations.any { reservation ->
+                        ipInLanSubnet(reservation.ip, lanIp, lanNetMask) ==
+                            null
+                    }
                     val outsideLan = reservations.any { reservation ->
                         ipInLanSubnet(reservation.ip, lanIp, lanNetMask) ==
                             false ||
                             Validators.normalizeDigits(reservation.ip)
-                                .trim() == lanIp
+                                .trim() == lanIp ||
+                            isLanNetworkOrBroadcast(
+                                reservation.ip, lanIp, lanNetMask
+                            )
                     }
                     // Conflict with an unrelated binding rule (same IP or
                     // MAC) must be resolved by the user, not overwritten.
@@ -567,6 +601,10 @@ internal fun ReservationCard(client: ModemClient) {
                         reservations.size > 32 ||
                             buildBindingDatas().length() > 32 -> {
                             status = tr("تعداد رزروها یا اتصال‌های IP و مک از سقف ۳۲ بیشتر است")
+                            statusError = true
+                        }
+                        lanUnknown -> {
+                            status = tr("آدرس LAN مودم خوانده نشد؛ اول «خواندن دوباره» را بزن تا زیرشبکه بررسی شود.")
                             statusError = true
                         }
                         outsideLan -> {
@@ -752,8 +790,11 @@ private fun ReservationEditDialog(
                         error = tr("IP ثابت معتبر نیست")
                     !Validators.isValidMac(mac) || isBadMac(mac) ->
                         error = tr("مک‌آدرس معتبر نیست")
+                    ipInLanSubnet(ip, lanIp, lanNetMask) == null ->
+                        error = tr("آدرس LAN مودم خوانده نشد؛ اول «خواندن دوباره» را بزن تا زیرشبکه بررسی شود.")
                     ipInLanSubnet(ip, lanIp, lanNetMask) == false ||
-                        Validators.normalizeDigits(ip).trim() == lanIp ->
+                        Validators.normalizeDigits(ip).trim() == lanIp ||
+                        isLanNetworkOrBroadcast(ip, lanIp, lanNetMask) ->
                         error = tr("IP رزروشده باید داخل زیرشبکه‌ی LAN و غیر از آدرس خود مودم باشد")
                     else -> onSave(
                         reservation.copy(

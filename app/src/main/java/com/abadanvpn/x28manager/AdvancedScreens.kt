@@ -995,14 +995,21 @@ private fun PortRuleEditDialog(
 
 // ------------------------------------------------------------ DMZ / UPnP
 
-/** True/false when LAN is known, null when unknown. */
-private fun dmzIpInLan(ip: String, lanIp: String, netMask: String): Boolean? {
+/**
+ * True/false when LAN is known, null when unknown. The modem's own
+ * address and the subnet's network/broadcast addresses are never a
+ * valid DMZ target.
+ */
+internal fun dmzIpInLan(ip: String, lanIp: String, netMask: String): Boolean? {
     val ipValue = Validators.ipv4ToLong(ip) ?: return false
     val lanValue = Validators.ipv4ToLong(lanIp) ?: return null
+    if (!Validators.isValidNetmask(netMask)) return null
     val maskValue = Validators.ipv4ToLong(netMask) ?: return null
-    if (maskValue == 0L) return null
     if (ipValue == lanValue) return false
-    return (ipValue and maskValue) == (lanValue and maskValue)
+    val network = lanValue and maskValue
+    val broadcast = network or (maskValue.inv() and 0xFFFFFFFFL)
+    if (ipValue == network || ipValue == broadcast) return false
+    return (ipValue and maskValue) == network
 }
 
 @Composable
@@ -1094,8 +1101,13 @@ internal fun DmzCard(client: ModemClient) {
                 if (dmzSwitch && !Validators.isValidIpv4(dmzIp)) {
                     status = tr("IP دستگاه DMZ معتبر نیست")
                     statusError = true
+                } else if (dmzSwitch && dmzIpInLan(dmzIp, lanIp, lanNetMask) == null) {
+                    // LAN read failed: subnet membership is unverifiable,
+                    // so do not save an unchecked DMZ target.
+                    status = tr("آدرس LAN مودم خوانده نشد؛ اول «خواندن دوباره» را بزن تا زیرشبکه بررسی شود.")
+                    statusError = true
                 } else if (dmzSwitch && dmzIpInLan(dmzIp, lanIp, lanNetMask) == false) {
-                    status = tr("IP دستگاه DMZ باید داخل زیرشبکه‌ی LAN و غیر از آدرس خود مودم باشد")
+                    status = tr("IP دستگاه DMZ باید داخل زیرشبکه‌ی LAN باشد و آدرس خود مودم یا آدرس شبکه/پخش نباشد")
                     statusError = true
                 } else {
                     confirmSave = true
@@ -1104,6 +1116,11 @@ internal fun DmzCard(client: ModemClient) {
             enabled = !busy,
             modifier = Modifier.fillMaxWidth()
         ) { Text(tr("اعمال DMZ")) }
+        OutlinedButton(
+            onClick = { scope.launch { load(keepFormOnFailure = true) } },
+            enabled = !busy,
+            modifier = Modifier.fillMaxWidth()
+        ) { Text(tr("خواندن دوباره")) }
         Text(
             tr("DMZ همه‌ی ترافیک ورودی را به یک دستگاه می‌فرستد؛ با CGNAT ") +
                 tr("ایرانسل اثرش روی NAT تایپ محدود است."),

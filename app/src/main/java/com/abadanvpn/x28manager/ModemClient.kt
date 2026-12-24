@@ -201,6 +201,11 @@ class ModemClient(private val context: Context, ipInput: String) {
     ): JSONObject {
         val (code, text) = rawRequest(payload, refererPath, uncertainOnLostResponse)
         if (code !in 200..299) {
+            // The request reached the modem; a non-2xx answer does not
+            // prove the write was not applied.
+            if (uncertainOnLostResponse) {
+                throw UncertainResponseException(uncertainMessage())
+            }
             throw ModemException(tr("مودم خطای HTTP %s داد").format(code))
         }
         if (text.isEmpty()) {
@@ -594,7 +599,11 @@ class ModemClient(private val context: Context, ipInput: String) {
     fun downloadConfig(): ByteArray? {
         return try {
             val export = getCmd(180, tr("خروجی تنظیمات"))
-            if (!export.ok) return null
+            if (!export.ok || export.json == null ||
+                hasErrorIndicators(export.json)
+            ) {
+                return null
+            }
             val url = URL("http://$ip/cfg_export_config_file.conf")
             val connection = openConnection(url)
             try {
@@ -607,18 +616,17 @@ class ModemClient(private val context: Context, ipInput: String) {
                 connection.setRequestProperty("Cookie", "sessionId=$sessionId")
                 if (connection.responseCode !in 200..299) return null
                 val bytes = readCapped(connection.inputStream, MAX_CONFIG_BYTES)
-                if (bytes.isEmpty()) return null
-                val head = bytes.toString(Charsets.UTF_8).trimStart()
                 when {
-                    // HTML (login/error page) is not a config export.
-                    head.startsWith("<") -> null
-                    head == "NO_AUTH" || head == "LOGIN_TIMEOUT" ||
-                        head.contains("\"NO_AUTH\"") ||
-                        head.contains("\"LOGIN_TIMEOUT\"") -> {
+                    // Session expiry first: it can arrive as a JSON
+                    // body ({"message":"NO_AUTH"}), which the generic
+                    // JSON rejection below would otherwise swallow
+                    // without ever notifying the UI to log out.
+                    isConfigSessionExpired(bytes) -> {
                         notifySessionExpired()
                         null
                     }
-                    else -> bytes
+                    isPlausibleConfig(bytes) -> bytes
+                    else -> null
                 }
             } finally {
                 connection.disconnect()
@@ -845,6 +853,115 @@ class ModemClient(private val context: Context, ipInput: String) {
             }
             if (truthy(json.opt("saveFail")) == true) return true
             return isErrorMessage(presentString(json, "message"))
+        }
+
+        /**
+         * Strict success base, mirroring the Wi-Fi pages' check:
+         * transport ok, a JSON body, no error indicators, and no
+         * numeric non-zero `message` (an error code, never success).
+         * A lone success-looking field on a failed/expired answer
+         * must never be reported as success.
+         */
+        fun strictSuccessBase(result: CmdResult): Boolean {
+            if (!result.ok) return false
+            val json = result.json ?: return false
+            if (hasErrorIndicators(json)) return false
+            val message = presentString(json, "message")
+            val numeric = message?.toIntOrNull()
+            return numeric == null || numeric == 0
+        }
+
+        /** Panel success `message=="0"`, judged strictly. */
+        fun messageZeroSuccess(result: CmdResult): Boolean =
+            strictSuccessBase(result) &&
+                presentString(result.json!!, "message") == "0"
+
+        /** Panel success `1==success` (1/true/"1"), judged strictly. */
+        fun successOneSuccess(result: CmdResult): Boolean {
+            if (!strictSuccessBase(result)) return false
+            val json = result.json ?: return false
+            if (!present(json, "success")) return false
+            val v = json.opt("success")
+            return v == 1 || v == true || v?.toString() == "1"
+        }
+
+        /** Truthy `success`, judged strictly. */
+        fun successTruthySuccess(result: CmdResult): Boolean {
+            if (!strictSuccessBase(result)) return false
+            val json = result.json ?: return false
+            if (!present(json, "success")) return false
+            val v = json.opt("success")
+            return v == true || (v is Number && v.toInt() != 0) ||
+                v?.toString() == "1" || v?.toString() == "true"
+        }
+
+        /**
+         * True when a config-download body is a session-expiry
+         * answer: plain NO_AUTH/LOGIN_TIMEOUT (optionally quoted)
+         * or a JSON object whose top-level message/status says so.
+         */
+        fun isConfigSessionExpired(bytes: ByteArray): Boolean {
+            val text = bytes.toString(Charsets.UTF_8)
+                .trim().trim('\uFEFF').trim()
+            if (text in setOf(
+                    "NO_AUTH", "LOGIN_TIMEOUT",
+                    "\"NO_AUTH\"", "\"LOGIN_TIMEOUT\""
+                )
+            ) {
+                return true
+            }
+            if (!text.startsWith("{")) return false
+            return try {
+                isSessionExpired(JSONObject(text))
+            } catch (e: Exception) {
+                false
+            }
+        }
+
+        /**
+         * A downloaded body that can plausibly be the config export.
+         * The real file's exact shape is not in the panel captures
+         * (it may be binary or key=value text), so this rejects only
+         * what cannot be a config: empty/tiny bodies, HTML login or
+         * error pages, JSON answers, and short plain-text error
+         * replies ("error", "404 Not Found", ...). Anything larger
+         * or structured passes untouched.
+         */
+        fun isPlausibleConfig(bytes: ByteArray): Boolean {
+            if (bytes.size < 16) return false
+            val text = bytes.toString(Charsets.UTF_8)
+                .trimStart().trimStart('\uFEFF').trimStart()
+            if (text.startsWith("<") || text.startsWith("{") ||
+                text.startsWith("[")
+            ) {
+                return false
+            }
+            val trimmed = text.trim()
+            val singleLine = !trimmed.contains('\n')
+            if (singleLine && trimmed.length < 200) {
+                val lower = trimmed.lowercase()
+                val errorWords = listOf(
+                    "error", "fail", "not found", "unauthorized",
+                    "forbidden", "no_auth", "login_timeout",
+                    "invalid", "denied", "timeout"
+                )
+                // key=value structure is config-shaped even when a
+                // value contains an error-like word (timeout=30).
+                if (!trimmed.contains('=') &&
+                    errorWords.any { lower.contains(it) }
+                ) {
+                    return false
+                }
+                // A one-line body with no key=value structure and no
+                // whitespace-separated fields is an error reply, not
+                // a full modem config.
+                if (!trimmed.contains('=') &&
+                    trimmed.split(Regex("\\s+")).size < 3
+                ) {
+                    return false
+                }
+            }
+            return true
         }
 
         /**

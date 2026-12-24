@@ -1444,4 +1444,9 @@ internal val EN_EXTRA: Map<String, String> = mapOf(
     "تعداد تلاش باقی‌مانده‌ی PUK مشخص نیست یا تمام شده است؛ PUK وارد نکن." to "The remaining PUK attempts are unknown or exhausted; do not enter a PUK.",
     "تعداد تلاش باقی‌مانده‌ی PIN از مودم خوانده نشد؛ برای امنیت، کارهای PIN غیرفعال است." to "The remaining PIN attempts could not be read from the modem; PIN actions are disabled for safety.",
     "شناسه‌ی این مخاطب معتبر نیست؛ ویرایش و حذف آن غیرفعال است." to "This contact's ID is not valid; editing and deleting it are disabled.",
+    "آدرس LAN مودم خوانده نشد؛ اول «خواندن دوباره» را بزن تا زیرشبکه بررسی شود." to "The modem LAN address could not be read; tap Read again first so the subnet can be verified.",
+    "IP دستگاه DMZ باید داخل زیرشبکه‌ی LAN باشد و آدرس خود مودم یا آدرس شبکه/پخش نباشد" to "The DMZ device IP must be inside the LAN subnet and must not be the modem's own address or the network/broadcast address",
+    "تنظیم اصلی ذخیره شد ولی تنظیم جانبی SFP/IPA ناموفق بود؛ همان انتخاب را دوباره ذخیره کن تا تنظیم جانبی دوباره تلاش شود." to "The main setting was saved but the SFP/IPA side setting failed; save the same selection again to retry the side setting.",
+    "پاسخ مودم نرسید؛ ممکن است نام کاربری عوض شده باشد. با نام کاربری جدید وارد شو." to "The modem's response did not arrive; the username may already have changed. Log in with the new username.",
+    "پاسخ مودم نرسید؛ ممکن است نام کاربری حساب انتخاب‌شده عوض شده باشد. دوباره وارد شو و بررسی کن." to "The modem's response did not arrive; the selected account's username may already have changed. Log in again and check.",
 )

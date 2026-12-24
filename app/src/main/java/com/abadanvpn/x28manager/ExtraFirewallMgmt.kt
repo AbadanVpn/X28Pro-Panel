@@ -114,21 +114,12 @@ private fun ExtraTextField(
     Spacer(Modifier.height(6.dp))
 }
 
-/** Panel success `1==success` (int 1, bool true or string "1"). */
-private fun fwSuccessOne(result: CmdResult): Boolean {
-    val json = result.json ?: return false
-    if (ModemClient.hasErrorIndicators(json)) return false
-    val v = json.opt("success") ?: return false
-    return v == 1 || v == true || v.toString() == "1"
-}
+/** Panel success `1==success`, judged strictly (see ModemClient). */
+private fun fwSuccessOne(result: CmdResult): Boolean =
+    ModemClient.successOneSuccess(result)
 
-private fun fwSuccessTruthy(result: CmdResult): Boolean {
-    val json = result.json ?: return false
-    if (ModemClient.hasErrorIndicators(json)) return false
-    val v = json.opt("success") ?: return false
-    return v == true || (v is Number && v.toInt() != 0) ||
-        v.toString() == "1"
-}
+private fun fwSuccessTruthy(result: CmdResult): Boolean =
+    ModemClient.successTruthySuccess(result)
 
 /** Switch fields arrive as "1"/"0" or "true"/"false" depending on the
  * page; normalize to "1"/"0" on load so an unchanged save never turns
@@ -1584,7 +1575,10 @@ internal fun DefaultFilterCard(client: ModemClient) {
 // ------------------------------------------------------------ Management
 
 @Composable
-internal fun UsernameCard(client: ModemClient) {
+internal fun UsernameCard(
+    client: ModemClient,
+    onLoggedOut: (String) -> Unit
+) {
     val scope = rememberCoroutineScope()
     val context = androidx.compose.ui.platform.LocalContext.current
     var oldUsername by remember("username") { mutableStateOf("") }
@@ -1699,9 +1693,34 @@ internal fun UsernameCard(client: ModemClient) {
                             val result = withContext(Dispatchers.IO) {
                                 client.postCmd(98, tr("تغییر نام کاربری پنل"), payload)
                             }
-                            busy = false
                             val message = result.json?.optString("message").orEmpty()
                             val ok = result.ok && message == "success"
+                            if (result.uncertain) {
+                                // Request sent, answer lost: the rename
+                                // may already be applied, like the
+                                // password-change case. Update the
+                                // login prefill (own account only) and
+                                // log out so the next login uses the
+                                // possibly-new username, never a stale
+                                // prefill with no explanation.
+                                if (client.level == "3") {
+                                    val ctx = context
+                                    val chosen = name
+                                    kotlinx.coroutines.withContext(
+                                        kotlinx.coroutines.Dispatchers.IO
+                                    ) { SecureStore(ctx).username = chosen }
+                                }
+                                busy = false
+                                onLoggedOut(
+                                    if (client.level == "3") {
+                                        tr("پاسخ مودم نرسید؛ ممکن است نام کاربری عوض شده باشد. با نام کاربری جدید وارد شو.")
+                                    } else {
+                                        tr("پاسخ مودم نرسید؛ ممکن است نام کاربری حساب انتخاب‌شده عوض شده باشد. دوباره وارد شو و بررسی کن.")
+                                    }
+                                )
+                                return@launch
+                            }
+                            busy = false
                             status = when {
                                 ok -> tr("نام کاربری عوض شد؛ دفعه‌ی بعد با نام جدید وارد شو.")
                                 message == "-1" -> tr("این نام کاربری قبلاً استفاده شده است.")

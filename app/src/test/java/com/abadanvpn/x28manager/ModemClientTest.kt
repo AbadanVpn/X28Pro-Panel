@@ -382,6 +382,15 @@ class ModemClientTest {
             Triple("50", "0", "3"),
             trafficSaveValues(true, "50", "0", "3", "100", "2", "5")
         )
+        // Invalid non-blank size while off also preserves the loaded one.
+        assertEquals(
+            Triple("100", "2", "5"),
+            trafficSaveValues(false, "abc", "2", "5", "100", "2", "5")
+        )
+        assertEquals(
+            Triple("100", "2", "5"),
+            trafficSaveValues(false, "-3", "2", "5", "100", "2", "5")
+        )
         // Nothing ever loaded: panel-like defaults, never blanks.
         assertEquals(
             Triple("1", "1", "1"),
@@ -429,5 +438,258 @@ class ModemClientTest {
         )
         assertFalse(ModemClient.present(json("{\"a\":null}"), "a"))
         assertTrue(ModemClient.present(json("{\"a\":0}"), "a"))
+    }
+
+    @Test
+    fun trafficDecimalLimitAcceptedEndToEnd() {
+        // 2.5 GB must be posted as 2.5, never silently replaced by
+        // the loaded value or "1".
+        assertEquals("2.5", trafficDecimalValue("2.5"))
+        assertEquals("2.5", trafficDecimalValue("2.50"))
+        assertEquals("0.5", trafficDecimalValue(".5"))
+        assertEquals("2.5", trafficDecimalValue("۲٫۵"))
+        assertEquals(
+            Triple("2.5", "1", "5"),
+            trafficSaveValues(true, "2.5", "1", "5", "100", "2", "3")
+        )
+        // A loaded decimal is preserved while the limit is off.
+        assertEquals(
+            Triple("2.5", "1", "5"),
+            trafficSaveValues(false, "", "1", "5", "2.5", "1", "5")
+        )
+        // Forms the modem may not parse are rejected, not substituted.
+        assertEquals(null, trafficDecimalValue("1e3"))
+        assertEquals(null, trafficDecimalValue("NaN"))
+        assertEquals(null, trafficDecimalValue("0"))
+        assertEquals(null, trafficDecimalValue("-2.5"))
+        assertEquals(null, trafficDecimalValue("100000"))
+        assertEquals(null, trafficDecimalValue("2.5.1"))
+        assertEquals(null, trafficDecimalValue(""))
+    }
+
+    @Test
+    fun ipv6StrictShape() {
+        assertTrue(isValidIpv6Loose("::"))
+        assertTrue(isValidIpv6Loose("::1"))
+        assertTrue(isValidIpv6Loose("1::"))
+        assertTrue(isValidIpv6Loose("fe80::1"))
+        assertTrue(isValidIpv6Loose("2001:db8:0:0:0:0:2:1"))
+        assertTrue(isValidIpv6Loose("2001:db8::2:1"))
+        assertTrue(isValidIpv6Loose("::ffff:192.168.70.1"))
+        assertTrue(isValidIpv6Loose("1:2:3:4:5:6:192.168.70.1"))
+        assertTrue(isValidIpv6Loose("1:2:3:4:5:6:7::"))
+        assertFalse(isValidIpv6Loose(":::"))
+        assertFalse(isValidIpv6Loose(":::1"))
+        assertFalse(isValidIpv6Loose("1:::2"))
+        assertFalse(isValidIpv6Loose("1:2:3"))
+        assertFalse(isValidIpv6Loose("1:2:3:4:5:6:7"))
+        assertFalse(isValidIpv6Loose("1:2:3:4:5:6:7:8:9"))
+        assertFalse(isValidIpv6Loose("1:2:3:4:5:6:7:8::"))
+        assertFalse(isValidIpv6Loose("1::2::3"))
+        assertFalse(isValidIpv6Loose(":1::2"))
+        assertFalse(isValidIpv6Loose("1::2:"))
+        assertFalse(isValidIpv6Loose("12345::"))
+        assertFalse(isValidIpv6Loose("gggg::1"))
+        // IPv4 tail only at the end, counting as two groups.
+        assertFalse(isValidIpv6Loose("192.168.70.1::5"))
+        assertFalse(isValidIpv6Loose("::192.168.70.1:5"))
+        assertFalse(isValidIpv6Loose("1:2:3:4:5:6:7:192.168.70.1"))
+        assertFalse(isValidIpv6Loose("::ffff:999.168.70.1"))
+        assertFalse(isValidIpv6Loose(""))
+        assertFalse(isValidIpv6Loose(null))
+    }
+
+    @Test
+    fun netmaskLanAndDmzChecks() {
+        assertTrue(Validators.isValidNetmask("255.255.255.0"))
+        assertTrue(Validators.isValidNetmask("255.255.0.0"))
+        assertTrue(Validators.isValidNetmask("128.0.0.0"))
+        assertFalse(Validators.isValidNetmask("0.0.0.0"))
+        assertFalse(Validators.isValidNetmask("255.255.255.255"))
+        assertFalse(Validators.isValidNetmask("255.0.255.0"))
+        assertFalse(Validators.isValidNetmask("255.255.255.1"))
+        assertFalse(Validators.isValidNetmask(""))
+        // Unknown LAN is null (blocks saving), never a guessed pass.
+        assertEquals(
+            null, ipInLanSubnet("192.168.70.50", "", "255.255.255.0")
+        )
+        assertEquals(
+            null, ipInLanSubnet("192.168.70.50", "192.168.70.1", "0.0.0.0")
+        )
+        assertEquals(
+            null,
+            ipInLanSubnet("192.168.70.50", "192.168.70.1", "255.0.255.0")
+        )
+        assertEquals(
+            true,
+            ipInLanSubnet("192.168.70.50", "192.168.70.1", "255.255.255.0")
+        )
+        assertEquals(
+            false,
+            ipInLanSubnet("192.168.71.50", "192.168.70.1", "255.255.255.0")
+        )
+        // DMZ: network/broadcast/modem addresses are not targets.
+        assertEquals(
+            true, dmzIpInLan("192.168.70.50", "192.168.70.1", "255.255.255.0")
+        )
+        assertEquals(
+            false, dmzIpInLan("192.168.70.0", "192.168.70.1", "255.255.255.0")
+        )
+        assertEquals(
+            false,
+            dmzIpInLan("192.168.70.255", "192.168.70.1", "255.255.255.0")
+        )
+        assertEquals(
+            false, dmzIpInLan("192.168.70.1", "192.168.70.1", "255.255.255.0")
+        )
+        assertEquals(null, dmzIpInLan("192.168.70.50", "", "255.255.255.0"))
+        assertTrue(
+            isLanNetworkOrBroadcast(
+                "192.168.70.255", "192.168.70.1", "255.255.255.0"
+            )
+        )
+    }
+
+    @Test
+    fun strictSuccessHelpers() {
+        fun result(ok: Boolean, body: String) =
+            CmdResult(1, "t", ok = ok, json = json(body))
+        assertTrue(
+            ModemClient.messageZeroSuccess(result(true, """{"message":"0"}"""))
+        )
+        // message=="0" alone on a failed answer is not success.
+        assertFalse(
+            ModemClient.messageZeroSuccess(result(false, """{"message":"0"}"""))
+        )
+        assertFalse(
+            ModemClient.messageZeroSuccess(
+                result(true, """{"message":"0","success":false}""")
+            )
+        )
+        assertFalse(
+            ModemClient.messageZeroSuccess(
+                result(true, """{"message":"0","errorCode":"5"}""")
+            )
+        )
+        assertFalse(
+            ModemClient.messageZeroSuccess(result(true, """{"message":"101"}"""))
+        )
+        assertTrue(
+            ModemClient.successOneSuccess(result(true, """{"success":1}"""))
+        )
+        assertFalse(
+            ModemClient.successOneSuccess(result(false, """{"success":1}"""))
+        )
+        // Numeric error message beside success==1 is still failure.
+        assertFalse(
+            ModemClient.successOneSuccess(
+                result(true, """{"success":1,"message":"101"}""")
+            )
+        )
+        assertTrue(
+            ModemClient.successOneSuccess(
+                result(true, """{"success":1,"message":"0"}""")
+            )
+        )
+        assertFalse(ModemClient.strictSuccessBase(result(false, """{}""")))
+        assertTrue(ModemClient.strictSuccessBase(result(true, """{}""")))
+    }
+
+    @Test
+    fun configDownloadVerdict() {
+        // Expiry is recognised in plain and JSON form, before the
+        // generic JSON rejection.
+        assertTrue(
+            ModemClient.isConfigSessionExpired(
+                "NO_AUTH".toByteArray(Charsets.UTF_8)
+            )
+        )
+        assertTrue(
+            ModemClient.isConfigSessionExpired(
+                """{"message":"LOGIN_TIMEOUT"}""".toByteArray(Charsets.UTF_8)
+            )
+        )
+        assertFalse(
+            ModemClient.isConfigSessionExpired(
+                "lanIp=192.168.70.1\nssid=Home\n".toByteArray(Charsets.UTF_8)
+            )
+        )
+        // Plain-text error bodies are not a config export.
+        assertFalse(
+            ModemClient.isPlausibleConfig(
+                "error".toByteArray(Charsets.UTF_8)
+            )
+        )
+        assertFalse(
+            ModemClient.isPlausibleConfig(
+                "404 Not Found".toByteArray(Charsets.UTF_8)
+            )
+        )
+        assertFalse(
+            ModemClient.isPlausibleConfig(
+                "<html><body>login</body></html>".toByteArray(Charsets.UTF_8)
+            )
+        )
+        assertFalse(
+            ModemClient.isPlausibleConfig(
+                """{"message":"0"}""".toByteArray(Charsets.UTF_8)
+            )
+        )
+        assertFalse(ModemClient.isPlausibleConfig(ByteArray(0)))
+        // Key=value text and binary bodies pass untouched.
+        assertTrue(
+            ModemClient.isPlausibleConfig(
+                "lanIp=192.168.70.1\nnetMask=255.255.255.0\nssid=Home\n"
+                    .toByteArray(Charsets.UTF_8)
+            )
+        )
+        assertTrue(
+            ModemClient.isPlausibleConfig(
+                ByteArray(256) { (it * 37 % 256).toByte() }
+            )
+        )
+        // Error-like words inside key=value structure still pass.
+        assertTrue(
+            ModemClient.isPlausibleConfig(
+                "timeout=30;ssid=Home;lanIp=192.168.70.1"
+                    .toByteArray(Charsets.UTF_8)
+            )
+        )
+    }
+
+    @Test
+    fun storedStatusRelocalizes() {
+        // Exact strings both directions.
+        assertEquals(
+            "Session closed; log in again.",
+            localizeStatus("نشست بسته شد؛ دوباره وارد شو.", en = true)
+        )
+        assertEquals(
+            "نشست بسته شد؛ دوباره وارد شو.",
+            localizeStatus("Session closed; log in again.", en = false)
+        )
+        // Formatted statuses keep their substituted values.
+        assertEquals(
+            "Save Wi-Fi?",
+            localizeStatus("ذخیره‌ی Wi-Fi؟", en = true)
+        )
+        assertEquals(
+            "ذخیره‌ی Wi-Fi؟",
+            localizeStatus("Save Wi-Fi?", en = false)
+        )
+        assertEquals(
+            "آنلاک ناموفق بود. Re-reading failed; " +
+                "the values shown may be out of date.",
+            localizeStatus(
+                "آنلاک ناموفق بود. خواندن دوباره ناموفق بود؛ " +
+                    "مقادیر نمایش‌داده‌شده ممکن است قدیمی باشند.",
+                en = true
+            )
+        )
+        // Unmatched modem text passes through unchanged.
+        assertEquals(
+            "some modem text",
+            localizeStatus("some modem text", en = true)
+        )
     }
 }

@@ -82,6 +82,18 @@ internal object Validators {
         return hex.uppercase().chunked(2).joinToString(":")
     }
 
+    /**
+     * Contiguous IPv4 netmask usable for a LAN: rejects 0.0.0.0,
+     * 255.255.255.255 (/32, no hosts) and non-contiguous masks such
+     * as 255.0.255.0, which would make subnet checks meaningless.
+     */
+    fun isValidNetmask(value: String): Boolean {
+        val mask = ipv4ToLong(value) ?: return false
+        if (mask == 0L || mask == 0xFFFFFFFFL) return false
+        val inv = mask.inv() and 0xFFFFFFFFL
+        return inv and (inv + 1) == 0L
+    }
+
     fun isValidPort(value: String): Boolean {
         val port = normalizeDigits(value).trim().toIntOrNull() ?: return false
         return isValidPort(port)
@@ -161,6 +173,10 @@ internal object Validators {
         val text = value.trim()
         if (text.isEmpty() || text.any { it.isWhitespace() }) return false
         if (isValidIpv4(text)) return true
+        // All-numeric dotted text (999.999.999.999) is a broken IPv4
+        // literal, not a hostname.
+        val normalized = normalizeDigits(text)
+        if (normalized.all { it in '0'..'9' || it == '.' }) return false
         if (text.length > 253 || text.startsWith(".") || text.endsWith(".")) {
             return false
         }
