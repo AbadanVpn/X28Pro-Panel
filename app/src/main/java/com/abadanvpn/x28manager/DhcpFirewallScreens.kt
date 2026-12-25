@@ -78,6 +78,80 @@ private fun isBadMac(mac: String): Boolean {
     return firstOctet % 2 == 1 // multicast bit
 }
 
+/**
+ * Raw value of [key] to resend unchanged, or null when the modem did
+ * not send it (absent fields stay absent). Type is preserved.
+ */
+internal fun preservedRawField(raw: JSONObject?, key: String): Any? =
+    if (raw != null && raw.has(key) && !raw.isNull(key)) raw.opt(key)
+    else null
+
+private fun bindingKey(ip: String, mac: String): String =
+    Validators.normalizeMac(mac) + "|" +
+        Validators.normalizeDigits(ip).trim()
+
+/**
+ * True when a reservation's IP or MAC collides with an existing
+ * IP-MAC binding that is not its own loaded "IP Reservation" binding.
+ * Orphan reservation bindings (no matching lease at load, kept in
+ * the payload) count as conflicts too — except an exact IP+MAC match,
+ * which adopts the orphan instead of duplicating it.
+ */
+internal fun reservationBindingConflict(
+    ip: String,
+    mac: String,
+    bindings: JSONArray,
+    orphanBindingKeys: Set<String>
+): Boolean {
+    val resIp = Validators.normalizeDigits(ip).trim()
+    val resMac = Validators.normalizeMac(mac)
+    for (i in 0 until bindings.length()) {
+        val rule = bindings.optJSONObject(i) ?: continue
+        val ruleIp = Validators.normalizeDigits(rule.optString("ip")).trim()
+        val ruleMac = Validators.normalizeMac(rule.optString("mac"))
+        val sameIp = ruleIp == resIp
+        val sameMac = ruleMac == resMac
+        if (!sameIp && !sameMac) continue
+        val isReservation = rule.optString("remark") == "IP Reservation"
+        val isOrphan = isReservation &&
+            bindingKey(ruleIp, ruleMac) in orphanBindingKeys
+        when {
+            // The reservation's own loaded binding: editing its IP
+            // or MAC is not a conflict with itself.
+            isReservation && !isOrphan -> continue
+            // Exact match with an orphan adopts it (the payload
+            // builder de-duplicates on the same key).
+            isOrphan && sameIp && sameMac -> continue
+            else -> return true
+        }
+    }
+    return false
+}
+
+/**
+ * The modem's original "IP Reservation" binding for exactly this
+ * IP+MAC pair (unknown fields preserved), or null. Matching on MAC
+ * alone could reuse another device's binding object.
+ */
+internal fun originalReservationBinding(
+    ip: String,
+    mac: String,
+    bindings: JSONArray
+): JSONObject? {
+    val resIp = Validators.normalizeDigits(ip).trim()
+    val resMac = Validators.normalizeMac(mac)
+    for (i in 0 until bindings.length()) {
+        val obj = bindings.optJSONObject(i) ?: continue
+        if (obj.optString("remark") == "IP Reservation" &&
+            Validators.normalizeDigits(obj.optString("ip")).trim() == resIp &&
+            Validators.normalizeMac(obj.optString("mac")) == resMac
+        ) {
+            return JSONObject(obj.toString())
+        }
+    }
+    return null
+}
+
 @Composable
 internal fun DhcpCard(client: ModemClient) {
     val scope = rememberCoroutineScope()
@@ -299,6 +373,12 @@ internal fun DhcpCard(client: ModemClient) {
                                 .trim()
                         )
                         .put("dhcpServer", if (dhcpServer) "1" else "0")
+                    // Port binding of the LAN/DHCP config: resent
+                    // unchanged when the modem sent it, never dropped
+                    // or invented.
+                    preservedRawField(current, "bindPort0")?.let {
+                        extra.put("bindPort0", it)
+                    }
                     if (dhcpServer) {
                         extra.put(
                             "main_dns",
@@ -475,18 +555,9 @@ internal fun ReservationCard(client: ModemClient) {
             val mac = Validators.normalizeMac(reservation.mac)
             val ip = Validators.normalizeDigits(reservation.ip).trim()
             if ((mac + "|" + ip) in keptKeys) return@forEach
-            // Reuse the modem's original binding object (unknown fields
-            // preserved) when this reservation already had one.
-            var original: JSONObject? = null
-            for (i in 0 until ipBand.length()) {
-                val obj = ipBand.optJSONObject(i) ?: continue
-                if (obj.optString("remark") == "IP Reservation" &&
-                    Validators.normalizeMac(obj.optString("mac")) == mac
-                ) {
-                    original = JSONObject(obj.toString())
-                    break
-                }
-            }
+            // Reuse the modem's original binding object (unknown
+            // fields preserved) only for the exact IP+MAC pair.
+            val original = originalReservationBinding(ip, mac, ipBand)
             kept.put(
                 Validators.mergedJson(
                     original,
@@ -573,21 +644,14 @@ internal fun ReservationCard(client: ModemClient) {
                                 reservation.ip, lanIp, lanNetMask
                             )
                     }
-                    // Conflict with an unrelated binding rule (same IP or
-                    // MAC) must be resolved by the user, not overwritten.
-                    val unrelated = (0 until ipBand.length()).mapNotNull {
-                        ipBand.optJSONObject(it)
-                    }.filter { it.optString("remark") != "IP Reservation" }
+                    // Conflict with an unrelated or orphan binding
+                    // rule (same IP or MAC) must be resolved by the
+                    // user, not overwritten or duplicated.
                     val conflict = reservations.any { reservation ->
-                        unrelated.any { rule ->
-                            Validators.normalizeDigits(rule.optString("ip"))
-                                .trim() ==
-                                Validators.normalizeDigits(reservation.ip)
-                                    .trim() ||
-                                Validators.normalizeMac(
-                                    rule.optString("mac")
-                                ) == Validators.normalizeMac(reservation.mac)
-                        }
+                        reservationBindingConflict(
+                            reservation.ip, reservation.mac,
+                            ipBand, orphanBindingKeys
+                        )
                     }
                     when {
                         invalid -> {
@@ -920,7 +984,8 @@ internal fun FirewallSwitchCard(client: ModemClient) {
                                 .put("success", true)
                         )
                     }
-                    busy = false
+                    // busy held through the reload; success status is
+                    // set after it so the reload cannot erase it.
                     if (result.ok) {
                         if (load(keepFormOnFailure = true)) {
                             status = tr("فایروال ذخیره شد.")
@@ -930,6 +995,7 @@ internal fun FirewallSwitchCard(client: ModemClient) {
                         status = result.error ?: tr("ذخیره ناموفق بود")
                         statusError = true
                     }
+                    busy = false
                 }
             }
         )

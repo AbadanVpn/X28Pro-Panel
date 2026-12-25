@@ -168,7 +168,12 @@ internal object Validators {
         return number in 1..max
     }
 
-    /** Hostname or IPv4 literal (e.g. a VPN server address); no spaces. */
+    /**
+     * Hostname or IPv4 literal (e.g. a VPN server address); no spaces.
+     * Hostnames are ASCII LDH only: Unicode/IDN names must be given in
+     * punycode form (xn--…), which is plain ASCII and passes. A
+     * numeric top-level label (example.123) is not a hostname.
+     */
     fun isValidHost(value: String): Boolean {
         val text = value.trim()
         if (text.isEmpty() || text.any { it.isWhitespace() }) return false
@@ -180,9 +185,23 @@ internal object Validators {
         if (text.length > 253 || text.startsWith(".") || text.endsWith(".")) {
             return false
         }
-        return text.split(".").all { label ->
+        val labels = text.split(".")
+        // Numeric TLD: example.123 / host.999 are neither a valid
+        // hostname nor a valid IPv4 literal.
+        if (labels.size > 1 &&
+            labels.last().all { it in '0'..'9' }
+        ) {
+            return false
+        }
+        return labels.all { label ->
             label.isNotEmpty() && label.length <= 63 &&
-                label.all { it.isLetterOrDigit() || it == '-' } &&
+                // ASCII letters/digits/hyphen only (punycode xn--…
+                // included); Char.isLetterOrDigit() would also accept
+                // Persian/Unicode letters the modem cannot resolve.
+                label.all {
+                    it in 'a'..'z' || it in 'A'..'Z' ||
+                        it in '0'..'9' || it == '-'
+                } &&
                 !label.startsWith("-") && !label.endsWith("-")
         }
     }
@@ -193,10 +212,22 @@ internal object Validators {
         return text.contains(".") && isValidHost(text) && !isValidIpv4(text)
     }
 
-    /** "HH:mm" 24-hour clock time. */
+    /** Unsigned ASCII-digit text only (no sign, no Unicode digits). */
+    private fun isUnsignedAsciiNumber(text: String): Boolean =
+        text.isNotEmpty() && text.all { it in '0'..'9' }
+
+    /** "HH:mm" 24-hour clock time. Signed parts ("+1:30") are invalid. */
     fun isValidTimeOfDay(value: String): Boolean {
         val parts = normalizeDigits(value).trim().split(":")
         if (parts.size != 2) return false
+        // toIntOrNull() alone would accept "+1"/"-0" and non-ASCII
+        // digits; clock fields are unsigned decimal only. (Persian/
+        // Arabic digits were normalized to ASCII above.)
+        if (!isUnsignedAsciiNumber(parts[0]) ||
+            !isUnsignedAsciiNumber(parts[1])
+        ) {
+            return false
+        }
         val hour = parts[0].toIntOrNull() ?: return false
         val minute = parts[1].toIntOrNull() ?: return false
         return parts[0].length in 1..2 && parts[1].length == 2 &&
@@ -207,7 +238,11 @@ internal object Validators {
     fun isValidScheduleDays(value: String): Boolean {
         val text = normalizeDigits(value).trim()
         if (text.isEmpty()) return false
-        val days = text.split(",").map { it.trim().toIntOrNull() }
+        val entries = text.split(",").map { it.trim() }
+        // Signed entries ("+1", "-0") and non-ASCII digits are invalid
+        // even though toIntOrNull() would parse them into range.
+        if (!entries.all { isUnsignedAsciiNumber(it) }) return false
+        val days = entries.map { it.toIntOrNull() }
         return days.all { it != null && it in 0..6 } &&
             days.distinct().size == days.size
     }

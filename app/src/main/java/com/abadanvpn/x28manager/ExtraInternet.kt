@@ -42,10 +42,15 @@ import org.json.JSONObject
 // ------------------------------------------------------------ helpers
 
 @Composable
-private fun ExtraSwitchRow(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+private fun ExtraSwitchRow(
+    label: String,
+    checked: Boolean,
+    enabled: Boolean = true,
+    onChange: (Boolean) -> Unit
+) {
     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
         Text(tr(label), modifier = Modifier.weight(1f))
-        Switch(checked = checked, onCheckedChange = onChange)
+        Switch(checked = checked, enabled = enabled, onCheckedChange = onChange)
     }
 }
 
@@ -54,6 +59,7 @@ private fun ExtraChoiceRow(
     label: String,
     value: String,
     options: List<Pair<String, String>>,
+    enabled: Boolean = true,
     onChange: (String) -> Unit
 ) {
     Text(tr(label), color = Muted, fontSize = 13.sp)
@@ -64,6 +70,7 @@ private fun ExtraChoiceRow(
         options.forEach { (optValue, optLabel) ->
             FilterChip(
                 selected = value == optValue,
+                enabled = enabled,
                 onClick = { onChange(optValue) },
                 label = { Text(tr(optLabel)) },
                 colors = FilterChipDefaults.filterChipColors(
@@ -189,7 +196,8 @@ private fun InternetFormCard(
                     result.error
                         ?: tr("خواندن از مودم ناموفق بود؛ ذخیره غیرفعال است.")
                 }
-                statusError = true
+                // Typed unsupported (empty body) is a neutral notice.
+                statusError = !result.unsupported
             }
             loaded = true
         } finally {
@@ -210,11 +218,14 @@ private fun InternetFormCard(
             when (field.type) {
                 FType.SWITCH -> {
                     val on = (value == "1" || value == "true") != field.invert
-                    ExtraSwitchRow(field.label, on) { checked ->
+                    ExtraSwitchRow(field.label, on, enabled = loadedOk && !busy) { checked ->
                         values[field.key] = if (checked != field.invert) "1" else "0"
                     }
                 }
-                FType.CHOICE -> ExtraChoiceRow(field.label, value, field.options) {
+                FType.CHOICE -> ExtraChoiceRow(
+                    field.label, value, field.options,
+                    enabled = loadedOk && !busy
+                ) {
                     values[field.key] = it
                 }
                 FType.READONLY -> KeyValueRow(field.label, value.ifEmpty { "-" })
@@ -225,6 +236,7 @@ private fun InternetFormCard(
                         onValueChange = { values[field.key] = it },
                         label = { Text(tr(field.label)) },
                         singleLine = true,
+                        enabled = loadedOk && !busy,
                         visualTransformation = if (field.type == FType.PASSWORD && !showPassword)
                             PasswordVisualTransformation() else
                             androidx.compose.ui.text.input.VisualTransformation.None,
@@ -407,6 +419,22 @@ internal fun trafficSaveValues(
     return Triple(size, unitValue, dayValue)
 }
 
+/**
+ * Calibrate payload value: entered amount converted to MB, decimal
+ * kept exactly (1.5 GB -> "1536", 1.1 MB -> "1.1", never truncated
+ * to whole MB). Null when the entered value is not a valid decimal.
+ */
+internal fun trafficCalibrateUsedFlow(value: String, unit: String): String? {
+    val canonical = trafficDecimalValue(value) ?: return null
+    val factor = when (unit) {
+        "1" -> java.math.BigDecimal(1024)
+        "2" -> java.math.BigDecimal(1048576)
+        else -> java.math.BigDecimal.ONE
+    }
+    return java.math.BigDecimal(canonical).multiply(factor)
+        .stripTrailingZeros().toPlainString()
+}
+
 @Composable
 internal fun TrafficCard(client: ModemClient) {
     val scope = rememberCoroutineScope()
@@ -463,7 +491,7 @@ internal fun TrafficCard(client: ModemClient) {
                 status = if (keepStatus) reloadFailedMessage(status, result.error)
                 else result.error
                     ?: tr("خواندن از مودم ناموفق بود؛ ذخیره غیرفعال است.")
-                statusError = true
+                statusError = !result.unsupported
             }
             loaded = true
         } finally {
@@ -612,22 +640,17 @@ internal fun TrafficCard(client: ModemClient) {
                     statusError = true
                     return@ConfirmDialog
                 }
-                val calibrateParsed = trafficDecimalValue(calibrateValue)
-                    ?.toDoubleOrNull()
+                val calibrateUsedFlow =
+                    trafficCalibrateUsedFlow(calibrateValue, calibrateUnit)
                 busy = true
                 scope.launch {
                     val payload = when (action) {
                         "clear" -> JSONObject().put("statisticsReset", "1")
                         "calibrate" -> {
-                            val value = calibrateParsed ?: return@launch
-                            val mb = when (calibrateUnit) {
-                                "1" -> value * 1024.0
-                                "2" -> value * 1048576.0
-                                else -> value
-                            }
+                            val usedFlow = calibrateUsedFlow ?: return@launch
                             JSONObject()
                                 .put("statisticsReset", "1")
-                                .put("usedFlow", mb.toLong().toString())
+                                .put("usedFlow", usedFlow)
                         }
                         else -> {
                             val (size, unitValue, dayValue) =
@@ -687,9 +710,13 @@ internal fun SimPinCard(client: ModemClient) {
                 client.getCmd(134, tr("وضعیت سیم‌کارت"))
             }
             val json = result.json
+            // PIN/PUK lock state and the PIN-check switch must all be
+            // known; a missing one is shown as unknown, never as off.
             loadedOk = result.ok && json != null &&
                 !ModemClient.hasErrorIndicators(json) &&
-                json.hasValue("lock_pin_flag")
+                json.hasValue("lock_pin_flag") &&
+                json.hasValue("lock_puk_flag") &&
+                json.hasValue("lock_pin_switch")
             if (loadedOk && json != null) {
                 pinLocked = json.switchOn("lock_pin_flag")
                 pukLocked = json.switchOn("lock_puk_flag")
@@ -704,7 +731,7 @@ internal fun SimPinCard(client: ModemClient) {
                 status = if (keepStatus) reloadFailedMessage(status, result.error)
                 else result.error
                     ?: tr("خواندن از مودم ناموفق بود؛ ذخیره غیرفعال است.")
-                statusError = true
+                statusError = !result.unsupported
             }
             loaded = true
         } finally {
@@ -789,7 +816,8 @@ internal fun SimPinCard(client: ModemClient) {
         }
         KeyValueRow(
             tr("بررسی PIN"),
-            if (pinSwitchOn) tr("روشن") else tr("خاموش")
+            if (!loadedOk) tr("نامشخص")
+            else if (pinSwitchOn) tr("روشن") else tr("خاموش")
         )
         if (pinLocked) KeyValueRow(tr("وضعیت"), tr("منتظر وارد کردن PIN"))
         if (pukLocked) KeyValueRow(tr("وضعیت"), tr("قفل شده؛ PUK لازم است"))
@@ -921,7 +949,9 @@ internal fun SimSwitchCard(client: ModemClient) {
             ),
             note = tr("هشدار: تعویض سیم اتصال را قطع می‌کند و مودم ممکن است ری‌استارت شود. اگر سیم داخلی فعال نیست، اینترنت قطع می‌ماند.")
         ),
-        successCheck = { it.json?.str("flag") == "1" },
+        successCheck = {
+            ModemClient.strictSuccessBase(it) && it.json?.str("flag") == "1"
+        },
         reloadDelayMs = 3000,
         loadedCheck = { it.hasValue("current_card_type") },
         noChangeMessage = tr("سیم فعال همان است که انتخاب شده؛ تغییری نکرده و چیزی فرستاده نشد."),
@@ -959,7 +989,7 @@ internal fun DisplaySolutionCard(client: ModemClient) {
                 status = if (keepStatus) reloadFailedMessage(status, result.error)
                 else result.error
                     ?: tr("خواندن از مودم ناموفق بود؛ ذخیره غیرفعال است.")
-                statusError = true
+                statusError = !result.unsupported
             }
             loaded = true
         } finally {
@@ -1106,7 +1136,7 @@ internal fun NetworkExtrasCard(client: ModemClient) {
                 status = if (keepStatus) reloadFailedMessage(status, result.error)
                 else result.error
                     ?: tr("خواندن از مودم ناموفق بود؛ ذخیره غیرفعال است.")
-                statusError = true
+                statusError = !result.unsupported
             }
             loaded = true
         } finally {
@@ -1333,7 +1363,7 @@ internal fun PlmnCard(client: ModemClient) {
                 // Keep the previous list; an error reply is not an empty list.
                 status = if (keepStatus) reloadFailedMessage(status, result.error)
                 else result.error ?: tr("خواندن از مودم ناموفق بود؛ ذخیره غیرفعال است.")
-                statusError = true
+                statusError = !result.unsupported
             }
             loaded = true
         } finally {
@@ -1526,6 +1556,9 @@ internal fun PhonebookTab(client: ModemClient) {
     var editing by remember { mutableStateOf<JSONObject?>(null) }
     var adding by remember { mutableStateOf(false) }
     var deleting by remember { mutableStateOf<JSONObject?>(null) }
+    // Add/edit payload awaiting the confirm-before-change dialog.
+    var pendingSave by remember { mutableStateOf<JSONObject?>(null) }
+    var pendingIsEdit by remember { mutableStateOf(false) }
 
     suspend fun load(keepStatus: Boolean = false) {
         busy = true
@@ -1536,6 +1569,7 @@ internal fun PhonebookTab(client: ModemClient) {
             var seenTotal: String? = null
             var lastOk = true
             var lastError: String? = null
+            var lastUnsupported = false
             // Duplicate-page guard + page cap: a modem that ignores
             // page_num (or reports an absurd total) must not produce a
             // duplicated/truncated list that looks complete.
@@ -1567,6 +1601,7 @@ internal fun PhonebookTab(client: ModemClient) {
                 ) {
                     lastOk = false
                     lastError = result.error
+                    lastUnsupported = result.unsupported
                     break
                 }
                 if (json.str("dev_used_record_number").isNotEmpty()) {
@@ -1657,7 +1692,7 @@ internal fun PhonebookTab(client: ModemClient) {
                 } else {
                     lastError ?: tr("خواندن دفترچه تلفن ناموفق بود")
                 }
-                statusError = true
+                statusError = !lastUnsupported
             }
         } finally {
             busy = false
@@ -1774,6 +1809,28 @@ internal fun PhonebookTab(client: ModemClient) {
                 }
                 adding = false
                 editing = null
+                // Confirm before changing the modem phonebook.
+                pendingSave = payload
+                pendingIsEdit = isEdit
+            }
+        )
+    }
+
+    pendingSave?.let { payload ->
+        ConfirmDialog(
+            title = if (pendingIsEdit) tr("ویرایش مخاطب؟")
+            else tr("افزودن مخاطب؟"),
+            text = tr("«%s» در دفترچه تلفن مودم ذخیره می‌شود.")
+                .format(payload.str("name")),
+            onDismiss = { pendingSave = null },
+            onConfirm = {
+                pendingSave = null
+                val isEdit = pendingIsEdit
+                if (isEdit && !phonebookIdValid(payload)) {
+                    status = tr("شناسه‌ی این مخاطب معتبر نیست؛ ویرایش و حذف آن غیرفعال است.")
+                    statusError = true
+                    return@ConfirmDialog
+                }
                 busy = true
                 scope.launch {
                     payload.put("subcmd", if (isEdit) 1 else 0)
@@ -2119,7 +2176,7 @@ internal fun NeighborCard(client: ModemClient) {
             // An error-shaped JSON reply is an error, not an empty list.
             StatusLine(
                 r.error ?: tr("خواندن دکل‌های همسایه ناموفق بود."),
-                true
+                !r.unsupported
             )
         } else {
             val json = r.json

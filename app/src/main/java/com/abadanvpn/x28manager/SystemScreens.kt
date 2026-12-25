@@ -69,7 +69,9 @@ private fun normalizeRuleValue(key: String, value: String): String =
             "ALL" -> "All"
             else -> value.trim().uppercase()
         }
-        "ip", "destIp", "srcPort", "destPort", "maxSpeed",
+        "ip", "destIp" -> Validators.normalizeDigits(value).trim()
+            .let { if (it.contains(':')) it.lowercase() else it }
+        "srcPort", "destPort", "maxSpeed",
         "startTime", "endTime" ->
             Validators.normalizeDigits(value).trim()
         "scheduleDays" -> Validators.normalizeDigits(value)
@@ -92,6 +94,126 @@ private fun normalizedRule(
     return copy
 }
 
+/** enableLink as a Boolean (bool / "true" / 1 forms), null if absent. */
+internal fun enableLinkValue(rule: JSONObject): Boolean? =
+    when (val raw = rule.opt("enableLink")) {
+        is Boolean -> raw
+        is Number -> raw.toInt() == 1
+        is String -> when (raw.trim().lowercase()) {
+            "true", "1" -> true
+            "false", "0" -> false
+            else -> null
+        }
+        else -> null
+    }
+
+/** Persian accept/reject label for enableLink, null when absent. */
+internal fun ruleActionLabel(rule: JSONObject): String? =
+    when (enableLinkValue(rule)) {
+        true -> "پذیرش"
+        false -> "رد"
+        null -> null
+    }
+
+/**
+ * Duplicate identity of a generic rule: the editable fields plus
+ * ippro and enableLink, so an IPv4 and an IPv6 rule (or an accept
+ * and a reject rule) with the same field values are not duplicates.
+ * [duplicateFields], when given, is the whole key instead (MAC
+ * filter: the MAC alone, remark/ippro/enableLink ignored, like the
+ * panel).
+ */
+internal fun genericRuleDuplicateKey(
+    rule: JSONObject,
+    fields: List<RuleField>,
+    duplicateFields: List<String>? = null
+): String {
+    if (duplicateFields != null) {
+        return duplicateFields.joinToString("|") { key ->
+            normalizeRuleValue(key, rule.optString(key))
+        }
+    }
+    val parts = fields.map { rule.optString(it.key) } +
+        rule.optString("ippro").trim().uppercase() +
+        when (enableLinkValue(rule)) {
+            true -> "1"
+            false -> "0"
+            null -> ""
+        }
+    return parts.joinToString("|")
+}
+
+/** 16 bytes of an IPv6 address, or null when malformed. */
+internal fun ipv6ToBytes(value: String): ByteArray? {
+    val text = Validators.normalizeDigits(value).trim().lowercase()
+    if (text.isEmpty() || text.contains('%')) return null
+    val halves = text.split("::")
+    if (halves.size > 2) return null
+    fun groups(part: String): List<Int>? {
+        if (part.isEmpty()) return emptyList()
+        val out = mutableListOf<Int>()
+        val pieces = part.split(":")
+        for ((index, piece) in pieces.withIndex()) {
+            if (piece.contains('.')) {
+                // Embedded IPv4 tail counts as two groups, last only.
+                if (index != pieces.lastIndex) return null
+                val v4 = Validators.ipv4ToLong(piece) ?: return null
+                out.add((v4 shr 16).toInt())
+                out.add((v4 and 0xFFFF).toInt())
+            } else {
+                if (piece.length !in 1..4 ||
+                    !piece.all { it in '0'..'9' || it in 'a'..'f' }
+                ) return null
+                out.add(piece.toInt(16))
+            }
+        }
+        return out
+    }
+    val head = groups(halves[0]) ?: return null
+    val tail = if (halves.size == 2) groups(halves[1]) ?: return null
+    else emptyList()
+    val all = when {
+        halves.size == 1 -> if (head.size == 8) head else return null
+        head.size + tail.size > 7 -> return null
+        else -> head + List(8 - head.size - tail.size) { 0 } + tail
+    }
+    val bytes = ByteArray(16)
+    all.forEachIndexed { i, group ->
+        bytes[i * 2] = (group shr 8).toByte()
+        bytes[i * 2 + 1] = group.toByte()
+    }
+    return bytes
+}
+
+internal fun isValidIpv6(value: String): Boolean =
+    ipv6ToBytes(value) != null
+
+/** Single IPv6 or an inclusive "begin-end" IPv6 range, begin <= end. */
+internal fun isValidIpv6OrRange(value: String): Boolean {
+    val text = Validators.normalizeDigits(value).trim()
+    if (!text.contains("-")) return isValidIpv6(text)
+    val sides = text.split("-")
+    if (sides.size != 2) return false
+    val begin = ipv6ToBytes(sides[0]) ?: return false
+    val end = ipv6ToBytes(sides[1]) ?: return false
+    for (i in begin.indices) {
+        val b = begin[i].toInt() and 0xFF
+        val e = end[i].toInt() and 0xFF
+        if (b != e) return b < e
+    }
+    return true
+}
+
+/** True when [rule] is an IPv6 rule (by ippro, or a colon in its IP). */
+internal fun isIpv6Rule(rule: JSONObject): Boolean =
+    rule.optString("ippro").trim().uppercase() == "IPV6" ||
+        rule.optString("ip").contains(':')
+
+/** Parental-URL panel cap: at most 10 rules per MAC address. */
+internal fun parentalUrlCapExceeded(rules: List<JSONObject>): Boolean =
+    rules.groupingBy { Validators.normalizeMac(it.optString("mac")) }
+        .eachCount().values.any { it > 10 }
+
 @Composable
 internal fun GenericRulesCard(
     client: ModemClient,
@@ -109,7 +231,11 @@ internal fun GenericRulesCard(
      */
     defaultFilterCmd: Int? = null,
     /** Returns a Persian error string for an invalid rule, else null. */
-    validate: ((JSONObject) -> String?)? = null
+    validate: ((JSONObject) -> String?)? = null,
+    /** Whole duplicate key fields, overriding fields+ippro+enableLink. */
+    duplicateFields: List<String>? = null,
+    /** Whole-list check (e.g. per-MAC cap); Persian error or null. */
+    listValidate: ((List<JSONObject>) -> String?)? = null
 ) {
     val scope = rememberCoroutineScope()
     val rules = remember(cmd) { mutableStateListOf<JSONObject>() }
@@ -204,7 +330,14 @@ internal fun GenericRulesCard(
                     enabled = loadedOk && !busy
                 )
                 Text(
-                    summary(rule),
+                    summary(rule) +
+                        when (rule.optString("ippro").trim().uppercase()) {
+                            "IPV6" -> " • IPv6"
+                            "IPV4V6" -> " • IPv4/IPv6"
+                            else -> ""
+                        } +
+                        (ruleActionLabel(rule)?.let { " • " + tr(it) }
+                            ?: ""),
                     modifier = Modifier.weight(1f),
                     fontSize = 14.sp
                 )
@@ -234,11 +367,16 @@ internal fun GenericRulesCard(
                         normalized.firstNotNullOfOrNull { check(it) }
                     }
                     val duplicate = normalized.map { rule ->
-                        fields.joinToString("|") { rule.optString(it.key) }
+                        genericRuleDuplicateKey(rule, fields, duplicateFields)
                     }.distinct().size != normalized.size
+                    val listError = listValidate?.invoke(normalized)
                     when {
                         error != null -> {
                             status = tr(error)
+                            statusError = true
+                        }
+                        listError != null -> {
+                            status = tr(listError)
                             statusError = true
                         }
                         normalized.size > 32 -> {
@@ -324,13 +462,25 @@ internal fun GenericRulesCard(
                     } else {
                         null
                     }
-                    busy = false
                     val ok = save.ok && apply?.ok == true
-                    status = if (ok) tr("قانون‌ها اعمال شد.")
-                    else if (!save.ok) save.error ?: tr("اعمال ناموفق بود")
-                    else apply?.error ?: tr("اعمال فیلتر ناموفق بود")
-                    statusError = !ok
-                    if (ok) load()
+                    if (ok) {
+                        // busy held through the reload; the success
+                        // status is set after it, unless the reload
+                        // itself reported a warning/error to keep.
+                        load()
+                        if (loadedOk && status == null) {
+                            status = tr("قانون‌ها اعمال شد.")
+                            statusError = false
+                        }
+                    } else {
+                        status = if (!save.ok) {
+                            save.error ?: tr("اعمال ناموفق بود")
+                        } else {
+                            apply?.error ?: tr("اعمال فیلتر ناموفق بود")
+                        }
+                        statusError = true
+                    }
+                    busy = false
                 }
             }
         )
@@ -415,10 +565,18 @@ internal fun FiltersTab(client: ModemClient) {
         newRuleExtra = JSONObject().put("ippro", "IPV4"),
         defaultFilterCmd = 28,
         validate = { rule ->
+            // Existing IPv6 rules (created in the panel) stay valid
+            // and untouched; only their own address form is checked.
+            val v6 = isIpv6Rule(rule)
             when {
-                !Validators.isValidIpv4OrRange(rule.optString("ip")) ->
+                v6 && !isValidIpv6OrRange(rule.optString("ip")) ->
                     "IP مبدأ یا بازه آن معتبر نیست"
-                rule.optString("destIp").isNotEmpty() &&
+                !v6 && !Validators.isValidIpv4OrRange(rule.optString("ip")) ->
+                    "IP مبدأ یا بازه آن معتبر نیست"
+                rule.optString("destIp").isNotEmpty() && v6 &&
+                    !isValidIpv6OrRange(rule.optString("destIp")) ->
+                    "IP مقصد معتبر نیست"
+                rule.optString("destIp").isNotEmpty() && !v6 &&
                     !Validators.isValidIpv4OrRange(rule.optString("destIp")) ->
                     "IP مقصد معتبر نیست"
                 !Validators.isValidOptionalPort(rule.optString("srcPort")) ||
@@ -460,6 +618,7 @@ internal fun FiltersTab(client: ModemClient) {
         note = tr("دستگاه با این مک‌آدرس از اینترنت محروم می‌شود؛ مک گوشی خودت را وارد نکن."),
         newRuleExtra = JSONObject().put("ippro", "IPV4"),
         defaultFilterCmd = 28,
+        duplicateFields = listOf("mac"),
         validate = { rule ->
             if (Validators.isValidMac(rule.optString("mac")) &&
                 !isBadMacAddress(rule.optString("mac"))
@@ -525,6 +684,13 @@ internal fun ParentalTab(client: ModemClient) {
         // Panel parentUrl.js always creates these with enableLink=false.
         newRuleExtra = JSONObject()
             .put("enableLink", false).put("ippro", "IPV4V6"),
+        listValidate = { rules ->
+            if (parentalUrlCapExceeded(rules)) {
+                "برای هر مک‌آدرس حداکثر ۱۰ قانون سایت ممنوع می‌شود ثبت کرد"
+            } else {
+                null
+            }
+        },
         validate = { rule ->
             when {
                 !Validators.isValidMac(rule.optString("mac")) ||
@@ -540,21 +706,29 @@ internal fun ParentalTab(client: ModemClient) {
         client = client, cmd = 382, title = tr("محدودیت سرعت دستگاه"),
         fields = listOf(
             RuleField("ip", tr("IP دستگاه")),
-            RuleField("maxSpeed", tr("حداکثر سرعت (کیلوبیت بر ثانیه)"), "1024")
+            RuleField(
+                "maxSpeed",
+                tr("حداکثر سرعت (کیلوبایت بر ثانیه، ۱ تا ۱۰۰۰۰)"),
+                "1024"
+            )
         ),
         summary = { rule ->
-            rule.optString("ip") + tr(" • حداکثر ") + rule.optString("maxSpeed") + " kbps"
+            rule.optString("ip") + tr(" • حداکثر ") +
+                rule.optString("maxSpeed") + " kB/s"
         },
         newRuleExtra = JSONObject().put("ippro", "IPV4"),
         validate = { rule ->
             when {
-                !Validators.isValidIpv4(rule.optString("ip")) ->
+                isIpv6Rule(rule) && !isValidIpv6(rule.optString("ip")) ->
+                    "IP دستگاه معتبر نیست"
+                !isIpv6Rule(rule) &&
+                    !Validators.isValidIpv4(rule.optString("ip")) ->
                     "IP دستگاه معتبر نیست"
                 !Validators.isPositiveInt(
                     normalizeRuleValue("maxSpeed", rule.optString("maxSpeed")),
-                    100000
+                    10000
                 ) ->
-                    "حداکثر سرعت باید عددی مثبت و حداکثر ۱۰۰۰۰۰ کیلوبیت باشد"
+                    "حداکثر سرعت باید عددی بین ۱ تا ۱۰۰۰۰ باشد."
                 else -> null
             }
         }
@@ -648,7 +822,8 @@ private fun ParentalSwitchCard(client: ModemClient) {
                             JSONObject().put("enable", if (target) "1" else "0")
                         )
                     }
-                    busy = false
+                    // busy held through the reload; success status is
+                    // set after it so the reload cannot erase it.
                     if (result.ok) {
                         enabled = target
                         if (load(keepFormOnFailure = true)) {
@@ -660,6 +835,7 @@ private fun ParentalSwitchCard(client: ModemClient) {
                         status = result.error ?: tr("تغییر ناموفق بود")
                         statusError = true
                     }
+                    busy = false
                 }
             }
         )

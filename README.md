@@ -55,9 +55,11 @@ English (LTR). Essentially every panel section is included:
   diagnosis tools,
   self-check, SFP/IPA mode, factory reset, reboot
 
-Every setting change asks for confirmation first and re-reads the value
-from the modem after applying. Dangerous sections show explicit
-warnings.
+Every setting change asks for confirmation first. After applying, the
+app re-reads the value from the modem where the connection stays up;
+changes that reboot the modem or drop the connection (such as
+network-mode or MESH changes) can only be verified once it is back,
+with the read-again button. Dangerous sections show explicit warnings.
 
 ## Requirements and limits
 
@@ -69,6 +71,14 @@ warnings.
   simply not shown
 - Firmware upload and config restore stay in the web panel on purpose:
   interrupting them can brick the modem
+- Access control: only the first IP of each row is editable in the app;
+  the other stored IPs are preserved unchanged
+- New ACL rules are created as accept; there is no accept/reject choice
+  in the app, and existing rules keep their current state
+- Diagnosis results (ping/tracepath), the traffic-capture file and log
+  export are viewed/downloaded in the web panel; the app starts and
+  stops the tools and can view/clear the system log and change its
+  settings
 - If your operator puts you behind CGNAT (common on TD-LTE SIMs), port
   forwarding, DMZ and UPnP alone will not change your NAT type
 

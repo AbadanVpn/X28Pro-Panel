@@ -195,7 +195,7 @@ internal fun isValidBandHex(hex: String, allowEmpty: Boolean): Boolean =
 
 internal fun bandsToHex(bands: Set<Int>): String {
     if (bands.isEmpty()) return ""
-    val size = 128
+    val size = maxOf(128, bands.maxOrNull() ?: 128)
     val bits = CharArray(size) { '0' }
     bands.forEach { band ->
         if (band in 1..size) bits[band - 1] = '1'
@@ -208,6 +208,26 @@ internal fun bandsToHex(bands: Set<Int>): String {
     }
 }
 
+/** Mask bits outside the supported (all_band) set; kept on save. */
+internal fun preservedBandBits(
+    maskHex: String,
+    supported: Collection<Int>
+): Set<Int> = lockedBands(maskHex) - supported.toSet()
+
+/**
+ * Save mask: the selected supported bands plus every bit of the
+ * original mask that lies outside all_band, so a save never silently
+ * drops bands the panel's supported list does not mention.
+ */
+internal fun bandMaskWithPreserved(
+    selected: Collection<Int>,
+    supported: Collection<Int>,
+    originalMaskHex: String
+): String = bandsToHex(
+    selected.intersect(supported.toSet()) +
+        preservedBandBits(originalMaskHex, supported)
+)
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun BandLockCard(client: ModemClient) {
@@ -219,6 +239,9 @@ internal fun BandLockCard(client: ModemClient) {
     var supported5g by remember { mutableStateOf<List<Int>>(emptyList()) }
     val selected4g = remember { mutableStateListOf<Int>() }
     val selected5g = remember { mutableStateListOf<Int>() }
+    // Original masks, so bits outside all_band survive the save.
+    var originalMask4g by remember { mutableStateOf("") }
+    var originalMask5g by remember { mutableStateOf("") }
     var status by remember { mutableStateOf<String?>(null) }
     var statusError by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
@@ -245,8 +268,10 @@ internal fun BandLockCard(client: ModemClient) {
             lock5g = json.optString("band_5g_switch") == "1"
             supported4g = supportedBands(json.optString("all_band_4g"))
             supported5g = supportedBands(json.optString("all_band_5g"))
-            // A mask longer than the supported set is intersected, so
-            // unsupported bands never ride back in the payload.
+            originalMask4g = json.optString("band_4g_mask")
+            originalMask5g = json.optString("band_5g_mask")
+            // Chips only offer supported bands; mask bits outside
+            // all_band are preserved separately on save (below).
             selected4g.clear()
             selected4g.addAll(
                 lockedBands(json.optString("band_4g_mask"))
@@ -339,6 +364,14 @@ internal fun BandLockCard(client: ModemClient) {
                 }
             }
         }
+        if (preservedBandBits(originalMask4g, supported4g).isNotEmpty() ||
+            preservedBandBits(originalMask5g, supported5g).isNotEmpty()
+        ) {
+            Text(
+                tr("باندهایی خارج از فهرست پشتیبانی‌شده در ماسک فعلی هست و هنگام ذخیره حفظ می‌شوند."),
+                color = Muted, fontSize = 13.sp
+            )
+        }
         Spacer(Modifier.height(10.dp))
         Button(
             onClick = {
@@ -378,11 +411,11 @@ internal fun BandLockCard(client: ModemClient) {
                 confirmSave = false
                 busy = true
                 scope.launch {
-                    val mask4g = bandsToHex(
-                        selected4g.intersect(supported4g.toSet())
+                    val mask4g = bandMaskWithPreserved(
+                        selected4g, supported4g, originalMask4g
                     )
-                    val mask5g = bandsToHex(
-                        selected5g.intersect(supported5g.toSet())
+                    val mask5g = bandMaskWithPreserved(
+                        selected5g, supported5g, originalMask5g
                     )
                     // Never send an empty mask with the lock switched on.
                     if ((lock4g && mask4g.isEmpty()) ||
@@ -423,8 +456,12 @@ internal fun BandLockCard(client: ModemClient) {
 
 // ------------------------------------------------------------ PCI lock
 
+/** Panel cap on PCI entries per band: maxNum, default 10. */
+internal fun pciMaxNum(raw: String?): Int =
+    raw?.trim()?.toIntOrNull()?.takeIf { it > 0 } ?: 10
+
 /** Parses a PCI list (Persian digits/comma accepted); null if invalid. */
-private fun parsePciList(value: String, max: Int): List<Int>? {
+internal fun parsePciList(value: String, max: Int): List<Int>? {
     val text = Validators.normalizeDigits(value)
         .replace('،', ',').trim()
     if (text.isEmpty()) return emptyList()
@@ -445,6 +482,7 @@ internal fun PciLockCard(client: ModemClient) {
     var list5g by remember { mutableStateOf("") }
     var scanResult by remember { mutableStateOf("") }
     var scanResult5g by remember { mutableStateOf("") }
+    var maxNum by remember { mutableStateOf(10) }
     var status by remember { mutableStateOf<String?>(null) }
     var statusError by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
@@ -463,6 +501,7 @@ internal fun PciLockCard(client: ModemClient) {
             pciSwitch = json.optString("pciSwitch") == "1"
             list4g = json.optString("pci4gList")
             list5g = json.optString("pci5gList")
+            maxNum = pciMaxNum(json.optString("maxNum"))
             loaded = true
             loadFailed = false
             status = null
@@ -535,6 +574,14 @@ internal fun PciLockCard(client: ModemClient) {
                             status = tr("PCIهای 5G باید عددهای ۰ تا ۱۰۰۷ و بدون تکرار باشند")
                             statusError = true
                         }
+                        pciSwitch && (
+                            (parsePciList(list4g, 503)?.size ?: 0) > maxNum ||
+                                (parsePciList(list5g, 1007)?.size ?: 0) > maxNum
+                            ) -> {
+                            status = tr("تعداد PCIهای هر باند حداکثر %s است")
+                                .format(maxNum)
+                            statusError = true
+                        }
                         else -> confirmSave = true
                     }
                 },
@@ -577,6 +624,11 @@ internal fun PciLockCard(client: ModemClient) {
                                 scanResult5g.isEmpty()
                             ) {
                                 status = tr("دکلی در اسکن دیده نشد.")
+                                statusError = false
+                            } else {
+                                // A successful scan clears any earlier
+                                // scan/save error still on screen.
+                                status = null
                                 statusError = false
                             }
                         } else {
@@ -634,7 +686,8 @@ internal fun PciLockCard(client: ModemClient) {
                     val result = withContext(Dispatchers.IO) {
                         client.postCmd(341, tr("قفل دکل (PCI)"), extra)
                     }
-                    busy = false
+                    // busy held through the reload; success status is
+                    // set after it so the reload cannot erase it.
                     if (result.ok) {
                         if (load(keepFormOnFailure = true)) {
                             status = tr("قفل PCI اعمال شد.")
@@ -644,6 +697,7 @@ internal fun PciLockCard(client: ModemClient) {
                         status = result.error ?: tr("اعمال ناموفق بود")
                         statusError = true
                     }
+                    busy = false
                 }
             }
         )
@@ -651,6 +705,47 @@ internal fun PciLockCard(client: ModemClient) {
 }
 
 // ------------------------------------------------------------ port forward
+
+/**
+ * Inclusive bounds of a port value: a single port ("8000") or a
+ * panel range ("8000:8010"). Null when invalid (out of 1..65535,
+ * reversed range, or malformed). Persian digits accepted.
+ */
+internal fun portRangeBounds(value: String): IntRange? {
+    val text = Validators.normalizeDigits(value).trim()
+    val parts = text.split(":")
+    if (parts.size !in 1..2) return null
+    val numbers = parts.map { part ->
+        if (part.isEmpty() || !part.all { it in '0'..'9' }) return null
+        part.toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
+    }
+    val begin = numbers.first()
+    val end = numbers.last()
+    return if (begin <= end) begin..end else null
+}
+
+internal fun isValidPortOrRange(value: String): Boolean =
+    portRangeBounds(value) != null
+
+internal fun portRangesOverlap(first: String, second: String): Boolean {
+    val a = portRangeBounds(first) ?: return false
+    val b = portRangeBounds(second) ?: return false
+    return a.first <= b.last && b.first <= a.last
+}
+
+/** Edit-dialog input filter: digits plus at most one range colon. */
+internal fun filterPortRangeInput(value: String): String {
+    val kept = Validators.normalizeDigits(value)
+        .filter { it in '0'..'9' || it == ':' }
+    val colonAt = kept.indexOf(':')
+    val single = if (colonAt < 0) {
+        kept
+    } else {
+        kept.substring(0, colonAt + 1) +
+            kept.substring(colonAt + 1).replace(":", "")
+    }
+    return single.take(11) // "65535:65535"
+}
 
 private data class PortRule(
     var port: String,
@@ -778,19 +873,18 @@ internal fun PortForwardCard(client: ModemClient) {
             Button(
                 onClick = {
                     val invalid = rules.any { rule ->
-                        !Validators.isValidPort(rule.port) ||
-                            !Validators.isValidPort(rule.mappingPort) ||
+                        !isValidPortOrRange(rule.port) ||
+                            !isValidPortOrRange(rule.mappingPort) ||
                             !Validators.isValidIpv4(rule.mappingIp)
                     }
-                    // Same external port + overlapping protocol twice
-                    // can never both work.
+                    // Overlapping external ports (ranges included) +
+                    // overlapping protocol twice can never both work.
                     val duplicate = rules.indices.any { i ->
                         rules.indices.any { j ->
                             i < j &&
-                                Validators.normalizeDigits(rules[i].port)
-                                    .trim() ==
-                                Validators.normalizeDigits(rules[j].port)
-                                    .trim() &&
+                                portRangesOverlap(
+                                    rules[i].port, rules[j].port
+                                ) &&
                                 (rules[i].protocol.uppercase() ==
                                     rules[j].protocol.uppercase() ||
                                     rules[i].protocol.uppercase() ==
@@ -801,7 +895,7 @@ internal fun PortForwardCard(client: ModemClient) {
                     }
                     when {
                         invalid -> {
-                            status = tr("همه‌ی قانون‌ها باید پورت معتبر (۱ تا ۶۵۵۳۵) و IP داخلی معتبر داشته باشند")
+                            status = tr("همه‌ی قانون‌ها باید پورت یا بازه‌ی پورت معتبر و IP داخلی معتبر داشته باشند")
                             statusError = true
                         }
                         rules.size > 32 -> {
@@ -897,13 +991,25 @@ internal fun PortForwardCard(client: ModemClient) {
                     } else {
                         null
                     }
-                    busy = false
                     val ok = save.ok && apply?.ok == true
-                    status = if (ok) tr("قانون‌ها اعمال شد.")
-                    else if (!save.ok) save.error ?: tr("اعمال ناموفق بود")
-                    else apply?.error ?: tr("اعمال فیلتر ناموفق بود")
-                    statusError = !ok
-                    if (ok) load()
+                    if (ok) {
+                        // busy held through the reload; the success
+                        // status is set after it (a failed reload
+                        // keeps its own error instead).
+                        load()
+                        if (loadedOk) {
+                            status = tr("قانون‌ها اعمال شد.")
+                            statusError = false
+                        }
+                    } else {
+                        status = if (!save.ok) {
+                            save.error ?: tr("اعمال ناموفق بود")
+                        } else {
+                            apply?.error ?: tr("اعمال فیلتر ناموفق بود")
+                        }
+                        statusError = true
+                    }
+                    busy = false
                 }
             }
         )
@@ -939,8 +1045,11 @@ private fun PortRuleEditDialog(
                 Spacer(Modifier.height(8.dp))
                 OutlinedTextField(
                     value = port,
-                    onValueChange = { port = it.filter { c -> c.isDigit() } },
-                    label = { Text(tr("پورت بیرونی")) }, singleLine = true
+                    onValueChange = { port = filterPortRangeInput(it) },
+                    label = {
+                        Text(tr("پورت بیرونی (یا بازه، مثل 8000:8010)"))
+                    },
+                    singleLine = true
                 )
                 Spacer(Modifier.height(8.dp))
                 OutlinedTextField(
@@ -950,8 +1059,13 @@ private fun PortRuleEditDialog(
                 Spacer(Modifier.height(8.dp))
                 OutlinedTextField(
                     value = mappingPort,
-                    onValueChange = { mappingPort = it.filter { c -> c.isDigit() } },
-                    label = { Text(tr("پورت داخلی")) }, singleLine = true
+                    onValueChange = {
+                        mappingPort = filterPortRangeInput(it)
+                    },
+                    label = {
+                        Text(tr("پورت داخلی (یا بازه، مثل 8000:8010)"))
+                    },
+                    singleLine = true
                 )
                 Spacer(Modifier.height(8.dp))
                 OutlinedTextField(
@@ -967,9 +1081,9 @@ private fun PortRuleEditDialog(
         confirmButton = {
             Button(onClick = {
                 when {
-                    !Validators.isValidPort(port) ||
-                        !Validators.isValidPort(mappingPort) ->
-                        error = tr("پورت باید بین ۱ تا ۶۵۵۳۵ باشد")
+                    !isValidPortOrRange(port) ||
+                        !isValidPortOrRange(mappingPort) ->
+                        error = tr("پورت یا بازه‌ی پورت معتبر نیست؛ مثل 8000 یا 8000:8010 و شروع نباید از پایان بزرگ‌تر باشد")
                     !Validators.isValidIpv4(mappingIp) ->
                         error = tr("IP دستگاه داخلی معتبر نیست")
                     else -> onSave(
@@ -1155,7 +1269,8 @@ internal fun DmzCard(client: ModemClient) {
                                 )
                         )
                     }
-                    busy = false
+                    // busy held through the reload; success status is
+                    // set after it so the reload cannot erase it.
                     if (result.ok) {
                         if (load(keepFormOnFailure = true)) {
                             status = tr("DMZ اعمال شد.")
@@ -1165,6 +1280,7 @@ internal fun DmzCard(client: ModemClient) {
                         status = result.error ?: tr("اعمال ناموفق بود")
                         statusError = true
                     }
+                    busy = false
                 }
             }
         )
@@ -1259,7 +1375,8 @@ internal fun UpnpCard(client: ModemClient) {
                                 .put("upnpSwitch", if (upnpSwitch) "1" else "0")
                         )
                     }
-                    busy = false
+                    // busy held through the reload; success status is
+                    // set after it so the reload cannot erase it.
                     if (result.ok) {
                         if (load(keepFormOnFailure = true)) {
                             status = tr("UPnP اعمال شد.")
@@ -1269,6 +1386,7 @@ internal fun UpnpCard(client: ModemClient) {
                         status = result.error ?: tr("اعمال ناموفق بود")
                         statusError = true
                     }
+                    busy = false
                 }
             }
         )

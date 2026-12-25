@@ -218,6 +218,122 @@ private fun wifiErrorCodeZero(result: CmdResult): Boolean {
         json.opt("errorCode")?.toString()?.trim() == "0"
 }
 
+/**
+ * Wi-Fi MAC-list load shape: only an absent `datas` (or absent
+ * `maclist` inside it) means close + empty list, like the panel.
+ * A present-but-wrong-typed `datas`/`maclist` (JSON null, array,
+ * string, non-object entry) is malformed and blocks saving instead
+ * of being read as an empty list that a save would write back.
+ */
+internal fun macListLoadOk(json: JSONObject?): Boolean {
+    if (json == null) return false
+    if (!json.has("datas")) return true
+    val datas = json.optJSONObject("datas") ?: return false
+    if (datas.optString("macfilter") !in listOf("close", "allow", "deny")) {
+        return false
+    }
+    if (!datas.has("maclist")) return true
+    val maclist = datas.optJSONArray("maclist") ?: return false
+    return (0 until maclist.length()).all {
+        maclist.optJSONObject(it) != null
+    }
+}
+
+/**
+ * VLAN success is mode-correct (panel): bridge mode (networkMode 7)
+ * judges `success` truthy, every other mode judges `flag=="0"`;
+ * both on the strict base. An unknown mode accepts neither.
+ */
+internal fun vlanSuccess(result: CmdResult, networkMode: String?): Boolean =
+    when (networkMode) {
+        "7" -> wifiSuccessTruthy(result)
+        "1", "2", "3", "4", "5" -> wifiFlagIs(result, "0")
+        else -> false
+    }
+
+/**
+ * eSIM info: only an empty/unsupported answer (empty body, or a
+ * clean reply with no eSIM status) is the neutral "not active"
+ * notice. Network/session/error replies are real errors.
+ */
+internal fun esimNeutralNotice(result: CmdResult): Boolean {
+    if (result.unsupported) return true
+    if (!result.ok || result.sessionExpired) return false
+    val json = result.json ?: return false
+    if (ModemClient.hasErrorIndicators(json)) return false
+    if (!ModemClient.present(json, "esim_status")) return true
+    val status = json.optString("esim_status").trim()
+    return status.isEmpty() || status == "null"
+}
+
+/**
+ * Wi-Fi advanced validation. Changed values keep the panel ranges
+ * (maxNum 1-32, thresholds -99..0 with connect >= eliminate);
+ * a value still exactly as loaded never blocks saving just for
+ * sitting outside an assumed range (txPower/channel/work-mode
+ * shapes included) — it is resent unchanged. Absent thresholds
+ * (blank, not loaded) are optional.
+ */
+internal fun wifiAdvancedProblem(
+    values: Map<String, String>,
+    loaded: Map<String, String?>,
+    is5g: Boolean,
+    maxNumCap: Int?
+): String? {
+    fun unchanged(key: String): Boolean {
+        val loadedValue = loaded[key] ?: return false
+        return norm(values[key]) == norm(loadedValue)
+    }
+    fun rangeProblem(
+        key: String,
+        label: String,
+        range: IntRange,
+        required: Boolean
+    ): String? =
+        if (unchanged(key)) null
+        else wifiRangeError(values, key, label, range, required)
+
+    val channel = norm(values["channel"])
+    val channelNum = channel.toIntOrNull()
+    val maxNum = normInt(values["maxNum"])
+    return rangeProblem("maxNum", "حداکثر تعداد دستگاه متصل", 1..32, true)
+        ?: if (!unchanged("maxNum") && maxNumCap != null &&
+            maxNumCap in 1..32 && maxNum != null && maxNum > maxNumCap
+        ) tr("حداکثر تعداد دستگاه روی این فریمور %s است.").format(maxNumCap)
+        else rangeProblem("connectNum", "آستانه‌ی اتصال", -99..0, false)
+        ?: rangeProblem(
+            "eliminateNum", "آستانه‌ی حذف دستگاه ضعیف", -99..0, false
+        )
+        ?: if (!(unchanged("connectNum") && unchanged("eliminateNum")) &&
+            (normInt(values["connectNum"]) ?: 0) <
+            (normInt(values["eliminateNum"]) ?: 0)
+        ) tr("آستانه‌ی اتصال باید بزرگ‌تر یا مساوی آستانه‌ی حذف باشد.")
+        else if (!unchanged("txPower") &&
+            (!norm(values["txPower"]).matches(Regex("[0-9]{1,4}")) ||
+                (normInt(values["txPower"]) ?: 0) !in 1..1000)
+        ) tr("قدرت ارسال باید عددی بین ۱ تا ۱۰۰۰ باشد؛ همان قالب مقدار فعلی پنل را نگه دار.")
+        // Country code is optional when the panel omits it, and a
+        // loaded value outside the assumed shape is kept.
+        else if (values["countryCode"].orEmpty().trim().isNotEmpty() &&
+            !values["countryCode"].orEmpty().trim()
+                .matches(Regex("[A-Za-z]{2}|[A-Za-z0-9_/-]{1,16}"))
+        ) tr("کد کشور معتبر نیست؛ همان مقدار فعلی پنل را نگه دار.")
+        else if (!unchanged("channel") && channel != "auto" &&
+            (channelNum == null ||
+                channelNum !in if (is5g) 32..177 else 1..14)
+        ) tr("کانال باید auto یا شماره‌ی کانال معتبر این باند باشد.")
+        else if (!unchanged("wifiWorkMode") &&
+            (normInt(values["wifiWorkMode"]) == null ||
+                normInt(values["wifiWorkMode"])!! !in 0..99)
+        ) tr("حالت کاری وای‌فای باید کد عددی فریمور باشد؛ همان مقدار فعلی را نگه دار.")
+        else if (is5g && values["dfsSwitch"] == "1" &&
+            !(unchanged("channel") && unchanged("dfsSwitch")) &&
+            channelNum != null &&
+            (channelNum in 52..64 || channelNum in 100..144)
+        ) tr("کانال انتخابی DFS است ولی DFS خاموش است؛ کانال را auto یا غیر DFS کن.")
+        else null
+}
+
 /** Most Wi-Fi writes first check cmd 417 and abort unless wifiStatus=="1". */
 private suspend fun wifiInitError(client: ModemClient): String? {
     val result = withContext(Dispatchers.IO) { client.getCmd(417, tr("وضعیت وای‌فای")) }
@@ -383,7 +499,7 @@ private fun WifiFormCard(
     var confirm by remember(formKey) { mutableStateOf(false) }
     var loadGeneration by remember(formKey) { mutableStateOf(0) }
 
-    suspend fun load() {
+    suspend fun load(keepStatus: Boolean = false) {
         val generation = ++loadGeneration
         busy = true
         try {
@@ -427,7 +543,15 @@ private fun WifiFormCard(
         }
         loaded = true
         if (!loadedOk) {
-            status = result.error ?: tr("خواندن از مودم ناموفق بود؛ ذخیره غیرفعال است.")
+            // A failed reload after a successful save keeps the
+            // success message visible instead of replacing it.
+            status = if (keepStatus && !status.isNullOrBlank()) {
+                tr("%s خواندن دوباره ناموفق بود؛ مقادیر نمایش‌داده‌شده ممکن است قدیمی باشند.")
+                    .format(status)
+            } else {
+                result.error
+                    ?: tr("خواندن از مودم ناموفق بود؛ ذخیره غیرفعال است.")
+            }
             statusError = !result.unsupported
         }
         } finally {
@@ -519,7 +643,7 @@ private fun WifiFormCard(
                     statusError = !ok
                     // busy stays on until the reload finishes.
                     if (ok && skipReload?.invoke(result, snapshot) != true) {
-                        load()
+                        load(keepStatus = true)
                     } else {
                         busy = false
                     }
@@ -651,7 +775,7 @@ private fun DynamicIndexedCard(
                 else -> result.error
                     ?: tr("خواندن از مودم ناموفق بود؛ ذخیره غیرفعال است.")
             }
-            statusError = true
+            statusError = !result.unsupported
         }
         } finally {
             if (generation == loadGeneration) busy = false
@@ -870,7 +994,7 @@ private fun WifiRulesCard(
             } else {
                 result.error ?: tr("خواندن از مودم ناموفق بود؛ ذخیره غیرفعال است.")
             }
-            statusError = true
+            statusError = !result.unsupported
         }
     }
 
@@ -1093,15 +1217,17 @@ internal fun AuxSsidCard(client: ModemClient, cmd: Int, subcmd: Int, title: Stri
         }
         val json = result.json
         meshLocked = listOf(main.json, json).any {
-            it != null && it.has("meshDisabled") &&
+            it != null && ModemClient.present(it, "meshDisabled") &&
                 sw01(it.optString("meshDisabled")) == "1"
         }
+        // Present-and-non-null: a JSON null must not load as the
+        // string "null" (SSID/key) and be saved back.
         loadedOk = result.ok && json != null && main.ok && main.json != null &&
             !ModemClient.hasErrorIndicators(json) &&
             !ModemClient.hasErrorIndicators(main.json) &&
-            main.json.has("wifiOpen") &&
+            ModemClient.present(main.json, "wifiOpen") &&
             listOf("wifiOpen", "broadcast", "ssid", "key", "authenticationType")
-                .all { json.has(it) }
+                .all { ModemClient.present(json, it) }
         if (loadedOk && json != null) {
             wifiOpen = json.optString("wifiOpen") == "1"
             broadcast = json.optString("broadcast") != "0"
@@ -1119,6 +1245,7 @@ internal fun AuxSsidCard(client: ModemClient, cmd: Int, subcmd: Int, title: Stri
             val listObj = json.optJSONObject("ssidList")
             ssidList = if (listObj == null) emptyList()
             else listObj.keys().asSequence()
+                .filter { ModemClient.present(listObj, it) }
                 .map { b64Decode(listObj.optString(it)) }.toList()
         }
         busy = false
@@ -1126,7 +1253,11 @@ internal fun AuxSsidCard(client: ModemClient, cmd: Int, subcmd: Int, title: Stri
         if (!loadedOk) {
             status = result.error ?: main.error
                 ?: tr("خواندن از مودم ناموفق بود؛ ذخیره غیرفعال است.")
-            statusError = true
+            statusError = when {
+                result.error != null -> !result.unsupported
+                main.error != null -> !main.unsupported
+                else -> true
+            }
         }
     }
 
@@ -1325,51 +1456,29 @@ internal fun WifiAdvancedCard(client: ModemClient, cmd: Int, title: String, is5g
             getExtra = JSONObject().put("methods", "GET"),
             note = tr("تغییر کانال یا پهنای باند دستگاه‌های متصل را لحظه‌ای قطع می‌کند. ") + tr("آستانه‌ی اتصال باید بزرگ‌تر یا مساوی آستانه‌ی حذف باشد.")
         ),
-        validator = { values ->
-            val channel = norm(values["channel"])
-            val channelNum = channel.toIntOrNull()
-            wifiRangeError(values, "maxNum", "حداکثر تعداد دستگاه متصل", 1..32)
-                ?: wifiRangeError(values, "connectNum", "آستانه‌ی اتصال", -99..0, false)
-                ?: wifiRangeError(values, "eliminateNum", "آستانه‌ی حذف دستگاه ضعیف", -99..0, false)
-                ?: if ((normInt(values["connectNum"]) ?: 0) <
-                    (normInt(values["eliminateNum"]) ?: 0)
-                ) tr("آستانه‌ی اتصال باید بزرگ‌تر یا مساوی آستانه‌ی حذف باشد.")
-                else if (!norm(values["txPower"]).matches(Regex("[0-9]{1,4}")) ||
-                    (normInt(values["txPower"]) ?: 0) !in 1..1000
-                ) tr("قدرت ارسال باید عددی بین ۱ تا ۱۰۰۰ باشد؛ همان قالب مقدار فعلی پنل را نگه دار.")
-                // Country code is optional when the panel omits it, and
-                // a loaded value outside the assumed shape (any
-                // two-letter code or the firmware's own format) is kept.
-                else if (values["countryCode"].orEmpty().trim().isNotEmpty() &&
-                    !values["countryCode"].orEmpty().trim()
-                        .matches(Regex("[A-Za-z]{2}|[A-Za-z0-9_/-]{1,16}"))
-                ) tr("کد کشور معتبر نیست؛ همان مقدار فعلی پنل را نگه دار.")
-                else if (channel != "auto" &&
-                    (channelNum == null ||
-                        channelNum !in if (is5g) 32..177 else 1..14)
-                ) tr("کانال باید auto یا شماره‌ی کانال معتبر این باند باشد.")
-                else if (normInt(values["wifiWorkMode"]) == null ||
-                    normInt(values["wifiWorkMode"])!! !in 0..99
-                ) tr("حالت کاری وای‌فای باید کد عددی فریمور باشد؛ همان مقدار فعلی را نگه دار.")
-                else if (is5g && values["dfsSwitch"] == "1" &&
-                    channelNum != null &&
-                    (channelNum in 52..64 || channelNum in 100..144)
-                ) tr("کانال انتخابی DFS است ولی DFS خاموش است؛ کانال را auto یا غیر DFS کن.")
-                else null
-        },
         validatorWithLoaded = { values, json ->
-            val cap = normInt(
-                json?.optString(if (is5g) "maxNumLimit" else "maxNum24Limit")
+            val loadedValues = fields.associate { field ->
+                field.key to if (json != null &&
+                    ModemClient.present(json, field.key)
+                ) json.optString(field.key) else null
+            }
+            wifiAdvancedProblem(
+                values, loadedValues, is5g,
+                normInt(
+                    json?.optString(
+                        if (is5g) "maxNumLimit" else "maxNum24Limit"
+                    )
+                )
             )
-            val maxNum = normInt(values["maxNum"])
-            if (cap != null && cap in 1..32 && maxNum != null && maxNum > cap) {
-                tr("حداکثر تعداد دستگاه روی این فریمور %s است.").format(cap)
-            } else null
         },
-        // performance/wifiwmm/countryCode are optional: some firmware
-        // omits them, and saving must not invent values for them.
+        // performance/wifiwmm/countryCode and the connect/eliminate
+        // thresholds are optional: some firmware omits them, and
+        // saving must not invent values for them.
         requiredKeys = fields.map { it.key }.toSet() -
-            setOf("performance", "wifiwmm", "countryCode"),
+            setOf(
+                "performance", "wifiwmm", "countryCode",
+                "connectNum", "eliminateNum"
+            ),
         successCheck = { wifiMessageZero(it) },
         reloadDelayMs = 6000,
         preSave = { wifiInitError(client) },
@@ -1393,6 +1502,14 @@ internal fun WifiAdvancedCard(client: ModemClient, cmd: Int, title: String, is5g
                 val untouched = values[key].orEmpty().trim() in
                     listOf("", "0")
                 if (json?.has(key) != true && untouched) payload.remove(key)
+            }
+            // Thresholds the firmware did not send stay absent while
+            // blank instead of being invented as 0.
+            listOf("connectNum", "eliminateNum").forEach { key ->
+                val sent = json != null && ModemClient.present(json, key)
+                if (!sent && norm(values[key]).isEmpty()) {
+                    payload.remove(key)
+                }
             }
             payload
         }
@@ -1436,7 +1553,7 @@ internal fun WifiPowerCard(client: ModemClient) {
         loaded = true
         if (!loadedOk) {
             status = result.error ?: tr("خواندن از مودم ناموفق بود؛ ذخیره غیرفعال است.")
-            statusError = true
+            statusError = !result.unsupported
         }
     }
 
@@ -1566,14 +1683,17 @@ internal fun WpsCard(client: ModemClient, subcmd: Int, title: String) {
             client.getCmd(mainCmd, title, JSONObject().put("subcmd", 0))
         }
         meshLocked = listOf(result.json, main.json).any {
-            it != null && it.has("meshDisabled") &&
+            it != null && ModemClient.present(it, "meshDisabled") &&
                 sw01(it.optString("meshDisabled")) == "1"
         }
+        // Present-and-non-null, never the string "null".
         loadedOk = result.ok && result.json != null && main.ok && main.json != null &&
             !ModemClient.hasErrorIndicators(result.json) &&
             !ModemClient.hasErrorIndicators(main.json) &&
-            result.json.has(switchKey) && result.json.has("wifiOpen") &&
-            main.json.has("broadcast") && main.json.has("authenticationType")
+            ModemClient.present(result.json, switchKey) &&
+            ModemClient.present(result.json, "wifiOpen") &&
+            ModemClient.present(main.json, "broadcast") &&
+            ModemClient.present(main.json, "authenticationType")
         if (loadedOk) {
             wpsOn = result.json?.optString(switchKey) == "1"
             savedWpsOn = wpsOn
@@ -1590,7 +1710,11 @@ internal fun WpsCard(client: ModemClient, subcmd: Int, title: String) {
         if (!loadedOk) {
             status = result.error ?: main.error
                 ?: tr("خواندن از مودم ناموفق بود؛ ذخیره غیرفعال است.")
-            statusError = true
+            statusError = when {
+                result.error != null -> !result.unsupported
+                main.error != null -> !main.unsupported
+                else -> true
+            }
         }
     }
 
@@ -1602,7 +1726,8 @@ internal fun WpsCard(client: ModemClient, subcmd: Int, title: String) {
                 val poll = withContext(Dispatchers.IO) {
                     client.getCmd(325, title)
                 }
-                if (poll.ok && poll.json?.has("wps_is_success_state") == true &&
+                if (poll.ok && poll.json != null &&
+                    ModemClient.present(poll.json, "wps_is_success_state") &&
                     poll.json.optString("wps_is_success_state") == "1"
                 ) {
                     val cleanup = withContext(Dispatchers.IO) {
@@ -1674,9 +1799,12 @@ internal fun WpsCard(client: ModemClient, subcmd: Int, title: String) {
                 }
             }
             if (action == "random") {
+                // A JSON null must not display as the PIN "null".
                 randomPin = if (result.ok && result.json != null &&
-                    !ModemClient.hasErrorIndicators(result.json)
-                ) result.json.optString("random_ping") else ""
+                    !ModemClient.hasErrorIndicators(result.json) &&
+                    ModemClient.present(result.json, "random_ping")
+                ) result.json.optString("random_ping")
+                    .takeIf { it.trim() != "null" }.orEmpty() else ""
             }
             val ok = when (action) {
                 "switch" -> wifiMessageZero(result)
@@ -1826,24 +1954,15 @@ internal fun WifiMacListCard(client: ModemClient, subcmd: String, title: String)
             client.getCmd(278, title, JSONObject().put("subcmd", subcmd))
         }
         meshLocked = result.json?.let {
-            it.has("meshDisabled") && sw01(it.optString("meshDisabled")) == "1"
+            ModemClient.present(it, "meshDisabled") &&
+                sw01(it.optString("meshDisabled")) == "1"
         } == true
-        // Panel behaviour: a missing datas means close + empty list.
-        // A non-object maclist entry blocks saving instead of being
-        // silently dropped from the list written back.
-        val macDatas = result.json?.optJSONObject("datas")
-        val macListArray = macDatas?.optJSONArray("maclist")
-        val hasNonObject = macListArray != null &&
-            (0 until macListArray.length()).any {
-                macListArray.optJSONObject(it) == null
-            }
-        // Panel: no datas at all = close + empty list. Present datas
-        // must still be well-formed (known mode + maclist array).
-        val datasWellFormed = macDatas == null ||
-            (macDatas.optString("macfilter") in
-                listOf("close", "allow", "deny") && macListArray != null)
+        // Only absent datas/maclist means close + empty list; a
+        // present-but-wrong-typed one blocks saving (see macListLoadOk).
+        val datasWellFormed = macListLoadOk(result.json)
+        val malformed = result.json != null && !datasWellFormed
         loadedOk = result.ok && result.json != null && datasWellFormed &&
-            !ModemClient.hasErrorIndicators(result.json) && !hasNonObject
+            !ModemClient.hasErrorIndicators(result.json)
         if (loadedOk) {
             val datas = result.json?.optJSONObject("datas")
             mode = datas?.optString("macfilter").orEmpty()
@@ -1858,7 +1977,10 @@ internal fun WifiMacListCard(client: ModemClient, subcmd: String, title: String)
                     val mac = if (Validators.isValidMac(norm(rawMac))) {
                         Validators.normalizeMac(norm(rawMac))
                     } else rawMac
-                    entries.add(mac to item.optString("remarks"))
+                    val remark = if (ModemClient.present(item, "remarks")) {
+                        item.optString("remarks")
+                    } else ""
+                    entries.add(mac to remark)
                 }
             }
             if (statusError) {
@@ -1869,12 +1991,12 @@ internal fun WifiMacListCard(client: ModemClient, subcmd: String, title: String)
         busy = false
         loaded = true
         if (!loadedOk) {
-            status = if (hasNonObject) {
+            status = if (malformed && result.error == null) {
                 tr("فهرست مک‌آدرس‌ها مورد نامعتبر دارد؛ ذخیره غیرفعال است")
             } else {
                 result.error ?: tr("خواندن از مودم ناموفق بود؛ ذخیره غیرفعال است.")
             }
-            statusError = true
+            statusError = !result.unsupported
         }
     }
 
@@ -2283,6 +2405,7 @@ internal fun VlanCard(client: ModemClient) {
     // Reboot flag depends on networkMode from cmd 277, not from cmd 290.
     var networkMode by remember { mutableStateOf<String?>(null) }
     var modeError by remember { mutableStateOf<String?>(null) }
+    var modeUnsupported by remember { mutableStateOf(false) }
 
     suspend fun loadMode() {
         val result = withContext(Dispatchers.IO) {
@@ -2295,17 +2418,19 @@ internal fun VlanCard(client: ModemClient) {
         ) {
             networkMode = mode
             modeError = null
+            modeUnsupported = false
         } else {
             networkMode = null
             modeError = result.error
                 ?: tr("حالت شبکه از مودم خوانده نشد؛ ذخیره‌ی VLAN غیرفعال است.")
+            modeUnsupported = result.unsupported
         }
     }
 
     LaunchedEffect(Unit) { loadMode() }
     if (modeError != null) {
         SectionCard(tr("VLAN — حالت شبکه")) {
-            StatusLine(modeError, true)
+            StatusLine(modeError, !modeUnsupported)
             OutlinedButton(onClick = { scope.launch { loadMode() } }) {
                 Text(tr("خواندن دوباره"))
             }
@@ -2437,9 +2562,8 @@ internal fun VlanCard(client: ModemClient) {
                 else -> null
             }
         },
-        successCheck = { result ->
-            wifiFlagIs(result, "0") || wifiSuccessTruthy(result)
-        },
+        // Mode-correct: bridge judges success truthy, else flag 0.
+        successCheck = { result -> vlanSuccess(result, networkMode) },
         buildPayloadFor = { values, count, json ->
             val payload = JSONObject()
             val stringKeys = listOf(
@@ -3479,7 +3603,7 @@ internal fun ArpAgingCard(client: ModemClient) {
         val result = withContext(Dispatchers.IO) { client.getCmd(258, tr("زمان ماندگاری ARP")) }
         loadedOk = result.ok && result.json != null &&
             !ModemClient.hasErrorIndicators(result.json) &&
-            result.json.has("buffer")
+            ModemClient.present(result.json, "buffer")
         if (loadedOk) {
             value = norm(result.json?.optString("buffer"))
             if (statusError) {
@@ -3491,7 +3615,7 @@ internal fun ArpAgingCard(client: ModemClient) {
         loaded = true
         if (!loadedOk) {
             status = result.error ?: tr("خواندن از مودم ناموفق بود؛ ذخیره غیرفعال است.")
-            statusError = true
+            statusError = !result.unsupported
         }
     }
 
@@ -3775,7 +3899,7 @@ internal fun NetChangeCard(client: ModemClient) {
             if (!r285.ok || r285.json == null ||
                 ModemClient.hasErrorIndicators(r285.json) ||
                 !listOf("wlanSsid", "wlanEncry", "wlanPassword")
-                    .all { r285.json.has(it) }
+                    .all { ModemClient.present(r285.json, it) }
             ) {
                 ok285 = false
             } else {
@@ -3790,31 +3914,48 @@ internal fun NetChangeCard(client: ModemClient) {
         // cmd 302 (broadband) is only needed for wired/combined/bridge
         // modes; a failed 302 read must not block switching back to
         // mobile mode, which only needs cmd 277.
+        // Present-and-non-null for every broadband field, and for
+        // the optional mode switches when the firmware sends them:
+        // a JSON null must never load (or be resent) as "null".
         loaded302Ok = r302.ok && j302 != null &&
             !ModemClient.hasErrorIndicators(j302) &&
-            bbKeys.all { j302.has(it) }
+            bbKeys.all { ModemClient.present(j302, it) } &&
+            listOf("dhcpSw", "dhcpBackWs", "smsNoticeSw", "voiceNoticeSw")
+                .all { !j302.has(it) || ModemClient.present(j302, it) }
         loadedOk = r277.ok && j277 != null &&
             !ModemClient.hasErrorIndicators(j277) &&
             j277.optString("networkMode") in listOf("1", "2", "3", "4", "5", "7") &&
-            j277.has("apnNum") && (normInt(j277.optString("apnNum")) ?: -1) in 0..16 &&
-            j277.has("wanNum") && (normInt(j277.optString("wanNum")) ?: -1) in 0..16
+            ModemClient.present(j277, "apnNum") &&
+            (normInt(j277.optString("apnNum")) ?: -1) in 0..16 &&
+            ModemClient.present(j277, "wanNum") &&
+            (normInt(j277.optString("wanNum")) ?: -1) in 0..16
         if (loadedOk && j277 != null) {
             currentMode = j277.optString("networkMode")
             targetMode = currentMode
-            priorityStrategy = j277.optString("priorityStrategy")
+            priorityStrategy = if (ModemClient.present(
+                    j277, "priorityStrategy"
+                )
+            ) {
+                j277.optString("priorityStrategy")
+                    .takeIf { it.trim() != "null" }.orEmpty()
+            } else "" 
             apnNum = norm(j277.optString("apnNum"))
             wanNum = norm(j277.optString("wanNum"))
-            showMobileBridge = if (j277.has("showMobileBridge")) {
+            showMobileBridge = if (ModemClient.present(
+                    j277, "showMobileBridge"
+                )
+            ) {
                 sw01(j277.optString("showMobileBridge")) == "1"
             } else null
             val map = mutableMapOf<String, String>()
             val keys = j277.keys()
             while (keys.hasNext()) {
                 val k = keys.next()
-                if (k == "wanRouter" || k == "wifi2Router" ||
-                    k == "wifi5Router" ||
-                    Regex("apnRouter\\d+").matches(k) ||
-                    Regex("wanRouter\\d+").matches(k)
+                if ((k == "wanRouter" || k == "wifi2Router" ||
+                        k == "wifi5Router" ||
+                        Regex("apnRouter\\d+").matches(k) ||
+                        Regex("wanRouter\\d+").matches(k)) &&
+                    ModemClient.present(j277, k)
                 ) {
                     map[k] = j277.optString(k)
                 }
@@ -3844,11 +3985,11 @@ internal fun NetChangeCard(client: ModemClient) {
             !loadedOk -> {
                 status = r277.error
                     ?: tr("خواندن از مودم ناموفق بود؛ ذخیره غیرفعال است.")
-                statusError = true
+                statusError = !r277.unsupported
             }
             !loaded302Ok -> {
                 status = tr("تنظیمات اینترنت کابلی خوانده نشد؛ فقط حالت سیم‌کارت (موبایل) قابل ذخیره است.")
-                statusError = true
+                statusError = !r302.unsupported
             }
         }
     }
@@ -4547,7 +4688,7 @@ internal fun L2tpv3Card(client: ModemClient) {
             } else {
                 result.error ?: tr("خواندن از مودم ناموفق بود؛ ذخیره غیرفعال است.")
             }
-            statusError = true
+            statusError = !result.unsupported
         }
     }
 
@@ -4853,14 +4994,23 @@ internal fun EsimCard(client: ModemClient) {
         val json = result.json
         infoOk = result.ok && json != null &&
             !ModemClient.hasErrorIndicators(json) &&
-            json.has("esim_status") &&
-            json.optString("esim_status").isNotEmpty()
+            ModemClient.present(json, "esim_status") &&
+            json.optString("esim_status").trim()
+                .let { it.isNotEmpty() && it != "null" }
         info = if (infoOk) json else null
         loaded = true
         if (!infoOk) {
-            // Physical-SIM / no-eSIM firmware: informational, not error.
-            status = tr("eSIM روی این مودم فعال نیست یا پشتیبانی نمی‌شود؛ دانلود و بازنشانی غیرفعال است.")
-            statusError = false
+            if (esimNeutralNotice(result)) {
+                // Empty/unsupported only: physical-SIM / no-eSIM
+                // firmware is informational, not an error.
+                status = tr("eSIM روی این مودم فعال نیست یا پشتیبانی نمی‌شود؛ دانلود و بازنشانی غیرفعال است.")
+                statusError = false
+            } else {
+                // Network/session/error replies stay visible as errors.
+                status = result.error
+                    ?: tr("خواندن از مودم ناموفق بود؛ ذخیره غیرفعال است.")
+                statusError = true
+            }
         } else if (statusError) {
             status = null
             statusError = false
@@ -5045,7 +5195,7 @@ internal fun SimUnlockCard(client: ModemClient) {
         loaded = true
         if (!loadedOk) {
             status = result.error ?: tr("خواندن از مودم ناموفق بود؛ ذخیره غیرفعال است.")
-            statusError = true
+            statusError = !result.unsupported
         }
     }
 
@@ -5232,6 +5382,7 @@ internal fun MeshCard(client: ModemClient) {
     var pairConfirm by remember { mutableStateOf(false) }
     var topology by remember { mutableStateOf<String?>(null) }
     var topologyError by remember { mutableStateOf<String?>(null) }
+    var topologyUnsupported by remember { mutableStateOf(false) }
     var topologyBusy by remember { mutableStateOf(false) }
 
     suspend fun loadMeshState() {
@@ -5248,7 +5399,7 @@ internal fun MeshCard(client: ModemClient) {
         if (!meshStateKnown) {
             pairStatus = result.error
                 ?: tr("وضعیت MESH خوانده نشد؛ جفت‌سازی غیرفعال است.")
-            pairError = true
+            pairError = !result.unsupported
         } else if (pairError) {
             pairStatus = null
             pairError = false
@@ -5267,11 +5418,13 @@ internal fun MeshCard(client: ModemClient) {
                 topology = null
                 topologyError = result.error
                     ?: tr("نقشه‌ی شبکه‌ی MESH خوانده نشد.")
+                topologyUnsupported = result.unsupported
             }
             json.optString("message") == "0" -> {
                 topology = json.optString("tuopuData")
                     .ifEmpty { tr("داده‌ی توپولوژی خالی است.") }
                 topologyError = null
+                topologyUnsupported = false
             }
             // message "1" = normalError (mesh off), else = noSupport:
             // both are a plain unsupported/off state, not a read error.
@@ -5344,7 +5497,7 @@ internal fun MeshCard(client: ModemClient) {
     }
 
     SectionCard(tr("نقشه‌ی شبکه‌ی MESH")) {
-        StatusLine(topologyError, true)
+        StatusLine(topologyError, !topologyUnsupported)
         if (topology == null && topologyError == null) {
             Text(tr("در حال خواندن از مودم…"), color = Muted)
         } else if (topology != null) {
@@ -5399,7 +5552,7 @@ internal fun AntennaCard(client: ModemClient) {
             manualStatus = ""
             status = result.error
                 ?: tr("وضعیت آنتن هوشمند خوانده نشد؛ احتمالاً روی X28 Pro پشتیبانی نمی‌شود.")
-            statusError = true
+            statusError = !result.unsupported
         }
         loaded = true
     }

@@ -126,6 +126,234 @@ class LogicTest {
     }
 
     @Test
+    fun validatorsSignedTimeDaysAndHostname() {
+        // Signed clock/day parts are invalid even when in range.
+        assertFalse(Validators.isValidTimeOfDay("+1:30"))
+        assertFalse(Validators.isValidTimeOfDay("12:+5"))
+        assertFalse(Validators.isValidTimeOfDay("-1:30"))
+        assertFalse(Validators.isValidTimeOfDay("12:-5"))
+        assertTrue(Validators.isValidTimeOfDay("1:30"))
+        assertTrue(Validators.isValidTimeOfDay("۲۳:۵۹"))
+        assertFalse(Validators.isValidScheduleDays("+1,2"))
+        assertFalse(Validators.isValidScheduleDays("-0"))
+        assertFalse(Validators.isValidScheduleDays("0,+6"))
+        assertTrue(Validators.isValidScheduleDays("0,1,6"))
+        assertTrue(Validators.isValidScheduleDays("۰,۱,۶"))
+        // Unicode hostname labels are invalid; punycode is allowed.
+        assertFalse(Validators.isValidHost("مثال.com"))
+        assertFalse(Validators.isValidHost("exämple.com"))
+        assertTrue(Validators.isValidHost("xn--bcher-kva.example"))
+        assertTrue(Validators.isValidDomain("xn--bcher-kva.example"))
+        // Numeric TLD is neither hostname nor IPv4.
+        assertFalse(Validators.isValidHost("example.123"))
+        assertFalse(Validators.isValidHost("host.999"))
+        assertFalse(Validators.isValidDomain("example.123"))
+        assertTrue(Validators.isValidHost("vpn.example.com"))
+        assertTrue(Validators.isValidHost("192.168.70.1"))
+    }
+
+    @Test
+    fun trafficCalibrateKeepsDecimal() {
+        assertEquals("1.1", trafficCalibrateUsedFlow("1.1", "0"))
+        assertEquals("1536", trafficCalibrateUsedFlow("1.5", "1"))
+        assertEquals("1126.4", trafficCalibrateUsedFlow("1.1", "1"))
+        assertEquals("1048576", trafficCalibrateUsedFlow("1", "2"))
+        assertEquals(null, trafficCalibrateUsedFlow("abc", "1"))
+        assertEquals(null, trafficCalibrateUsedFlow("0", "1"))
+    }
+
+    @Test
+    fun logSizeKeepsDecimalKb() {
+        assertEquals("1.5", logSizeKbText("1500"))
+        assertEquals("2", logSizeKbText("2000"))
+        assertEquals("0.5", logSizeKbText("500"))
+        assertEquals(null, logSizeKbText("abc"))
+        assertEquals(1500L, logSizeBytesFromKb("1.5"))
+        assertEquals(1234L, logSizeBytesFromKb("1.234"))
+        assertEquals(2000000L, logSizeBytesFromKb("2000"))
+        assertEquals(null, logSizeBytesFromKb("1.2345"))
+        assertEquals(null, logSizeBytesFromKb("0.5"))
+        assertEquals(null, logSizeBytesFromKb("2001"))
+        // Round trip never truncates.
+        assertEquals("1.5", logSizeKbText(logSizeBytesFromKb("1.5").toString()))
+    }
+
+    @Test
+    fun macListOnlyAbsentIsEmpty() {
+        assertTrue(macListLoadOk(JSONObject("{}")))
+        assertTrue(
+            macListLoadOk(
+                JSONObject(
+                    "{\"datas\":{\"macfilter\":\"close\"}}"
+                )
+            )
+        )
+        assertTrue(
+            macListLoadOk(
+                JSONObject(
+                    "{\"datas\":{\"macfilter\":\"allow\"," +
+                        "\"maclist\":[{\"mac\":\"AA:BB:CC:DD:EE:FF\"}]}}"
+                )
+            )
+        )
+        // Present-but-wrong-typed datas/maclist blocks saving.
+        assertFalse(macListLoadOk(JSONObject("{\"datas\":null}")))
+        assertFalse(macListLoadOk(JSONObject("{\"datas\":[]}")))
+        assertFalse(macListLoadOk(JSONObject("{\"datas\":\"x\"}")))
+        assertFalse(
+            macListLoadOk(
+                JSONObject(
+                    "{\"datas\":{\"macfilter\":\"close\"," +
+                        "\"maclist\":null}}"
+                )
+            )
+        )
+        assertFalse(
+            macListLoadOk(
+                JSONObject(
+                    "{\"datas\":{\"macfilter\":\"close\"," +
+                        "\"maclist\":{}}}"
+                )
+            )
+        )
+        assertFalse(
+            macListLoadOk(
+                JSONObject(
+                    "{\"datas\":{\"macfilter\":\"close\"," +
+                        "\"maclist\":[\"AA\"]}}"
+                )
+            )
+        )
+        assertFalse(macListLoadOk(null))
+    }
+
+    @Test
+    fun vlanSuccessIsModeCorrect() {
+        fun result(json: String) =
+            CmdResult(290, "VLAN", ok = true, json = JSONObject(json))
+        // Non-bridge: flag 0 only, success truthy does not count.
+        assertTrue(vlanSuccess(result("{\"flag\":\"0\"}"), "1"))
+        assertFalse(vlanSuccess(result("{\"success\":true}"), "1"))
+        assertFalse(vlanSuccess(result("{\"flag\":\"1\"}"), "5"))
+        // Bridge: success truthy only, flag 0 does not count.
+        assertTrue(vlanSuccess(result("{\"success\":true}"), "7"))
+        assertTrue(vlanSuccess(result("{\"success\":1}"), "7"))
+        assertFalse(vlanSuccess(result("{\"flag\":\"0\"}"), "7"))
+        // Strict base and unknown mode.
+        assertFalse(
+            vlanSuccess(
+                result("{\"flag\":\"0\",\"message\":\"3\"}"), "1"
+            )
+        )
+        assertFalse(vlanSuccess(result("{\"flag\":\"0\"}"), null))
+        assertFalse(
+            vlanSuccess(
+                CmdResult(290, "VLAN", ok = false, error = "x"), "7"
+            )
+        )
+    }
+
+    @Test
+    fun esimOnlyEmptyOrUnsupportedIsNeutral() {
+        assertTrue(
+            esimNeutralNotice(
+                CmdResult(
+                    247, "eSIM", ok = false, error = "empty",
+                    unsupported = true
+                )
+            )
+        )
+        assertTrue(
+            esimNeutralNotice(
+                CmdResult(247, "eSIM", ok = true, json = JSONObject("{}"))
+            )
+        )
+        assertTrue(
+            esimNeutralNotice(
+                CmdResult(
+                    247, "eSIM", ok = true,
+                    json = JSONObject("{\"esim_status\":\"\"}")
+                )
+            )
+        )
+        // Network / session / error replies are errors, not neutral.
+        assertFalse(
+            esimNeutralNotice(
+                CmdResult(247, "eSIM", ok = false, error = "timeout")
+            )
+        )
+        assertFalse(
+            esimNeutralNotice(
+                CmdResult(
+                    247, "eSIM", ok = false, error = "expired",
+                    sessionExpired = true
+                )
+            )
+        )
+        assertFalse(
+            esimNeutralNotice(
+                CmdResult(
+                    247, "eSIM", ok = true,
+                    json = JSONObject("{\"message\":\"NO_AUTH\"}")
+                )
+            )
+        )
+        assertFalse(
+            esimNeutralNotice(
+                CmdResult(
+                    247, "eSIM", ok = true,
+                    json = JSONObject("{\"esim_status\":\"1\"}")
+                )
+            )
+        )
+    }
+
+    @Test
+    fun wifiAdvancedAbsentThresholdsAndLoadedRanges() {
+        val base = mapOf(
+            "maxNum" to "32", "connectNum" to "", "eliminateNum" to "",
+            "txPower" to "100", "countryCode" to "IR",
+            "channel" to "auto", "wifiWorkMode" to "1",
+            "dfsSwitch" to "0"
+        )
+        val loaded = base.mapValues { it.value as String? } +
+            mapOf("connectNum" to null, "eliminateNum" to null)
+        // Absent thresholds are optional.
+        assertEquals(null, wifiAdvancedProblem(base, loaded, false, null))
+        // Loaded values outside assumed ranges do not block saving.
+        val odd = base + mapOf(
+            "maxNum" to "64", "connectNum" to "-100",
+            "eliminateNum" to "5", "txPower" to "2000",
+            "channel" to "200", "wifiWorkMode" to "123"
+        )
+        assertEquals(
+            null,
+            wifiAdvancedProblem(
+                odd, odd.mapValues { it.value as String? }, true, 32
+            )
+        )
+        // Changed values keep panel ranges.
+        assertTrue(
+            wifiAdvancedProblem(
+                base + ("connectNum" to "-100"), loaded, false, null
+            ) != null
+        )
+        assertTrue(
+            wifiAdvancedProblem(
+                base + mapOf(
+                    "connectNum" to "-90", "eliminateNum" to "-80"
+                ),
+                loaded, false, null
+            ) != null
+        )
+        assertTrue(
+            wifiAdvancedProblem(
+                base + ("maxNum" to "33"), loaded, false, null
+            ) != null
+        )
+    }
+
+    @Test
     fun emptyPostDoesNotSucceedExceptUnchecked() {
         assertFalse(ModemClient.successCheck(2, JSONObject("{}"), true))
         assertFalse(ModemClient.successCheck(27, JSONObject("{}"), true))

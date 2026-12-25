@@ -692,4 +692,329 @@ class ModemClientTest {
             localizeStatus("some modem text", en = true)
         )
     }
+
+    @Test
+    fun plmnScanVsSelectCriteria() {
+        val scanReq = json("""{"sccan_plmn":"1"}""")
+        val selectReq = json(
+            """{"plmn_select_cmd":"4","plmn":"43211","act":"7"}"""
+        )
+        // Scan: list required, message alone is not enough.
+        assertTrue(
+            ModemClient.successCheck(
+                228, json("""{"sccan_plmn_list":"1,Op,Name,43211,7"}"""),
+                true, scanReq
+            )
+        )
+        assertFalse(
+            ModemClient.successCheck(
+                228, json("""{"message":"0"}"""), true, scanReq
+            )
+        )
+        assertFalse(ModemClient.successCheck(228, json("{}"), true, scanReq))
+        // Select: message=="0" is the criterion, no list required.
+        assertTrue(
+            ModemClient.successCheck(
+                228, json("""{"message":"0"}"""), true, selectReq
+            )
+        )
+        assertFalse(
+            ModemClient.successCheck(
+                228,
+                json("""{"sccan_plmn_list":"1,Op,Name,43211,7"}"""),
+                true, selectReq
+            )
+        )
+        assertFalse(
+            ModemClient.successCheck(
+                228, json("""{"message":"5"}"""), true, selectReq
+            )
+        )
+        assertFalse(ModemClient.successCheck(228, json("{}"), true, selectReq))
+        // Failure indicators win over either criterion.
+        assertFalse(
+            ModemClient.successCheck(
+                228, json("""{"message":"0","success":false}"""),
+                true, selectReq
+            )
+        )
+        // Unknown operation: either criterion, never {}.
+        assertTrue(
+            ModemClient.successCheck(228, json("""{"message":"0"}"""), true)
+        )
+        assertFalse(ModemClient.successCheck(228, json("{}"), true))
+    }
+
+    @Test
+    fun configExportNeedsPositiveSuccess() {
+        // Empty/indicator-free export must not download a stale file.
+        assertFalse(ModemClient.configExportOk(json("{}")))
+        assertFalse(ModemClient.configExportOk(json("""{"message":"LTE"}""")))
+        assertFalse(ModemClient.configExportOk(json("""{"message":"101"}""")))
+        assertFalse(
+            ModemClient.configExportOk(
+                json("""{"success":true,"errorCode":"3"}""")
+            )
+        )
+        assertFalse(ModemClient.configExportOk(json("""{"success":false}""")))
+        assertTrue(ModemClient.configExportOk(json("""{"success":true}""")))
+        assertTrue(ModemClient.configExportOk(json("""{"message":"0"}""")))
+        assertTrue(ModemClient.configExportOk(json("""{"message":""}""")))
+        assertTrue(ModemClient.configExportOk(json("""{"errorCode":"0"}""")))
+    }
+
+    @Test
+    fun actionCmdStrictPerCommand() {
+        // {} is never a successful action.
+        for (cmd in listOf(243, 249, 250, 288, 239, 999)) {
+            assertFalse("cmd $cmd", ModemClient.actionSuccessCheck(cmd, json("{}")))
+        }
+        // 243 WPS: 1==success only.
+        assertTrue(ModemClient.actionSuccessCheck(243, json("""{"success":1}""")))
+        assertTrue(
+            ModemClient.actionSuccessCheck(243, json("""{"success":"1"}"""))
+        )
+        assertFalse(
+            ModemClient.actionSuccessCheck(243, json("""{"success":2}"""))
+        )
+        assertFalse(
+            ModemClient.actionSuccessCheck(243, json("""{"message":"0"}"""))
+        )
+        // 249/250 eSIM: flag==1 and isSuccess==0, both required.
+        for (cmd in listOf(249, 250)) {
+            assertTrue(
+                ModemClient.actionSuccessCheck(
+                    cmd, json("""{"flag":"1","isSuccess":"0"}""")
+                )
+            )
+            assertFalse(
+                ModemClient.actionSuccessCheck(cmd, json("""{"flag":"1"}"""))
+            )
+            assertFalse(
+                ModemClient.actionSuccessCheck(
+                    cmd, json("""{"flag":"0","isSuccess":"0"}""")
+                )
+            )
+            assertFalse(
+                ModemClient.actionSuccessCheck(
+                    cmd, json("""{"flag":"1","isSuccess":"2"}""")
+                )
+            )
+        }
+        // 288 rescan: message=="0".
+        assertTrue(
+            ModemClient.actionSuccessCheck(288, json("""{"message":"0"}"""))
+        )
+        assertFalse(
+            ModemClient.actionSuccessCheck(288, json("""{"message":"7"}"""))
+        )
+        // 239 upgrade start: positive indicator / live state only.
+        assertTrue(
+            ModemClient.actionSuccessCheck(
+                239, json("""{"upgrade_from_web":"2"}""")
+            )
+        )
+        assertTrue(
+            ModemClient.actionSuccessCheck(239, json("""{"message":"0"}"""))
+        )
+        assertFalse(
+            ModemClient.actionSuccessCheck(
+                239, json("""{"upgrade_from_web":"4"}""")
+            )
+        )
+        assertFalse(
+            ModemClient.actionSuccessCheck(
+                239, json("""{"upgrade_from_web":"1","message":"0"}""")
+            )
+        )
+        // Error indicators win even beside a success field.
+        assertFalse(
+            ModemClient.actionSuccessCheck(
+                243, json("""{"success":1,"message":"101"}""")
+            )
+        )
+    }
+
+    @Test
+    fun vlanFlagModeDependent() {
+        val bridgeReq = json("""{"isRebootFlag":1}""")
+        val normalReq = json("""{"lanMark":"0"}""")
+        // Bridge mode (7): truthy success judges, flag ignored.
+        assertTrue(
+            ModemClient.successCheck(
+                290, json("""{"success":true,"flag":"1"}"""), true, bridgeReq
+            )
+        )
+        assertFalse(
+            ModemClient.successCheck(
+                290, json("""{"flag":"0"}"""), true, bridgeReq
+            )
+        )
+        // Normal mode: flag=="0" required, success alone is not enough.
+        assertTrue(
+            ModemClient.successCheck(
+                290, json("""{"flag":"0"}"""), true, normalReq
+            )
+        )
+        assertFalse(
+            ModemClient.successCheck(
+                290, json("""{"success":true}"""), true, normalReq
+            )
+        )
+        assertFalse(
+            ModemClient.successCheck(
+                290, json("""{"success":true,"flag":"1"}"""), true, normalReq
+            )
+        )
+        // Unknown mode: either criterion on a strict base.
+        assertTrue(
+            ModemClient.successCheck(290, json("""{"success":true}"""), true)
+        )
+        assertTrue(
+            ModemClient.successCheck(290, json("""{"flag":"0"}"""), true)
+        )
+        assertFalse(ModemClient.successCheck(290, json("{}"), true))
+        assertFalse(
+            ModemClient.successCheck(
+                290, json("""{"success":true,"errorCode":"3"}"""), true
+            )
+        )
+        // GET load is not judged by the save flag.
+        assertTrue(
+            ModemClient.successCheck(
+                290, json("""{"flag":"1","lanMark":"0"}"""), false
+            )
+        )
+    }
+
+    @Test
+    fun maskingNamesEmailsAndSessionId() {
+        val input = JSONObject()
+            .put("loginName", "seyed-admin")
+            .put("name", "Seyed")
+            .put("deviceName", "phone-1")
+            .put("operator_name", "Some Operator")
+            .put("note", "mail me at seyed.example+tag@mail.example.com please")
+            .put(
+                "url",
+                "http://192.168.70.1/x?sessionId=abc123&cmd=401"
+            )
+            .put("cookie", "sessionId=deadbeef; language=EN")
+            .put("network_type_str", "LTE")
+        val masked = ModemClient.maskedCopy(input) as JSONObject
+        assertEquals("***", masked.getString("loginName"))
+        assertEquals("***", masked.getString("name"))
+        assertEquals("***", masked.getString("deviceName"))
+        assertEquals("***", masked.getString("operator_name"))
+        val note = masked.getString("note")
+        assertFalse(note.contains("seyed.example"))
+        assertFalse(note.contains("mail.example.com"))
+        assertTrue(note.contains("***@***"))
+        val url = masked.getString("url")
+        assertFalse(url.contains("abc123"))
+        assertTrue(url.contains("sessionId=***"))
+        assertTrue(url.contains("cmd=401"))
+        val cookie = masked.getString("cookie")
+        assertFalse(cookie.contains("deadbeef"))
+        assertTrue(cookie.contains("language=EN"))
+        assertEquals("LTE", masked.getString("network_type_str"))
+    }
+
+    @Test
+    fun formPayloadRejectsNonScalarFieldValues() {
+        val spec = FormSpec(
+            title = "t", cmd = 1,
+            fields = listOf(
+                FField("a", "a"),
+                FField("b", "b", FType.SWITCH),
+                FField("ro", "ro", FType.READONLY)
+            )
+        )
+        // String/number/bool scalars are fine.
+        assertTrue(formPayloadOk(spec, json("""{"a":"1","b":0}""")))
+        assertTrue(formPayloadOk(spec, json("""{"a":1.5,"b":true}""")))
+        // Object/array where a field belongs blocks saving.
+        assertFalse(
+            formPayloadOk(spec, json("""{"a":{"x":1},"b":"0"}"""))
+        )
+        assertFalse(formPayloadOk(spec, json("""{"a":[1],"b":"0"}""")))
+        assertFalse(
+            formPayloadOk(
+                spec, json("""{"a":"1","b":"0","ro":{"x":1}}""")
+            )
+        )
+        // Absent readonly stays fine.
+        assertTrue(formPayloadOk(spec, json("""{"a":"1","b":"0"}""")))
+    }
+
+    @Test
+    fun networkChoiceAndUncertainAndLogoutGeneration() {
+        assertEquals(
+            ModemClient.Companion.NetworkChoice.WIFI,
+            ModemClient.networkChoice(wifiAvailable = true, vpnActive = true)
+        )
+        assertEquals(
+            ModemClient.Companion.NetworkChoice.WIFI,
+            ModemClient.networkChoice(wifiAvailable = true, vpnActive = false)
+        )
+        assertEquals(
+            ModemClient.Companion.NetworkChoice.BLOCKED_VPN,
+            ModemClient.networkChoice(wifiAvailable = false, vpnActive = true)
+        )
+        assertEquals(
+            ModemClient.Companion.NetworkChoice.DEFAULT,
+            ModemClient.networkChoice(wifiAvailable = false, vpnActive = false)
+        )
+        // Connect failure (nothing sent) is never uncertain.
+        assertFalse(
+            ModemClient.lostResponseIsUncertain(
+                sent = false, uncertainOnLostResponse = true
+            )
+        )
+        assertTrue(
+            ModemClient.lostResponseIsUncertain(
+                sent = true, uncertainOnLostResponse = true
+            )
+        )
+        assertFalse(
+            ModemClient.lostResponseIsUncertain(
+                sent = true, uncertainOnLostResponse = false
+            )
+        )
+        // Only the current generation may send logout to the modem.
+        assertTrue(ModemClient.shouldSendLogout(true, 3, 3))
+        assertFalse(ModemClient.shouldSendLogout(true, 2, 3))
+        assertFalse(ModemClient.shouldSendLogout(false, 3, 3))
+        assertFalse(ModemClient.shouldSendLogout(true, 0, 0))
+    }
+
+    @Test
+    fun secureStoreInvalidKeyClassification() {
+        assertTrue(
+            SecureStore.isInvalidKeyFailure(
+                java.security.InvalidKeyException("bad")
+            )
+        )
+        assertTrue(
+            SecureStore.isInvalidKeyFailure(
+                RuntimeException(
+                    "wrap", java.security.KeyStoreException("gone")
+                )
+            )
+        )
+        assertFalse(
+            SecureStore.isInvalidKeyFailure(
+                javax.crypto.AEADBadTagException("tag")
+            )
+        )
+        assertFalse(
+            SecureStore.isInvalidKeyFailure(IllegalArgumentException("x"))
+        )
+        assertEquals(
+            "iv" to "data", SecureStore.parseStoredPassword("iv:data")
+        )
+        assertEquals(null, SecureStore.parseStoredPassword("nocolon"))
+        assertEquals(null, SecureStore.parseStoredPassword(":data"))
+        assertEquals(null, SecureStore.parseStoredPassword("iv:"))
+    }
 }

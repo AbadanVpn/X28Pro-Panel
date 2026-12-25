@@ -148,6 +148,46 @@ private fun fwReloadFailedMessage(previous: String?, error: String?): String =
             .format(previous)
     }
 
+/**
+ * Log size: modem stores bytes, panel shows KB (bytes/1000). Keep
+ * the decimal (1500 -> "1.5") so an unchanged save never truncates
+ * it to whole KB. Null when not a plain non-negative integer.
+ */
+internal fun logSizeKbText(bytes: String): String? {
+    val value = Validators.normalizeDigits(bytes).trim()
+        .toLongOrNull()?.takeIf { it >= 0 } ?: return null
+    return java.math.BigDecimal(value)
+        .divide(java.math.BigDecimal(1000))
+        .stripTrailingZeros().toPlainString()
+}
+
+/**
+ * KB text -> exact modem bytes, or null when invalid: decimal
+ * allowed (1.5 -> 1500) within the panel's 1..2000 KB, and the
+ * result must be whole bytes (at most 3 decimal places).
+ */
+internal fun logSizeBytesFromKb(text: String): Long? {
+    val normalized = Validators.normalizeDigits(text).trim()
+    if (!normalized.matches(Regex("^\\+?(\\d+(\\.\\d*)?|\\.\\d+)$"))) {
+        return null
+    }
+    val kb = try {
+        java.math.BigDecimal(normalized.removePrefix("+"))
+    } catch (e: NumberFormatException) {
+        return null
+    }
+    if (kb < java.math.BigDecimal.ONE ||
+        kb > java.math.BigDecimal(2000)
+    ) {
+        return null
+    }
+    return try {
+        kb.multiply(java.math.BigDecimal(1000)).longValueExact()
+    } catch (e: ArithmeticException) {
+        null
+    }
+}
+
 /** Strict IPv6 literal: hex groups, at most one "::", optional IPv4 tail. */
 private fun fwIsValidIpv6(raw: String): Boolean {
     val text = Validators.normalizeDigits(raw).trim()
@@ -197,7 +237,8 @@ private fun fwIsValidIpOrEmpty(raw: String): Boolean {
 @Composable
 private fun FwFieldRow(
     field: FField,
-    values: MutableMap<String, String>
+    values: MutableMap<String, String>,
+    enabled: Boolean = true
 ) {
     val value = values[field.key].orEmpty()
     var showPassword by remember(field.key) { mutableStateOf(false) }
@@ -209,9 +250,13 @@ private fun FwFieldRow(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Text(tr(field.label), modifier = Modifier.weight(1f))
-                Switch(checked = on, onCheckedChange = { checked ->
-                    values[field.key] = if (checked != field.invert) "1" else "0"
-                })
+                Switch(
+                    checked = on, enabled = enabled,
+                    onCheckedChange = { checked ->
+                        values[field.key] =
+                            if (checked != field.invert) "1" else "0"
+                    }
+                )
             }
         }
         FType.CHOICE -> {
@@ -223,6 +268,7 @@ private fun FwFieldRow(
                 field.options.forEach { (optValue, optLabel) ->
                     FilterChip(
                         selected = value == optValue,
+                        enabled = enabled,
                         onClick = { values[field.key] = optValue },
                         label = { Text(tr(optLabel)) },
                         colors = FilterChipDefaults.filterChipColors(
@@ -240,6 +286,7 @@ private fun FwFieldRow(
             onValueChange = { values[field.key] = it },
             label = { Text(tr(field.label)) },
             singleLine = true,
+            enabled = enabled,
             visualTransformation = if (field.type == FType.PASSWORD && !showPassword)
                 PasswordVisualTransformation() else
                 androidx.compose.ui.text.input.VisualTransformation.None,
@@ -359,7 +406,8 @@ private fun FwFormCard(
                     result.error
                         ?: tr("خواندن از مودم ناموفق بود؛ ذخیره غیرفعال است.")
                 }
-                statusError = true
+                // Typed unsupported (empty body) is a neutral notice.
+                statusError = !result.unsupported
             }
             loaded = true
         } finally {
@@ -375,7 +423,9 @@ private fun FwFormCard(
             Text(tr("در حال خواندن از مودم…"), color = Muted)
             return@SectionCard
         }
-        spec.fields.forEach { FwFieldRow(it, values) }
+        spec.fields.forEach {
+            FwFieldRow(it, values, enabled = loadedOk && !busy)
+        }
         if (spec.note != null) {
             Text(tr(spec.note), color = Muted, fontSize = 13.sp)
             Spacer(Modifier.height(6.dp))
@@ -523,7 +573,7 @@ private fun FwRulesCard(
                     result.error
                         ?: tr("خواندن از مودم ناموفق بود؛ ذخیره غیرفعال است.")
                 }
-                statusError = true
+                statusError = !result.unsupported
             }
             loaded = true
         } finally {
@@ -595,11 +645,15 @@ private fun FwRulesCard(
             ) { Text(tr("افزودن قانون")) }
             Button(
                 onClick = {
-                    val duplicate = rules.withIndex().firstNotNullOfOrNull {
+                    // Every loaded rule is validated before saving,
+                    // not only the one last edited in the dialog.
+                    val problem = rules.firstNotNullOfOrNull { rule ->
+                        validateRule?.invoke(rule)
+                    } ?: rules.withIndex().firstNotNullOfOrNull {
                         (index, rule) -> duplicateProblem(rule, index)
                     }
-                    if (duplicate != null) {
-                        status = duplicate
+                    if (problem != null) {
+                        status = problem
                         statusError = true
                     } else {
                         confirmSave = true
@@ -668,6 +722,16 @@ private fun FwRulesCard(
             onDismiss = { confirmSave = false },
             onConfirm = {
                 confirmSave = false
+                val problem = rules.firstNotNullOfOrNull { rule ->
+                    validateRule?.invoke(rule)
+                } ?: rules.withIndex().firstNotNullOfOrNull {
+                    (index, rule) -> duplicateProblem(rule, index)
+                }
+                if (problem != null) {
+                    status = problem
+                    statusError = true
+                    return@ConfirmDialog
+                }
                 busy = true
                 scope.launch {
                     val datas = JSONArray()
@@ -944,7 +1008,7 @@ internal fun RemoteWebCard(client: ModemClient) {
                     result.error
                         ?: tr("خواندن از مودم ناموفق بود؛ ذخیره غیرفعال است.")
                 }
-                statusError = true
+                statusError = !result.unsupported
             }
             loaded = true
         } finally {
@@ -1097,7 +1161,7 @@ internal fun AccessControlCard(client: ModemClient) {
                     result.error
                         ?: tr("خواندن از مودم ناموفق بود؛ ذخیره غیرفعال است.")
                 }
-                statusError = true
+                statusError = !result.unsupported
             }
             loaded = true
         } finally {
@@ -1369,7 +1433,7 @@ internal fun DefaultFilterCard(client: ModemClient) {
                     result.error
                         ?: tr("خواندن از مودم ناموفق بود؛ ذخیره غیرفعال است.")
                 }
-                statusError = true
+                statusError = !result.unsupported
             }
             loaded = true
         } finally {
@@ -1445,6 +1509,7 @@ internal fun DefaultFilterCard(client: ModemClient) {
                     val ruleLists = mutableMapOf<Int, JSONArray>()
                     var ok = true
                     var error: String? = null
+                    var errorUnsupported = false
                     for (cmd in ruleCmds) {
                         val result = withContext(Dispatchers.IO) {
                             client.getCmd(
@@ -1465,6 +1530,7 @@ internal fun DefaultFilterCard(client: ModemClient) {
                             error = result.error ?: tr(
                                 "فهرست قانون‌ها مورد نامعتبر دارد؛ ذخیره غیرفعال است"
                             )
+                            errorUnsupported = result.unsupported
                             break
                         }
                         // Copy: enableLink is edited before posting, and
@@ -1559,7 +1625,8 @@ internal fun DefaultFilterCard(client: ModemClient) {
                     } else {
                         status = error ?: tr("ذخیره ناموفق بود")
                     }
-                    statusError = !ok
+                    statusError = !ok &&
+                        !(errorUnsupported && appliedSteps == 0)
                     if (ok || appliedSteps > 0) {
                         load(keepStatus = true)
                     } else {
@@ -1898,7 +1965,10 @@ internal fun SystemSwitchesCard(client: ModemClient) {
         validator = { values ->
             fwRangeError(values, "backup_time", "فاصله‌ی پشتیبان‌گیری", 1..10080)
         },
-        successCheck = { it.json?.optString("sendInfo") == "0" }
+        successCheck = {
+            ModemClient.strictSuccessBase(it) &&
+                it.json?.optString("sendInfo") == "0"
+        }
     )
     FwFormCard(
         client,
@@ -2044,7 +2114,7 @@ internal fun TimeCard(client: ModemClient) {
                     result.error
                         ?: tr("خواندن از مودم ناموفق بود؛ ذخیره غیرفعال است.")
                 }
-                statusError = true
+                statusError = !result.unsupported
             }
             loaded = true
         } finally {
@@ -2257,10 +2327,14 @@ internal fun SfpCard(client: ModemClient) {
             ),
             note = tr("فقط برای اتصال‌های خاص فیبر/شبکه است؛ اگر نمی‌دانی چیست، خاموش بماند.")
         ),
-        successCheck = { it.json?.optString("flag") == "0" },
+        successCheck = {
+            ModemClient.strictSuccessBase(it) &&
+                it.json?.optString("flag") == "0"
+        },
+        // The switch value itself must be present and non-null;
+        // a flag/success-only reply does not enable saving a guess.
         loadedCheck = { json ->
-            json != null && (json.has("sfpIpaSwitch") || json.has("flag") ||
-                json.has("success"))
+            json != null && ModemClient.present(json, "sfpIpaSwitch")
         },
         confirmTextFor = { values ->
             when (values["sfpIpaSwitch"]) {
@@ -2356,6 +2430,7 @@ internal fun LogsCard(client: ModemClient) {
     var statusError by remember("logs") { mutableStateOf(false) }
     var busy by remember("logs") { mutableStateOf(false) }
     var confirmClear by remember("logs") { mutableStateOf(false) }
+    var confirmSaveSettings by remember("logs") { mutableStateOf(false) }
     var grade by remember("logs") { mutableStateOf("0") }
     var sizeKb by remember("logs") { mutableStateOf("") }
     var gradeLoaded by remember("logs") { mutableStateOf(false) }
@@ -2370,11 +2445,12 @@ internal fun LogsCard(client: ModemClient) {
             val json = result.json
             gradeLoadedOk = result.ok && json != null &&
                 !ModemClient.hasErrorIndicators(json) &&
-                json.fwHasValue("logGrade") && json.fwHasValue("logSize")
+                json.fwHasValue("logGrade") && json.fwHasValue("logSize") &&
+                logSizeKbText(json.optString("logSize")) != null
             if (gradeLoadedOk && json != null) {
                 grade = json.optString("logGrade")
-                val size = json.optString("logSize").toLongOrNull()
-                if (size != null) sizeKb = (size / 1000).toString()
+                // Decimal KB kept exactly (1500 bytes -> "1.5").
+                sizeKb = logSizeKbText(json.optString("logSize")).orEmpty()
                 if (!keepStatus) {
                     status = null
                     statusError = false
@@ -2386,7 +2462,7 @@ internal fun LogsCard(client: ModemClient) {
                     result.error
                         ?: tr("خواندن از مودم ناموفق بود؛ ذخیره غیرفعال است.")
                 }
-                statusError = true
+                statusError = !result.unsupported
             }
             gradeLoaded = true
         } finally {
@@ -2418,7 +2494,7 @@ internal fun LogsCard(client: ModemClient) {
                         }
                         status = if (result.ok) tr("لاگ خوانده شد.")
                         else result.error ?: tr("لاگ خوانده نشد.")
-                        statusError = !result.ok
+                        statusError = !result.ok && !result.unsupported
                     }
                 },
                 enabled = !busy
@@ -2450,28 +2526,13 @@ internal fun LogsCard(client: ModemClient) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
                 onClick = {
-                    val size = Validators.normalizeDigits(sizeKb).trim()
-                        .toIntOrNull()
-                    if (size == null || size !in 1..2000) {
+                    if (logSizeBytesFromKb(sizeKb) == null) {
                         status = tr("حجم لاگ باید عددی بین ۱ تا ۲۰۰۰ کیلوبایت باشد.")
                         statusError = true
                         return@Button
                     }
-                    busy = true
-                    scope.launch {
-                        val result = withContext(Dispatchers.IO) {
-                            client.postCmd(
-                                322, tr("تنظیمات لاگ"),
-                                JSONObject().put("logGrade", grade)
-                                    .put("logSize", size * 1000)
-                            )
-                        }
-                        val ok = fwSuccessOne(result)
-                        status = if (ok) tr("تنظیمات لاگ ذخیره شد.")
-                        else result.error ?: tr("ذخیره ناموفق بود")
-                        statusError = !ok
-                        if (ok) loadGrade(keepStatus = true) else busy = false
-                    }
+                    // Confirm before changing log settings.
+                    confirmSaveSettings = true
                 },
                 enabled = !busy && gradeLoadedOk
             ) { Text(tr("ذخیره‌ی تنظیمات لاگ")) }
@@ -2485,6 +2546,38 @@ internal fun LogsCard(client: ModemClient) {
         Text(
             tr("خروجی گرفتن از فایل لاگ (Export Log) از پنل وب انجام می‌شود؛ فایل آنجا دانلود می‌شود."),
             color = Muted, fontSize = 13.sp
+        )
+    }
+
+    if (confirmSaveSettings) {
+        ConfirmDialog(
+            title = tr("ذخیره‌ی تنظیمات لاگ؟"),
+            text = tr("این تنظیمات روی مودم اعمال می‌شود."),
+            onDismiss = { confirmSaveSettings = false },
+            onConfirm = {
+                confirmSaveSettings = false
+                val sizeBytes = logSizeBytesFromKb(sizeKb)
+                if (sizeBytes == null) {
+                    status = tr("حجم لاگ باید عددی بین ۱ تا ۲۰۰۰ کیلوبایت باشد.")
+                    statusError = true
+                    return@ConfirmDialog
+                }
+                busy = true
+                scope.launch {
+                    val result = withContext(Dispatchers.IO) {
+                        client.postCmd(
+                            322, tr("تنظیمات لاگ"),
+                            JSONObject().put("logGrade", grade)
+                                .put("logSize", sizeBytes)
+                        )
+                    }
+                    val ok = fwSuccessOne(result)
+                    status = if (ok) tr("تنظیمات لاگ ذخیره شد.")
+                    else result.error ?: tr("ذخیره ناموفق بود")
+                    statusError = !ok
+                    if (ok) loadGrade(keepStatus = true) else busy = false
+                }
+            }
         )
     }
 
@@ -2686,6 +2779,11 @@ private fun UpgradeNowCard(client: ModemClient) {
                     return
                 }
                 else -> {
+                    if (result.unsupported) {
+                        status = result.error
+                        statusError = false
+                        return
+                    }
                     // Brief grace period right after starting: the modem
                     // has not reported a state yet, which is not a failure.
                     if (++gracePolls > 5) {
@@ -2750,7 +2848,7 @@ private fun UpgradeNowCard(client: ModemClient) {
                         if (!startOk) {
                             status = start.error
                                 ?: tr("شروع به‌روزرسانی ناموفق بود؛ وضعیت را از پنل وب بررسی کن.")
-                            statusError = true
+                            statusError = !start.unsupported
                             return@launch
                         }
                         status = tr("درخواست به‌روزرسانی فرستاده شد؛ منتظر شروع دانلود…")
@@ -2899,7 +2997,7 @@ internal fun DiagnosisCard(client: ModemClient) {
                     result.error
                         ?: tr("خواندن از مودم ناموفق بود؛ ذخیره غیرفعال است.")
                 }
-                statusError = true
+                statusError = !result.unsupported
             }
             captureLoaded = true
         } finally {

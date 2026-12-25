@@ -86,10 +86,71 @@ internal fun StatusLine(message: String?, isError: Boolean = false) {
 
 // ---------------------------------------------------------------- Wi-Fi
 
+/**
+ * Panel unified-SSID (wifiSames / 5G-preferred) rules, PANEL-API-MAP §B3:
+ * `wlan5g_preferred` (cmd 80) decides which band carries the switch —
+ * "1" puts it on the 2.4 GHz page, anything else on the 5 GHz page —
+ * and while unified, the non-preferred band's page is read-only.
+ * [preferred] is null when cmd 80 could not be read at all.
+ */
+internal fun wifiPreferredBandCmd(preferred: String?): Int? = when (preferred) {
+    null -> null
+    "1" -> 2
+    else -> 211
+}
+
+internal fun wifiBandReadOnly(
+    cmd: Int,
+    wifiSames: Boolean,
+    preferred: String?
+): Boolean {
+    val preferredCmd = wifiPreferredBandCmd(preferred) ?: return true
+    return wifiSames && cmd != preferredCmd
+}
+
+/**
+ * The wifiSames value a save must send, or null to omit the field:
+ * the 5 GHz save (cmd 211) always sends it, the 2.4 GHz save only
+ * when `wlan5g_preferred == "1"` (panel send rules). The preferred
+ * band sends its own toggle value; the other band sends the shared
+ * known value so a stale card can never flip unified mode back.
+ */
+internal fun wifiSaveSames(
+    cmd: Int,
+    preferred: String?,
+    localSames: Boolean,
+    sharedSames: Boolean?
+): Boolean? = when {
+    // 5 GHz is the preferred band unless wlan5g_preferred == "1":
+    // as preferred band it sends its toggle value, as the
+    // non-preferred band the shared known value.
+    cmd == 211 && preferred == "1" -> sharedSames ?: localSames
+    cmd == 211 -> localSames
+    cmd == 2 && preferred == "1" -> localSames
+    else -> null
+}
+
 @Composable
-internal fun WifiSettingsTab(client: ModemClient) {
-    WifiBandCard(client, cmd = 2, title = tr("وای‌فای ۲٫۴ گیگاهرتز"))
-    WifiBandCard(client, cmd = 211, title = tr("وای‌فای ۵ گیگاهرتز"))
+internal fun WifiSettingsTab(
+    client: ModemClient,
+    onSaved: () -> Unit = {}
+) {
+    // Last wifiSames value read from / saved to the modem, shared by
+    // both band cards: toggling unified mode on one band locks or
+    // unlocks the other without waiting for a tab revisit.
+    var sharedSames by remember { mutableStateOf<Boolean?>(null) }
+    WifiBandCard(
+        client, cmd = 2, title = tr("وای‌فای ۲٫۴ گیگاهرتز"),
+        sharedSames = sharedSames,
+        onSamesKnown = { sharedSames = it },
+        onSaved = onSaved
+    )
+    WifiBandCard(
+        client, cmd = 211, title = tr("وای‌فای ۵ گیگاهرتز"),
+        sharedSames = sharedSames,
+        onSamesKnown = { sharedSames = it },
+        onSaved = onSaved
+    )
     Text(
         tr("نوع امنیت (WPA2/WPA3 و…) در این نسخه دست نمی‌خورد و همان مقدار فعلی ") +
             tr("مودم دوباره فرستاده می‌شود؛ تغییرش در فاز بعدی اضافه می‌شود."),
@@ -98,7 +159,14 @@ internal fun WifiSettingsTab(client: ModemClient) {
 }
 
 @Composable
-private fun WifiBandCard(client: ModemClient, cmd: Int, title: String) {
+private fun WifiBandCard(
+    client: ModemClient,
+    cmd: Int,
+    title: String,
+    sharedSames: Boolean?,
+    onSamesKnown: (Boolean) -> Unit,
+    onSaved: () -> Unit
+) {
     val scope = rememberCoroutineScope()
     var loaded by remember(cmd) { mutableStateOf(false) }
     var wifiOpen by remember(cmd) { mutableStateOf(false) }
@@ -107,6 +175,12 @@ private fun WifiBandCard(client: ModemClient, cmd: Int, title: String) {
     var key by remember(cmd) { mutableStateOf("") }
     var authType by remember(cmd) { mutableStateOf("") }
     var wifiSames by remember(cmd) { mutableStateOf(false) }
+    // wifiSames as last read from the modem (wifiSames itself is the
+    // toggle value on the preferred band and may be edited unsaved).
+    var loadedSames by remember(cmd) { mutableStateOf(false) }
+    // wlan5g_preferred from cmd 80; null = could not be read, which
+    // blocks saving (the panel send rules depend on it).
+    var wlan5gPreferred by remember(cmd) { mutableStateOf<String?>(null) }
     var status by remember(cmd) { mutableStateOf<String?>(null) }
     var statusError by remember(cmd) { mutableStateOf(false) }
     var confirmSave by remember(cmd) { mutableStateOf(false) }
@@ -123,6 +197,17 @@ private fun WifiBandCard(client: ModemClient, cmd: Int, title: String) {
     suspend fun load(keepFormOnFailure: Boolean = false): Boolean {
         val result = withContext(Dispatchers.IO) {
             client.getCmd(cmd, title, JSONObject().put("subcmd", 0))
+        }
+        val initResult = withContext(Dispatchers.IO) {
+            client.getCmd(80, tr("وضعیت وای‌فای"))
+        }
+        // cmd 80 read OK but field absent = panel default "0"; a
+        // failed read leaves it unknown (null) and blocks saving.
+        val newPreferred: String? = if (initResult.ok) {
+            initResult.json?.optString("wlan5g_preferred")
+                ?.takeIf { it == "0" || it == "1" } ?: "0"
+        } else {
+            null
         }
         val json = result.json
         // Gate on every field the save payload writes back: a missing
@@ -146,6 +231,9 @@ private fun WifiBandCard(client: ModemClient, cmd: Int, title: String) {
             loadedAuthType = authType
             loadedBroadcast = broadcast
             wifiSames = json.optString("wifiSames") == "1"
+            loadedSames = wifiSames
+            wlan5gPreferred = newPreferred
+            onSamesKnown(wifiSames)
             // ssidList is an object (values) on the panel, array on some
             // firmware; accept both for the duplicate-SSID check.
             val rawList = json.opt("ssidList")
@@ -164,6 +252,7 @@ private fun WifiBandCard(client: ModemClient, cmd: Int, title: String) {
             if (keepFormOnFailure && loaded) {
                 // Reload-after-save failed: keep the form and the user's
                 // values visible instead of hiding everything.
+                if (newPreferred != null) wlan5gPreferred = newPreferred
                 status = tr("ذخیره انجام شد ولی خواندن دوباره برای تأیید ناموفق بود؛ فرم با مقادیر فعلی نگه داشته شد.")
                 statusError = true
                 return false
@@ -178,6 +267,18 @@ private fun WifiBandCard(client: ModemClient, cmd: Int, title: String) {
     }
 
     LaunchedEffect(cmd) { load() }
+
+    LaunchedEffect(sharedSames, busy) {
+        if (loaded && !busy && sharedSames != null &&
+            sharedSames != loadedSames
+        ) {
+            load()
+        }
+    }
+
+    val effectiveSames = sharedSames ?: wifiSames
+    val isPreferredBand = wifiPreferredBandCmd(wlan5gPreferred) == cmd
+    val readOnly = wifiBandReadOnly(cmd, effectiveSames, wlan5gPreferred)
 
     SectionCard(title) {
         StatusLine(status, statusError)
@@ -195,19 +296,50 @@ private fun WifiBandCard(client: ModemClient, cmd: Int, title: String) {
             Text(tr("وای‌فای روشن باشد"), modifier = Modifier.weight(1f))
             Switch(
                 checked = wifiOpen, onCheckedChange = { wifiOpen = it },
-                enabled = !busy
+                enabled = !busy && !readOnly
             )
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(tr("نام شبکه دیده شود (Broadcast)"), modifier = Modifier.weight(1f))
             Switch(
                 checked = broadcast, onCheckedChange = { broadcast = it },
-                enabled = !busy
+                enabled = !busy && !readOnly
             )
         }
-        if (wifiSames) {
-            Text(
+        if (isPreferredBand) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    tr("حالت یکپارچه‌ی دو باند (5G ترجیحی)"),
+                    modifier = Modifier.weight(1f)
+                )
+                Switch(
+                    checked = wifiSames,
+                    onCheckedChange = { wifiSames = it },
+                    enabled = !busy
+                )
+            }
+        }
+        when {
+            wlan5gPreferred == null -> {
+                Text(
+                    tr("وضعیت حالت یکپارچه از مودم خوانده نشد؛ ذخیره‌ی این باند غیرفعال است."),
+                    color = Color(0xFFFCA5A5), fontSize = 13.sp
+                )
+                OutlinedButton(
+                    onClick = { scope.launch { load() } },
+                    enabled = !busy
+                ) { Text(tr("تلاش دوباره")) }
+            }
+            readOnly -> Text(
+                tr("این باند در حالت یکپارچه فقط خواندنی است؛ تنظیمش از باند دیگر انجام می‌شود."),
+                color = Muted, fontSize = 13.sp
+            )
+            effectiveSames && cmd == 211 -> Text(
                 tr("حالت یکپارچه (wifiSames) روشن است: ذخیره‌ی این باند، روشن/خاموش و دیده‌شدن نام را روی باند دیگر هم آینه می‌کند."),
+                color = Muted, fontSize = 13.sp
+            )
+            effectiveSames -> Text(
+                tr("حالت یکپارچه روشن است؛ تغییر این باند روی باند دیگر هم اثر می‌گذارد."),
                 color = Muted, fontSize = 13.sp
             )
         }
@@ -215,13 +347,13 @@ private fun WifiBandCard(client: ModemClient, cmd: Int, title: String) {
         OutlinedTextField(
             value = ssid, onValueChange = { ssid = it },
             label = { Text(tr("نام شبکه (SSID)")) },
-            singleLine = true, enabled = !busy,
+            singleLine = true, enabled = !busy && !readOnly,
             modifier = Modifier.fillMaxWidth()
         )
         Spacer(Modifier.height(8.dp))
         EyePasswordField(
             value = key, onValueChange = { key = it },
-            label = tr("رمز وای‌فای"), enabled = !busy
+            label = tr("رمز وای‌فای"), enabled = !busy && !readOnly
         )
         Spacer(Modifier.height(6.dp))
         KeyValueRow(tr("کد نوع امنیت فعلی"), authType.ifEmpty { "-" })
@@ -253,7 +385,7 @@ private fun WifiBandCard(client: ModemClient, cmd: Int, title: String) {
                     else -> confirmSave = true
                 }
             },
-            enabled = !busy,
+            enabled = !busy && !readOnly,
             modifier = Modifier.fillMaxWidth()
         ) { Text(tr("ذخیره‌ی %s").format(title)) }
     }
@@ -261,7 +393,7 @@ private fun WifiBandCard(client: ModemClient, cmd: Int, title: String) {
     if (confirmSave) {
         ConfirmDialog(
             title = tr("اعمال تنظیمات وای‌فای؟"),
-            text = if (wifiSames) {
+            text = if (wifiSames || effectiveSames) {
                 tr("حالت یکپارچه روشن است؛ روشن/خاموش و دیده‌شدن نام روی هر دو باند اعمال می‌شود و دستگاه‌های وصل ممکن است قطع شوند. ادامه می‌دهی؟")
             } else {
                 tr("با ذخیره، دستگاه‌های وصل به این باند ممکن است قطع شوند و باید با نام/رمز جدید دوباره وصل شوند. گوشی خودت هم اگر روی همین باند است قطع می‌شود.")
@@ -304,12 +436,20 @@ private fun WifiBandCard(client: ModemClient, cmd: Int, title: String) {
                             "authenticationType",
                             if (wifiOpen) authType else loadedAuthType
                         )
-                        .put("wifiSames", if (wifiSames) "1" else "0")
-                    // Panel map B3: on the 5 GHz save (cmd 211) with
-                    // wifiSames on, mirror open/broadcast to the 2.4 GHz
-                    // band via wifiOpen_24/broadcast_24. The 2.4 GHz save
-                    // has no mirror fields in the panel protocol.
-                    if (cmd == 211 && wifiSames) {
+                    // Panel send rules (map B3): cmd 211 always sends
+                    // wifiSames, cmd 2 only when wlan5g_preferred=="1";
+                    // otherwise the field is omitted entirely.
+                    val sendSames = wifiSaveSames(
+                        cmd, wlan5gPreferred, wifiSames, sharedSames
+                    )
+                    if (sendSames != null) {
+                        extra.put("wifiSames", if (sendSames) "1" else "0")
+                    }
+                    // On the 5 GHz save with wifiSames on, mirror
+                    // open/broadcast to the 2.4 GHz band via
+                    // wifiOpen_24/broadcast_24. The 2.4 GHz save has
+                    // no mirror fields in the panel protocol.
+                    if (cmd == 211 && sendSames == true) {
                         extra.put("wifiOpen_24", if (wifiOpen) "1" else "0")
                             .put(
                                 "broadcast_24",
@@ -334,7 +474,14 @@ private fun WifiBandCard(client: ModemClient, cmd: Int, title: String) {
                         if (load(keepFormOnFailure = true)) {
                             status = tr("تنظیمات %s اعمال و تأیید شد.").format(title)
                             statusError = false
+                        } else {
+                            // Reload failed: the saved unified value is
+                            // still the best known state for the
+                            // sibling band's lock.
+                            onSamesKnown(sendSames ?: effectiveSames)
                         }
+                        // SSID/key may have changed: refresh the QR.
+                        onSaved()
                     } else {
                         status = result.error ?: tr("ذخیره ناموفق بود")
                         statusError = true
@@ -364,12 +511,17 @@ private data class ApnItem(
 internal fun ApnTab(client: ModemClient) {
     val scope = rememberCoroutineScope()
     val items = remember { mutableStateListOf<ApnItem>() }
-    var loaded by remember { mutableStateOf(false) }
+    // List and settings load/save independently: reloading one must
+    // never clobber unsaved edits (or the status) of the other.
+    var listReady by remember { mutableStateOf(false) }
+    var settingsReady by remember { mutableStateOf(false) }
     var mtu by remember { mutableStateOf("") }
     var ipType by remember { mutableStateOf("IP") }
     var nat by remember { mutableStateOf(false) }
-    var status by remember { mutableStateOf<String?>(null) }
-    var statusError by remember { mutableStateOf(false) }
+    var statusList by remember { mutableStateOf<String?>(null) }
+    var statusListError by remember { mutableStateOf(false) }
+    var statusSettings by remember { mutableStateOf<String?>(null) }
+    var statusSettingsError by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var confirmSaveList by remember { mutableStateOf(false) }
     var confirmSaveSettings by remember { mutableStateOf(false) }
@@ -379,12 +531,10 @@ internal fun ApnTab(client: ModemClient) {
     var listLoadedOk by remember { mutableStateOf(false) }
     var settingsLoadedOk by remember { mutableStateOf(false) }
 
-    suspend fun load(keepFormOnFailure: Boolean = false) {
+    /** Reloads only the APN list; settings edits are untouched. */
+    suspend fun loadList(keepFormOnFailure: Boolean = false): Boolean {
         val listResult = withContext(Dispatchers.IO) {
             client.getCmd(248, tr("لیست APN"))
-        }
-        val settingsResult = withContext(Dispatchers.IO) {
-            client.getCmd(213, tr("تنظیمات APN"), JSONObject().put("subcmd", 3))
         }
         val array = listResult.json?.optJSONArray("apn_list")
         // A non-object entry must block saving, never be silently
@@ -410,6 +560,42 @@ internal fun ApnTab(client: ModemClient) {
                 )
             }
         }
+        // Reload-after-save failure keeps the visible list/edits; only
+        // a non-object list entry still hard-blocks saving.
+        listLoadedOk = when {
+            hasNonObject -> false
+            keepFormOnFailure && listLoadedOk && !newListOk -> true
+            else -> newListOk
+        }
+        listReady = true
+        when {
+            hasNonObject -> {
+                statusList = tr("لیست APN مودم مورد نامعتبر دارد؛ برای جلوگیری از حذف اشتباهی، ذخیره‌ی لیست غیرفعال است")
+                statusListError = true
+            }
+            !newListOk && listLoadedOk -> {
+                statusList = tr("ذخیره انجام شد ولی خواندن دوباره ناموفق بود؛ فرم با مقادیر فعلی نگه داشته شد.")
+                statusListError = true
+            }
+            !listLoadedOk -> {
+                statusList = listResult.error ?: tr("خواندن APN ناموفق بود")
+                statusListError = true
+            }
+            else -> {
+                statusList = null
+                statusListError = false
+            }
+        }
+        return newListOk
+    }
+
+    /** Reloads only MTU/IP-type/NAT; list edits are untouched. */
+    suspend fun loadSettings(
+        keepFormOnFailure: Boolean = false
+    ): Boolean {
+        val settingsResult = withContext(Dispatchers.IO) {
+            client.getCmd(213, tr("تنظیمات APN"), JSONObject().put("subcmd", 3))
+        }
         // cmd 213 failure must block saving MTU/IP-type/NAT defaults:
         // gate on every payload field, with a known IP type.
         val settingsJson = settingsResult.json
@@ -424,59 +610,47 @@ internal fun ApnTab(client: ModemClient) {
                 .let { if (it == "IPV4") "IP" else it }
             nat = settingsJson.optString("apnNatName") == "1"
         }
-        // Reload-after-save failure keeps the visible form/edits; only a
-        // non-object list entry still hard-blocks saving.
-        listLoadedOk = when {
-            hasNonObject -> false
-            keepFormOnFailure && listLoadedOk && !newListOk -> true
-            else -> newListOk
-        }
         settingsLoadedOk =
             if (keepFormOnFailure && settingsLoadedOk && !newSettingsOk) {
                 true
             } else {
                 newSettingsOk
             }
-        loaded = true
+        settingsReady = true
         when {
-            hasNonObject -> {
-                status = tr("لیست APN مودم مورد نامعتبر دارد؛ برای جلوگیری از حذف اشتباهی، ذخیره‌ی لیست غیرفعال است")
-                statusError = true
-            }
-            !newListOk && listLoadedOk -> {
-                status = tr("ذخیره انجام شد ولی خواندن دوباره ناموفق بود؛ فرم با مقادیر فعلی نگه داشته شد.")
-                statusError = true
-            }
-            !listLoadedOk -> {
-                status = listResult.error ?: tr("خواندن APN ناموفق بود")
-                statusError = true
-            }
             !newSettingsOk && settingsLoadedOk -> {
-                status = tr("ذخیره انجام شد ولی خواندن دوباره ناموفق بود؛ فرم با مقادیر فعلی نگه داشته شد.")
-                statusError = true
+                statusSettings = tr("ذخیره انجام شد ولی خواندن دوباره ناموفق بود؛ فرم با مقادیر فعلی نگه داشته شد.")
+                statusSettingsError = true
             }
             !settingsLoadedOk -> {
-                status = settingsResult.error
+                statusSettings = settingsResult.error
                     ?: tr("خواندن تنظیمات APN (MTU) ناموفق بود؛ ذخیره‌ی آن بخش غیرفعال است")
-                statusError = true
+                statusSettingsError = true
             }
             else -> {
-                status = null
-                statusError = false
+                statusSettings = null
+                statusSettingsError = false
             }
         }
+        return newSettingsOk
     }
 
-    LaunchedEffect(Unit) { load() }
+    LaunchedEffect(Unit) {
+        loadList()
+        loadSettings()
+    }
 
     SectionCard(tr("APN اینترنت سیم‌کارت")) {
-        StatusLine(status, statusError)
-        if (!loaded) {
+        StatusLine(statusList, statusListError)
+        if (!listReady) {
             Text(tr("در حال خواندن از مودم…"), color = Muted)
             return@SectionCard
         }
         if (!listLoadedOk) {
-            OutlinedButton(onClick = { scope.launch { load() } }) {
+            OutlinedButton(
+                onClick = { scope.launch { loadList() } },
+                enabled = !busy
+            ) {
                 Text(tr("تلاش دوباره"))
             }
         } else if (items.isEmpty()) {
@@ -517,8 +691,8 @@ internal fun ApnTab(client: ModemClient) {
                     TextButton(
                         onClick = {
                             if (item.isDefault) {
-                                status = tr("APN پیش‌فرض را نمی‌شود حذف کرد؛ اول یک APN دیگر را پیش‌فرض کن")
-                                statusError = true
+                                statusList = tr("APN پیش‌فرض را نمی‌شود حذف کرد؛ اول یک APN دیگر را پیش‌فرض کن")
+                                statusListError = true
                             } else {
                                 items.removeAt(index)
                             }
@@ -540,23 +714,23 @@ internal fun ApnTab(client: ModemClient) {
                 onClick = {
                     when {
                         items.any { it.name.isBlank() || it.apnName.isBlank() } -> {
-                            status = tr("نام و APN همه‌ی ردیف‌ها باید کامل باشد")
-                            statusError = true
+                            statusList = tr("نام و APN همه‌ی ردیف‌ها باید کامل باشد")
+                            statusListError = true
                         }
                         items.count { it.isDefault } != 1 -> {
-                            status = tr("دقیقاً یک APN باید پیش‌فرض باشد")
-                            statusError = true
+                            statusList = tr("دقیقاً یک APN باید پیش‌فرض باشد")
+                            statusListError = true
                         }
                         items.size > 32 -> {
-                            status = tr("تعداد APNها از سقف ۳۲ بیشتر است")
-                            statusError = true
+                            statusList = tr("تعداد APNها از سقف ۳۲ بیشتر است")
+                            statusListError = true
                         }
                         // Only the display name must be unique; the
                         // same APN value may repeat (different auth/user).
                         items.map { it.name.trim().lowercase() }
                             .distinct().size != items.size -> {
-                            status = tr("نام نمایشی تکراری در لیست هست")
-                            statusError = true
+                            statusList = tr("نام نمایشی تکراری در لیست هست")
+                            statusListError = true
                         }
                         else -> confirmSaveList = true
                     }
@@ -572,7 +746,8 @@ internal fun ApnTab(client: ModemClient) {
     }
 
     SectionCard(tr("تنظیمات APN (MTU و نوع IP)")) {
-        if (!loaded) {
+        StatusLine(statusSettings, statusSettingsError)
+        if (!settingsReady) {
             Text(tr("در حال خواندن از مودم…"), color = Muted)
         } else if (!settingsLoadedOk) {
             Text(
@@ -580,7 +755,7 @@ internal fun ApnTab(client: ModemClient) {
                 color = Color(0xFFFCA5A5), fontSize = 13.sp
             )
             OutlinedButton(
-                onClick = { scope.launch { load() } },
+                onClick = { scope.launch { loadSettings() } },
                 enabled = !busy
             ) {
                 Text(tr("تلاش دوباره"))
@@ -618,9 +793,9 @@ internal fun ApnTab(client: ModemClient) {
                 onClick = {
                     if (!Validators.isValidMtu(mtu, ipType)) {
                         val range = Validators.mtuRange(ipType)
-                        status = tr("MTU برای این نوع IP باید بین %s تا %s باشد")
+                        statusSettings = tr("MTU برای این نوع IP باید بین %s تا %s باشد")
                             .format(range.first, range.last)
-                        statusError = true
+                        statusSettingsError = true
                     } else {
                         confirmSaveSettings = true
                     }
@@ -690,17 +865,17 @@ internal fun ApnTab(client: ModemClient) {
                             JSONObject().put("apn_list", array)
                         )
                     }
-                    // busy held through the reload delay.
+                    // busy held through the reload delay; only the
+                    // list reloads, settings edits stay untouched.
                     if (result.ok) {
                         delay(2000)
-                        load(keepFormOnFailure = true)
-                        if (status == null) {
-                            status = tr("لیست APN ذخیره شد.")
-                            statusError = false
+                        if (loadList(keepFormOnFailure = true)) {
+                            statusList = tr("لیست APN ذخیره شد.")
+                            statusListError = false
                         }
                     } else {
-                        status = result.error ?: tr("ذخیره‌ی APN ناموفق بود")
-                        statusError = true
+                        statusList = result.error ?: tr("ذخیره‌ی APN ناموفق بود")
+                        statusListError = true
                     }
                     busy = false
                 }
@@ -730,17 +905,18 @@ internal fun ApnTab(client: ModemClient) {
                                 .put("apnNatName", if (nat) "1" else "0")
                         )
                     }
-                    busy = false
+                    // busy held through the reload; only the settings
+                    // reload, list edits stay untouched.
                     if (result.ok) {
-                        load(keepFormOnFailure = true)
-                        if (status == null) {
-                            status = tr("تنظیمات APN ذخیره شد.")
-                            statusError = false
+                        if (loadSettings(keepFormOnFailure = true)) {
+                            statusSettings = tr("تنظیمات APN ذخیره شد.")
+                            statusSettingsError = false
                         }
                     } else {
-                        status = result.error ?: tr("ذخیره ناموفق بود")
-                        statusError = true
+                        statusSettings = result.error ?: tr("ذخیره ناموفق بود")
+                        statusSettingsError = true
                     }
+                    busy = false
                 }
             }
         )
@@ -1439,7 +1615,13 @@ internal fun NetworkSystemTab(
     var busy by remember { mutableStateOf(false) }
     var loadFailed by remember { mutableStateOf(false) }
 
-    suspend fun load() {
+    /**
+     * [preserveStatus] is set for the reload after a data toggle: the
+     * toggle's own success/error must not be erased by that reload.
+     * A failed reload only replaces a success status (the state is
+     * then unknown); an existing toggle error stays visible.
+     */
+    suspend fun load(preserveStatus: Boolean = false) {
         val result = withContext(Dispatchers.IO) {
             client.getCmd(218, tr("حالت شبکه"))
         }
@@ -1449,15 +1631,19 @@ internal fun NetworkSystemTab(
             loadFailed = false
             networkMode = result.json?.optString("networkMode").orEmpty()
             flightMode = result.json?.optString("flightMode").orEmpty()
-            status = null
-            statusError = false
+            if (!preserveStatus) {
+                status = null
+                statusError = false
+            }
         } else {
             // Missing/unknown dialMode is NOT "data off".
             dataOn = null
             loadFailed = true
-            status = result.error
-                ?: tr("وضعیت دیتا از مودم خوانده نشد؛ نامشخص است")
-            statusError = true
+            if (!preserveStatus || !statusError || status == null) {
+                status = result.error
+                    ?: tr("وضعیت دیتا از مودم خوانده نشد؛ نامشخص است")
+                statusError = true
+            }
         }
     }
 
@@ -1546,9 +1732,10 @@ internal fun NetworkSystemTab(
                         result.error ?: tr("تغییر دیتا ناموفق بود")
                     }
                     statusError = !result.ok
-                    // busy held through the reload delay.
+                    // busy held through the reload delay; the reload
+                    // must not erase the toggle result above.
                     delay(3000)
-                    load()
+                    load(preserveStatus = true)
                     busy = false
                 }
             }

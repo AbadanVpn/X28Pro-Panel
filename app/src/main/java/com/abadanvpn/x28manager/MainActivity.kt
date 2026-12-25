@@ -51,6 +51,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -65,6 +66,8 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -104,7 +107,12 @@ internal val Muted = Color(0xFF94A3B8)
 internal fun PasswordEyeToggle(visible: Boolean, onToggle: () -> Unit) {
     TextButton(
         onClick = onToggle,
-        modifier = Modifier.size(48.dp)
+        modifier = Modifier
+            .size(48.dp)
+            .semantics {
+                contentDescription =
+                    tr(if (visible) "پنهان‌کردن رمز" else "نمایش رمز")
+            }
     ) {
         Canvas(modifier = Modifier.size(24.dp)) {
             val stroke = 1.8.dp.toPx()
@@ -326,6 +334,9 @@ private fun AppContent(store: SecureStore) {
     var lastRefresh by remember { mutableStateOf("") }
     var lastRefreshDashboardOnly by remember { mutableStateOf(false) }
     var notice by remember { mutableStateOf<String?>(null) }
+    // Bumped after every Wi-Fi save so the QR card remounts and
+    // re-reads SSID/key instead of showing the pre-save QR.
+    var wifiQrRefresh by remember { mutableIntStateOf(0) }
     // Bumped on every fetch/login/logout so a stale in-flight fetch can
     // never overwrite fresher results or resurrect a logged-out session.
     var fetchGeneration by remember { mutableIntStateOf(0) }
@@ -352,6 +363,9 @@ private fun AppContent(store: SecureStore) {
         notice = null
         loading = false
         drawerOpen = false
+        tab = 0
+        subTab = 0
+        expandedGroup = 0
         if (!rememberPassword || forgetPassword) password = ""
         if (forgetPassword) {
             scope.launch { withContext(Dispatchers.IO) { store.clearPassword() } }
@@ -593,6 +607,9 @@ private fun AppContent(store: SecureStore) {
                                 else -> tr("حذف رمز ذخیره‌شده ناموفق بود.")
                             }
                             results.clear()
+                            tab = 0
+                            subTab = 0
+                            expandedGroup = 0
                             client = newClient
                             fetchAll(newClient)
                         } catch (e: CancellationException) {
@@ -807,7 +824,13 @@ private fun AppContent(store: SecureStore) {
                 2 to 4 -> TrafficCard(activeClient)
                 2 to 5 -> PlmnCard(activeClient)
                 2 to 6 -> NetworkSystemTab(activeClient, results, showReboot = false) {}
-                3 to 0 -> { WifiSettingsTab(activeClient); WifiQrCard(activeClient) }
+                3 to 0 -> {
+                    WifiSettingsTab(
+                        activeClient,
+                        onSaved = { wifiQrRefresh++ }
+                    )
+                    key(wifiQrRefresh) { WifiQrCard(activeClient) }
+                }
                 3 to 1 -> {
                     AuxSsidCard(activeClient, 2, 1, tr("SSID اضافی ۱ — ۲٫۴ گیگاهرتز"))
                     AuxSsidCard(activeClient, 2, 2, tr("SSID اضافی ۲ — ۲٫۴ گیگاهرتز"))

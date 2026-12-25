@@ -91,9 +91,21 @@ internal fun formPayloadOk(spec: FormSpec, json: JSONObject?): Boolean =
         // Every writable field must be present: a partial payload would
         // enable saving defaults over the fields the modem omitted.
         // Missing fields keep saving disabled; the retry button remains.
-        spec.fields.filter { it.type != FType.READONLY }
-            // JSON null counts as absent, not as a loaded value.
-            .all { ModemClient.present(json, it.key) }
+        // Values must also be scalar (string/number/bool): an object or
+        // array where a field belongs is a malformed/other-feature
+        // payload, and optString() would turn it into JSON text that a
+        // save would then write back over the real setting.
+        spec.fields.all { field ->
+            val present = ModemClient.present(json, field.key)
+            when {
+                field.type == FType.READONLY ->
+                    !present || isScalarFieldValue(json.opt(field.key))
+                else -> present && isScalarFieldValue(json.opt(field.key))
+            }
+        }
+
+private fun isScalarFieldValue(value: Any?): Boolean =
+    value is String || value is Number || value is Boolean
 
 @Composable
 internal fun GenericFormCard(client: ModemClient, spec: FormSpec) {
