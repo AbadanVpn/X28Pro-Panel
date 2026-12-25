@@ -1580,4 +1580,12 @@ internal val EN_EXTRA: Map<String, String> = mapOf(
 
     "هشدار: ذخیره‌ی این بخش ممکن است اینترنت یا وای‌فای را قطع و وصل کند. ادامه می‌دهی؟" to "Warning: saving this section may disconnect and reconnect the internet or Wi-Fi. Continue?",
 
+    "کلید مشترک (PSK) برای IPSec لازم است." to "A pre-shared key (PSK) is required for IPSec.",
+    "متن QR (حاوی رمز) مخفی است." to "QR text (contains the password) is hidden.",
+    "مخفی کردن متن QR" to "Hide QR text",
+    "نمایش متن QR" to "Show QR text",
+    "هشدار: ذخیره‌ی APN چندگانه ممکن است اینترنت را قطع و وصل کند. ادامه می‌دهی؟" to "Warning: saving Multiple APN may disconnect and reconnect the internet. Continue?",
+    "هشدار: تغییر MTU و نوع IP و NAT ممکن است اینترنت را قطع و وصل کند. ادامه می‌دهی؟" to "Warning: changing MTU, IP type and NAT may disconnect and reconnect the internet. Continue?",
+    "هشدار: قفل PCI اشتباه می‌تواند اینترنت را کامل قطع کند و مودم دوباره وصل می‌شود. مطمئنی؟" to "Warning: a wrong PCI lock can cut the internet completely and the modem will reconnect. Are you sure?",
+
 )

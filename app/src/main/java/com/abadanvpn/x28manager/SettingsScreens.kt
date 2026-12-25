@@ -881,7 +881,7 @@ internal fun ApnTab(client: ModemClient) {
     if (confirmSaveSettings) {
         ConfirmDialog(
             title = tr("ذخیره‌ی تنظیمات APN؟"),
-            text = tr("MTU و نوع IP و NAT روی مودم اعمال می‌شود."),
+            text = tr("هشدار: تغییر MTU و نوع IP و NAT ممکن است اینترنت را قطع و وصل کند. ادامه می‌دهی؟"),
             onDismiss = { confirmSaveSettings = false },
             onConfirm = {
                 confirmSaveSettings = false

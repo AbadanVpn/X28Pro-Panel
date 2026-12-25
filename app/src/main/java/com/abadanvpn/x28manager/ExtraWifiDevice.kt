@@ -2286,7 +2286,14 @@ internal fun WifiQrCard(client: ModemClient, cmd: Int) {
             if (payload.startsWith("WIFI:")) {
                 QrImage(payload)
                 Spacer(Modifier.height(6.dp))
-                Text(payload, fontSize = 14.sp)
+                var showQrText by remember(payload) { mutableStateOf(false) }
+                Text(
+                    if (showQrText) payload else tr("متن QR (حاوی رمز) مخفی است."),
+                    fontSize = 14.sp, color = Muted
+                )
+                TextButton(onClick = { showQrText = !showQrText }) {
+                    Text(tr(if (showQrText) "مخفی کردن متن QR" else "نمایش متن QR"))
+                }
                 val ctx = LocalContext.current
                 OutlinedButton(onClick = {
                     // QR payload contains the Wi-Fi password: mark the
@@ -2995,6 +3002,7 @@ internal fun Tr069Card(client: ModemClient) {
         FormSpec(
             title = "مدیریت از راه دور TR-069",
             cmd = 212,
+            omitWhenSwitchOff = "enabled",
             fields = listOf(
                 sw("enabled", "TR-069 فعال باشد"),
                 tx("url", "آدرس سرور ACS"),
@@ -3055,6 +3063,7 @@ internal fun Tr369Card(client: ModemClient) {
         FormSpec(
             title = "مدیریت از راه دور TR-369",
             cmd = 482,
+            omitWhenSwitchOff = "enabled",
             fields = listOf(
                 sw("enabled", "TR-369 فعال باشد"),
                 ch(
@@ -3202,6 +3211,7 @@ internal fun SnmpCard(client: ModemClient) {
         FormSpec(
             title = "SNMP",
             cmd = 344,
+            omitWhenSwitchOff = "enable",
             fields = listOf(
                 sw("enable", "SNMP فعال باشد"),
                 nm("port", "پورت"),
@@ -5763,6 +5773,7 @@ internal fun MultiApnCard(client: ModemClient) {
     DynamicIndexedCard(
         client = client, cmd = 130, title = "APN چندگانه (Multiple APN)",
         note = tr("APNهای اضافی پنل؛ پروفایل فعال با آن‌ها اشتباه نشود."),
+        confirmText = tr("هشدار: ذخیره‌ی APN چندگانه ممکن است اینترنت را قطع و وصل کند. ادامه می‌دهی؟"),
         indexBase = 1, allowAddRemove = false, maxCount = 15,
         getExtra = JSONObject().put("methods", "GET"), counterKey = "multiApnNum",
         detectCount = { normInt(it?.optString("multiApnNum")) ?: -1 },
@@ -5935,6 +5946,7 @@ internal fun IpsecCard(client: ModemClient) {
                 val mtu = normInt(v["mtu"])
                 when {
                     v["ruleName"].orEmpty().isBlank() -> tr("نام قانون IPSec لازم است.")
+                    v["preshare"].orEmpty().isBlank() -> tr("کلید مشترک (PSK) برای IPSec لازم است.")
                     mtu == null || mtu !in 1..1500 -> tr("MTU باید بین ۱ تا ۱۵۰۰ باشد.")
                     !Validators.isValidIpv4(norm(v["peerIp"])) ->
                         tr("IP طرف مقابل IPSec درست نیست.")

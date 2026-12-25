@@ -312,6 +312,11 @@ private fun InternetFormCard(
                             }
                         }
                         spec.fields.forEach { field ->
+                            val omitKey = spec.omitWhenSwitchOff
+                            if (omitKey != null &&
+                                snapshot[omitKey] !in listOf("1", "true") &&
+                                field.key != omitKey
+                            ) return@forEach
                             if (field.type != FType.READONLY) {
                                 val raw = snapshot[field.key].orEmpty()
                                 put(

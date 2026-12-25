@@ -662,7 +662,7 @@ internal fun PciLockCard(client: ModemClient) {
     if (confirmSave) {
         ConfirmDialog(
             title = tr("اعمال قفل PCI؟"),
-            text = tr("مودم دوباره به شبکه وصل می‌شود."),
+            text = tr("هشدار: قفل PCI اشتباه می‌تواند اینترنت را کامل قطع کند و مودم دوباره وصل می‌شود. مطمئنی؟"),
             onDismiss = { confirmSave = false },
             onConfirm = {
                 confirmSave = false

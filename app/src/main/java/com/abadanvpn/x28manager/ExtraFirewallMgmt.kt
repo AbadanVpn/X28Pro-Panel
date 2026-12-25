@@ -317,6 +317,10 @@ private fun fwDefaultPayload(
     }
     spec.fields.forEach { field ->
         if (field.type == FType.READONLY) return@forEach
+        val omitKey = spec.omitWhenSwitchOff
+        if (omitKey != null && values[omitKey] !in listOf("1", "true") &&
+            field.key != omitKey
+        ) return@forEach
         val raw = values[field.key].orEmpty()
         when {
             field.key in numericKeys -> {
