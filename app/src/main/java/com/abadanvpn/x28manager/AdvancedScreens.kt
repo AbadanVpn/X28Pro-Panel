@@ -982,15 +982,18 @@ internal fun PortForwardCard(client: ModemClient) {
                             JSONObject().put("success", true).put("datas", datas)
                         )
                     }
-                    // cmd 20 only after a successful save.
-                    val apply = if (save.ok) {
+                    // Panel judges both saves by success==1, not by
+                    // any ok-looking answer; cmd 20 only after that.
+                    val saveOk = ModemClient.successOneSuccess(save)
+                    val apply = if (saveOk) {
                         withContext(Dispatchers.IO) {
                             client.postCmd(20, tr("اعمال فیلتر"), JSONObject())
                         }
                     } else {
                         null
                     }
-                    val ok = save.ok && apply?.ok == true
+                    val ok = saveOk && apply != null &&
+                        ModemClient.successOneSuccess(apply)
                     if (ok) {
                         // busy held through the reload; the success
                         // status is set after it (a failed reload
@@ -1001,7 +1004,7 @@ internal fun PortForwardCard(client: ModemClient) {
                             statusError = false
                         }
                     } else {
-                        status = if (!save.ok) {
+                        status = if (!saveOk) {
                             save.error ?: tr("اعمال ناموفق بود")
                         } else {
                             apply?.error ?: tr("اعمال فیلتر ناموفق بود")
@@ -1073,7 +1076,7 @@ private fun PortRuleEditDialog(
                 )
                 error?.let {
                     Spacer(Modifier.height(8.dp))
-                    Text(it, color = Color(0xFFFCA5A5), fontSize = 13.sp)
+                    Text(trStatus(it), color = Color(0xFFFCA5A5), fontSize = 13.sp)
                 }
             }
         },

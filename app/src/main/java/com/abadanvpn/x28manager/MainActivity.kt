@@ -767,7 +767,7 @@ private fun AppContent(store: SecureStore) {
         tr("دفترچه تلفن") to listOf(tr("دفترچه تلفن")),
         tr("فایروال") to listOf(tr("کلید فایروال"), "DMZ", tr("فوروارد پورت"), tr("قانون‌های فیلتر"), tr("فیلتر URL"), tr("اتصال IP و مک"), "DDOS", tr("محدودیت سرعت"), tr("شتاب‌دهنده‌ی بازی"), "UPNP", tr("وب از راه دور"), tr("کنترل دسترسی")),
         tr("والدین") to listOf(tr("کنترل والدین")),
-        tr("مدیریت") to listOf(tr("تنظیمات سیستم"), tr("زمان‌بندی"), tr("لاگ سیستم"), tr("خروجی لاگ"), tr("اطلاعات لاگ"), tr("به‌روزرسانی سیستم"), "FOTA", tr("به‌روزرسانی خودکار"), tr("دستور AT"), tr("تشخیص"), tr("خودآزمایی دستگاه"), tr("ری‌استارت"))
+        tr("مدیریت") to listOf(tr("تنظیمات سیستم"), tr("زمان‌بندی"), tr("لاگ سیستم"), tr("خروجی لاگ"), tr("اطلاعات لاگ"), tr("به‌روزرسانی سیستم"), "FOTA", tr("به‌روزرسانی خودکار سیستم"), tr("دستور AT"), tr("تشخیص"), tr("خودآزمایی دستگاه"), tr("ری‌استارت"))
     )
     Box(modifier = Modifier.fillMaxSize()) {
     Column(modifier = Modifier.fillMaxSize()) {
@@ -885,11 +885,11 @@ private fun AppContent(store: SecureStore) {
         ) {
             when (tab to subTab) {
                 0 to 0 -> { DashboardTab(results); StatusExtrasCard(activeClient, results) }
-                1 to 0 -> { InfoTab(results); NeighborCard(activeClient) }
+                1 to 0 -> { InfoTab(results, listOf(133, 205)); NeighborCard(activeClient) }
                 1 to 1 -> DevicesTab(results, 223)
                 1 to 2 -> DevicesTab(results, 224)
                 1 to 3 -> DevicesTab(results, 225)
-                1 to 4 -> InfoTab(results)
+                1 to 4 -> InfoTab(results, listOf(207, 43))
                 1 to 5 -> { CalibrationCard(activeClient); DiagnosticsTab(context, ip, activeClient.level, results) }
                 2 to 0 -> { NetworkModeCard(activeClient); NetworkExtrasCard(activeClient); PlmnCard(activeClient); NetworkSystemTab(activeClient, results, showReboot = false) {} }
                 2 to 1 -> { ApnTab(activeClient); MultiApnCard(activeClient) }
@@ -939,8 +939,8 @@ private fun AppContent(store: SecureStore) {
                 8 to 0 -> FirewallSwitchCard(activeClient)
                 8 to 1 -> DmzCard(activeClient)
                 8 to 2 -> PortForwardCard(activeClient)
-                8 to 3 -> FiltersTab(activeClient)
-                8 to 4 -> FiltersTab(activeClient)
+                8 to 3 -> FiltersTab(activeClient, urlOnly = false)
+                8 to 4 -> FiltersTab(activeClient, urlOnly = true)
                 8 to 5 -> IpMacBindingCard(activeClient)
                 8 to 6 -> DdosCard(activeClient)
                 8 to 7 -> SpeedLimitCard(activeClient)
@@ -957,9 +957,9 @@ private fun AppContent(store: SecureStore) {
                     SystemSwitchesCard(activeClient); SfpCard(activeClient)
                 }
                 10 to 1 -> { ScheduleRebootCard(activeClient); WifiScheduleCard(activeClient) }
-                10 to 2 -> LogsCard(activeClient)
-                10 to 3 -> LogsCard(activeClient)
-                10 to 4 -> LogsCard(activeClient)
+                10 to 2 -> LogsCard(activeClient, section = 0)
+                10 to 3 -> LogsCard(activeClient, section = 1)
+                10 to 4 -> LogsCard(activeClient, section = 2)
                 10 to 5 -> FirmwareNoteCard()
                 10 to 6 -> FotaCard(activeClient)
                 10 to 7 -> AutoUpgradeCard(activeClient)
@@ -1280,8 +1280,12 @@ internal fun DevicesTab(results: Map<Int, CmdResult>, focusCmd: Int? = null) {
 }
 
 @Composable
-private fun InfoTab(results: Map<Int, CmdResult>) {
-    listOf(207, 43, 205, 133).forEach { cmd ->
+private fun InfoTab(
+    results: Map<Int, CmdResult>,
+    cmds: List<Int> = listOf(207, 43, 205, 133)
+) {
+    // WAN subtab: 133 WAN + 205 network; Device subtab: 207 + 43.
+    cmds.forEach { cmd ->
         val result = results[cmd]
         SectionCard(result?.title ?: tr("اطلاعات")) {
             when {

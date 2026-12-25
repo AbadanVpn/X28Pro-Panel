@@ -458,8 +458,9 @@ private fun FwFormCard(
     if (confirm) {
         ConfirmDialog(
             title = tr("ذخیره‌ی %s؟").format(tr(spec.title)),
-            text = confirmTextFor?.invoke(values.toMap()) ?: confirmText
-                ?: tr("این تنظیمات روی مودم اعمال می‌شود."),
+            text = (confirmTextFor?.invoke(values.toMap()) ?: confirmText
+                ?: tr("این تنظیمات روی مودم اعمال می‌شود.")) +
+                if (spec.disconnectRisk) " " + tr("هشدار: ذخیره‌ی این بخش ممکن است اینترنت یا وای‌فای را قطع و وصل کند. ادامه می‌دهی؟") else "",
             onDismiss = { confirm = false },
             onConfirm = {
                 confirm = false
@@ -1907,10 +1908,34 @@ internal fun SystemSwitchesCard(client: ModemClient) {
                 json.fwHasValue("lights_out_end_min")
         },
         validator = { values ->
-            fwRangeError(values, "lights_out_start_hour", "ساعت شروع", 0..23)
+            // Turning the schedule off is never blocked by times.
+            if (values["lights_out_sw"] != "1") null
+            else fwRangeError(values, "lights_out_start_hour", "ساعت شروع", 0..23)
                 ?: fwRangeError(values, "lights_out_start_min", "دقیقه‌ی شروع", 0..59)
                 ?: fwRangeError(values, "lights_out_end_hour", "ساعت پایان", 0..23)
                 ?: fwRangeError(values, "lights_out_end_min", "دقیقه‌ی پایان", 0..59)
+        },
+        buildPayload = { values, loaded ->
+            // Panel always sends all fields; turning off preserves
+            // the loaded times instead of half-edited ones.
+            val on = values["lights_out_sw"] == "1"
+            val payload = JSONObject().put(
+                "lights_out_sw", if (on) "1" else "0"
+            )
+            listOf(
+                "lights_out_start_hour", "lights_out_start_min",
+                "lights_out_end_hour", "lights_out_end_min"
+            ).forEach { key ->
+                payload.put(
+                    key,
+                    if (on) {
+                        Validators.normalizeDigits(values[key].orEmpty()).trim()
+                    } else {
+                        loaded?.optString(key).orEmpty()
+                    }
+                )
+            }
+            payload
         }
     )
     FwFormCard(
@@ -2071,6 +2096,9 @@ internal fun TimeCard(client: ModemClient) {
     var sysTime by remember("timeSetting") { mutableStateOf("") }
     var ntpOn by remember("timeSetting") { mutableStateOf(true) }
     val servers = remember("timeSetting") { mutableStateListOf("", "", "", "") }
+    val loadedServers = remember("timeSetting") {
+        mutableStateListOf("", "", "", "")
+    }
     var timezone by remember("timeSetting") { mutableStateOf("UTC-3:30") }
     var manualDateTime by remember("timeSetting") { mutableStateOf("") }
     var status by remember("timeSetting") { mutableStateOf<String?>(null) }
@@ -2103,6 +2131,7 @@ internal fun TimeCard(client: ModemClient) {
                 servers[1] = json.optString("timeServer2")
                 servers[2] = json.optString("timeServer3")
                 servers[3] = json.optString("timeServer4")
+                for (i in 0..3) loadedServers[i] = servers[i]
                 val tz = json.optString("timezone")
                 // Panel treats an empty timezone as UTC-8.
                 timezone = tz.ifEmpty { "UTC-8" }
@@ -2265,10 +2294,32 @@ internal fun TimeCard(client: ModemClient) {
                             Validators.normalizeDigits(timezone).trim().uppercase()
                         )
                         .put("ntpSwitch", if (ntpOn) "1" else "0")
-                        .put("timeServer", ntpServerValue(servers[0]))
-                        .put("timeServer2", ntpServerValue(servers[1]))
-                        .put("timeServer3", ntpServerValue(servers[2]))
-                        .put("timeServer4", ntpServerValue(servers[3]))
+                        // Panel always sends servers; turning NTP off
+                        // preserves loaded ones, not half-edited ones.
+                        .put(
+                            "timeServer",
+                            ntpServerValue(
+                                if (ntpOn) servers[0] else loadedServers[0]
+                            )
+                        )
+                        .put(
+                            "timeServer2",
+                            ntpServerValue(
+                                if (ntpOn) servers[1] else loadedServers[1]
+                            )
+                        )
+                        .put(
+                            "timeServer3",
+                            ntpServerValue(
+                                if (ntpOn) servers[2] else loadedServers[2]
+                            )
+                        )
+                        .put(
+                            "timeServer4",
+                            ntpServerValue(
+                                if (ntpOn) servers[3] else loadedServers[3]
+                            )
+                        )
                     if (transformed != null) payload.put("datetime", transformed)
                     val result = withContext(Dispatchers.IO) {
                         client.postCmd(11, tr("تنظیم ساعت مودم"), payload)
@@ -2426,18 +2477,19 @@ internal fun ScheduleRebootCard(client: ModemClient) {
 }
 
 @Composable
-internal fun LogsCard(client: ModemClient) {
+internal fun LogsCard(client: ModemClient, section: Int = 0) {
+    // section: 0 system log, 1 export (web-panel note only), 2 log info/settings
     val scope = rememberCoroutineScope()
-    var logText by remember("logs") { mutableStateOf<String?>(null) }
-    var status by remember("logs") { mutableStateOf<String?>(null) }
-    var statusError by remember("logs") { mutableStateOf(false) }
-    var busy by remember("logs") { mutableStateOf(false) }
-    var confirmClear by remember("logs") { mutableStateOf(false) }
-    var confirmSaveSettings by remember("logs") { mutableStateOf(false) }
-    var grade by remember("logs") { mutableStateOf("0") }
-    var sizeKb by remember("logs") { mutableStateOf("") }
-    var gradeLoaded by remember("logs") { mutableStateOf(false) }
-    var gradeLoadedOk by remember("logs") { mutableStateOf(false) }
+    var logText by remember("logs", section) { mutableStateOf<String?>(null) }
+    var status by remember("logs", section) { mutableStateOf<String?>(null) }
+    var statusError by remember("logs", section) { mutableStateOf(false) }
+    var busy by remember("logs", section) { mutableStateOf(false) }
+    var confirmClear by remember("logs", section) { mutableStateOf(false) }
+    var confirmSaveSettings by remember("logs", section) { mutableStateOf(false) }
+    var grade by remember("logs", section) { mutableStateOf("0") }
+    var sizeKb by remember("logs", section) { mutableStateOf("") }
+    var gradeLoaded by remember("logs", section) { mutableStateOf(false) }
+    var gradeLoadedOk by remember("logs", section) { mutableStateOf(false) }
 
     suspend fun loadGrade(keepStatus: Boolean = false) {
         busy = true
@@ -2473,11 +2525,26 @@ internal fun LogsCard(client: ModemClient) {
         }
     }
 
-    LaunchedEffect("logs") { loadGrade() }
+    LaunchedEffect("logs", section) { if (section == 2) loadGrade() }
 
-    SectionCard(tr("لاگ سیستم")) {
+    SectionCard(
+        tr(
+            when (section) {
+                1 -> "خروجی لاگ"
+                2 -> "اطلاعات لاگ"
+                else -> "لاگ سیستم"
+            }
+        )
+    ) {
         StatusLine(status, statusError)
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (section == 1) {
+            // Export is web-panel only; no in-app action here.
+            Text(
+                tr("خروجی گرفتن از فایل لاگ (Export Log) از پنل وب انجام می‌شود؛ فایل آنجا دانلود می‌شود."),
+                color = Muted, fontSize = 13.sp
+            )
+        }
+        if (section == 0) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
                 onClick = {
                     busy = true
@@ -2506,14 +2573,21 @@ internal fun LogsCard(client: ModemClient) {
                 Text(tr("پاک کردن لاگ"))
             }
         }
-        if (logText != null) {
+        if (section == 0 && logText != null) {
             Spacer(Modifier.height(8.dp))
             Text(logText.orEmpty().take(4000), fontSize = 12.sp, color = Muted)
         }
-        Spacer(Modifier.height(10.dp))
-        if (!gradeLoaded) {
+        if (section == 0) {
+            Spacer(Modifier.height(8.dp))
+            Text(
+                tr("لاگ سیستم را اینجا ببین یا پاک کن؛ خروجی فایل و تنظیمات سطح و حجم در زیرتب‌های جدا هستند."),
+                color = Muted, fontSize = 13.sp
+            )
+        }
+        if (section == 2) Spacer(Modifier.height(10.dp))
+        if (section == 2 && !gradeLoaded) {
             Text(tr("در حال خواندن تنظیمات لاگ…"), color = Muted)
-        } else {
+        } else if (section == 2) {
             ExtraChoiceRow(
                 tr("سطح لاگ"),
                 grade,
@@ -2545,11 +2619,13 @@ internal fun LogsCard(client: ModemClient) {
             ) { Text(tr("خواندن دوباره")) }
             }
         }
-        Spacer(Modifier.height(8.dp))
-        Text(
-            tr("خروجی گرفتن از فایل لاگ (Export Log) از پنل وب انجام می‌شود؛ فایل آنجا دانلود می‌شود."),
-            color = Muted, fontSize = 13.sp
-        )
+        if (section == 2) {
+            Spacer(Modifier.height(8.dp))
+            Text(
+                tr("سطح و حجم لاگ اینجا تنظیم می‌شود؛ مشاهده و پاک‌کردن لاگ در زیرتب لاگ سیستم است."),
+                color = Muted, fontSize = 13.sp
+            )
+        }
     }
 
     if (confirmSaveSettings) {
@@ -2692,6 +2768,13 @@ internal fun FotaCard(client: ModemClient) {
                 payload.put("password", values["password"].orEmpty())
             }
             payload
+        },
+        confirmTextFor = { values ->
+            if (values["fotaSwitch"] == "1") {
+                tr("هشدار: به‌روزرسانی فریمور ممکن است آنلاک مودم را از بین ببرد؛ بدون اطمینان دست نزن. این تنظیمات را اپراتور تعیین می‌کند.")
+            } else {
+                tr("این تنظیمات روی مودم اعمال می‌شود.")
+            }
         }
     )
 }
@@ -2708,7 +2791,14 @@ internal fun AutoUpgradeCard(client: ModemClient) {
                 FField("tr069Enabld", tr("وضعیت TR-069"), FType.READONLY)
             )
         ),
-        loadedCheck = { it.fwHasValue("autoValue") }
+        loadedCheck = { it.fwHasValue("autoValue") },
+        confirmTextFor = { values ->
+            if (values["autoValue"] == "1") {
+                tr("هشدار: به‌روزرسانی خودکار ممکن است آنلاک مودم را از بین ببرد؛ خاموش نگهش دار مگر با اطمینان کامل.")
+            } else {
+                tr("این تنظیمات روی مودم اعمال می‌شود.")
+            }
+        }
     )
     InfoCard(
         client = client,
@@ -2832,7 +2922,8 @@ private fun UpgradeNowCard(client: ModemClient) {
     if (confirm) {
         ConfirmDialog(
             title = tr("شروع به‌روزرسانی آنلاین؟"),
-            text = tr("مودم نسخه‌ی جدید را دانلود و نصب می‌کند و ری‌استارت می‌شود؛ وسط کار برق مودم را قطع نکن."),
+            text = tr("مودم نسخه‌ی جدید را دانلود و نصب می‌کند و ری‌استارت می‌شود؛ وسط کار برق مودم را قطع نکن.") +
+                " " + tr("هشدار: به‌روزرسانی فریمور ممکن است آنلاک مودم را از بین ببرد؛ بدون اطمینان دست نزن. این تنظیمات را اپراتور تعیین می‌کند."),
             onDismiss = { confirm = false },
             onConfirm = {
                 confirm = false
@@ -2969,6 +3060,7 @@ internal fun DiagnosisCard(client: ModemClient) {
     var tcpInterface by remember("diagnosis") { mutableStateOf("") }
     var captureOn by remember("diagnosis") { mutableStateOf(false) }
     var capturePort by remember("diagnosis") { mutableStateOf("") }
+    var loadedCapturePort by remember("diagnosis") { mutableStateOf("") }
     var captureLoaded by remember("diagnosis") { mutableStateOf(false) }
     var captureLoadedOk by remember("diagnosis") { mutableStateOf(false) }
     var status by remember("diagnosis") { mutableStateOf<String?>(null) }
@@ -2989,6 +3081,7 @@ internal fun DiagnosisCard(client: ModemClient) {
             if (captureLoadedOk) {
                 captureOn = result.json.fwSwitchOn("rpcapd_enable")
                 capturePort = result.json?.optString("rpcapd_port").orEmpty()
+                loadedCapturePort = capturePort
                 if (!keepStatus) {
                     status = null
                     statusError = false
@@ -3155,8 +3248,12 @@ internal fun DiagnosisCard(client: ModemClient) {
                                 .put("rpcapd_enable", if (captureOn) "1" else "0")
                                 .put(
                                     "rpcapd_port",
-                                    Validators.normalizeDigits(capturePort)
-                                        .trim()
+                                    // Panel always sends the port;
+                                    // turning off preserves loaded.
+                                    Validators.normalizeDigits(
+                                        if (captureOn) capturePort
+                                        else loadedCapturePort
+                                    ).trim()
                                 )
                         )
                     }

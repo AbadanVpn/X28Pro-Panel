@@ -1917,7 +1917,17 @@ internal fun WpsCard(client: ModemClient, subcmd: Int, title: String) {
     pendingAction?.let { action ->
         ConfirmDialog(
             title = tr("WPS"),
-            text = tr("این عملیات روی مودم انجام شود؟"),
+            text = when (action) {
+                "switch" -> if (wpsOn) {
+                    tr("هشدار: WPS روشن می‌شود و دستگاه‌های نزدیک می‌توانند بدون رمز وای‌فای وصل شوند؛ بعد از اتصال دستگاه، WPS را خاموش کن. مطمئنی؟")
+                } else {
+                    tr("WPS خاموش می‌شود.")
+                }
+                "pin", "pbc" ->
+                    tr("هشدار: در این بازه هر دستگاه نزدیکی که WPS را فعال کند ممکن است به شبکه وصل شود؛ فقط دستگاه خودت را وصل کن. مطمئنی؟")
+                else ->
+                    tr("هشدار: PIN تصادفی مودم نمایش داده می‌شود؛ آن را به کسی نده و بعد از اتصال WPS را خاموش کن. مطمئنی؟")
+            },
             onDismiss = { pendingAction = null },
             onConfirm = {
                 pendingAction = null
@@ -1945,7 +1955,11 @@ internal fun WpsCard(client: ModemClient, subcmd: Int, title: String) {
 @Composable
 internal fun WifiMacListCard(client: ModemClient, subcmd: String, title: String) {
     val scope = rememberCoroutineScope()
-    val entries = remember(title) { mutableStateListOf<Pair<String, String>>() }
+    // Triple(mac, remark, raw entry) so unknown fields survive.
+    val entries = remember(title) {
+        mutableStateListOf<Triple<String, String, JSONObject?>>()
+    }
+    var loadedDatas by remember(title) { mutableStateOf<JSONObject?>(null) }
     var loaded by remember(title) { mutableStateOf(false) }
     var loadedOk by remember(title) { mutableStateOf(false) }
     var mode by remember(title) { mutableStateOf("close") }
@@ -1974,6 +1988,7 @@ internal fun WifiMacListCard(client: ModemClient, subcmd: String, title: String)
             !ModemClient.hasErrorIndicators(result.json)
         if (loadedOk) {
             val datas = result.json?.optJSONObject("datas")
+            loadedDatas = datas?.let { JSONObject(it.toString()) }
             mode = datas?.optString("macfilter").orEmpty()
                 .ifEmpty { "close" }
             if (mode !in listOf("close", "allow", "deny")) mode = "close"
@@ -1989,7 +2004,7 @@ internal fun WifiMacListCard(client: ModemClient, subcmd: String, title: String)
                     val remark = if (ModemClient.present(item, "remarks")) {
                         item.optString("remarks")
                     } else ""
-                    entries.add(mac to remark)
+                    entries.add(Triple(mac, remark, JSONObject(item.toString())))
                 }
             }
             if (statusError) {
@@ -2036,7 +2051,7 @@ internal fun WifiMacListCard(client: ModemClient, subcmd: String, title: String)
             }
         }
         Spacer(Modifier.height(6.dp))
-        val invalidEntries = entries.any { (mac, remark) ->
+        val invalidEntries = entries.any { (mac, remark, _) ->
             isMulticastOrBroadcastMac(mac) || remark.length > 50
         } || entries.map { it.first.uppercase() }.distinct().size != entries.size
         if (invalidEntries) {
@@ -2047,7 +2062,7 @@ internal fun WifiMacListCard(client: ModemClient, subcmd: String, title: String)
             Spacer(Modifier.height(6.dp))
         }
         if (entries.isEmpty()) Text(tr("مک‌آدرسی ثبت نشده است."), color = Muted)
-        entries.forEachIndexed { index, (mac, remark) ->
+        entries.forEachIndexed { index, (mac, remark, _) ->
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     if (remark.isEmpty()) mac else "$mac • $remark",
@@ -2096,7 +2111,7 @@ internal fun WifiMacListCard(client: ModemClient, subcmd: String, title: String)
                         status = problem
                         statusError = true
                     } else {
-                        entries.add(mac to newRemark.trim())
+                        entries.add(Triple(mac, newRemark.trim(), null))
                         newMac = ""
                         newRemark = ""
                     }
@@ -2154,11 +2169,17 @@ internal fun WifiMacListCard(client: ModemClient, subcmd: String, title: String)
                         return@launch
                     }
                     val maclist = JSONArray()
-                    entries.forEach { (mac, remark) ->
+                    entries.forEach { (mac, remark, raw) ->
                         maclist.put(
-                            JSONObject()
-                                .put("mac", Validators.normalizeMac(norm(mac)))
-                                .put("remarks", remark.trim())
+                            Validators.mergedJson(
+                                raw,
+                                JSONObject()
+                                    .put(
+                                        "mac",
+                                        Validators.normalizeMac(norm(mac))
+                                    )
+                                    .put("remarks", remark.trim())
+                            )
                         )
                     }
                     val payload = JSONObject()
@@ -2166,7 +2187,11 @@ internal fun WifiMacListCard(client: ModemClient, subcmd: String, title: String)
                         .put("success", true)
                         .put(
                             "datas",
-                            JSONObject().put("macfilter", mode).put("maclist", maclist)
+                            Validators.mergedJson(
+                                loadedDatas,
+                                JSONObject().put("macfilter", mode)
+                                    .put("maclist", maclist)
+                            )
                         )
                     val result = withContext(Dispatchers.IO) {
                         client.postCmd(278, title, payload)
@@ -3041,7 +3066,8 @@ internal fun Tr069Card(client: ModemClient) {
                 } else null
             }
             val on = values["enabled"] == "1"
-            wifiRangeError(values, "noticeInterval", "فاصله‌ی اطلاع‌رسانی", 30..604800, on && values["noticeEnabled"] == "1")
+            if (!on) null
+            else wifiRangeError(values, "noticeInterval", "فاصله‌ی اطلاع‌رسانی", 30..604800, on && values["noticeEnabled"] == "1")
                 ?: wifiRangeError(values, "connectionRequestPort", "پورت درخواست اتصال", 1025..65535, false)
                 ?: if (on && !values["url"].orEmpty().trim()
                         .matches(Regex("https?://[^\\s]+"))
@@ -3101,7 +3127,8 @@ internal fun Tr369Card(client: ModemClient) {
         confirmText = tr("هشدار جدی: TR-369 به سرور USP دسترسی مدیریتی از راه دور به مودم می‌دهد؛ فقط سرور رسمی اپراتور را وارد کن."),
         validator = { values ->
             val on = values["enabled"] == "1"
-            wifiRangeError(values, "port", "پورت", 1025..65535, on)
+            if (!on) null
+            else wifiRangeError(values, "port", "پورت", 1025..65535, on)
                 ?: if (on && (values["url"].orEmpty().trim().isEmpty() ||
                         values["url"].orEmpty().trim().any { it.isWhitespace() } ||
                         values["endPointID"].orEmpty().isBlank() ||
@@ -3243,6 +3270,8 @@ internal fun SnmpCard(client: ModemClient) {
             val auth = values["authType"].orEmpty().ifEmpty { "None" }
             val priv = values["privType"].orEmpty().ifEmpty { "None" }
             when {
+                // Turning SNMP off is never blocked by dependents.
+                !on -> null
                 priv != "None" && auth == "None" ->
                     tr("رمزنگاری SNMP بدون احراز هویت ممکن نیست.")
                 on && (values["readCommunity"].orEmpty().length < 5 ||
@@ -3416,7 +3445,8 @@ internal fun IpPassthroughCard(client: ModemClient) {
                 values["ipPassSwitch"] == "1" && values["mode"] != "1" &&
                     isMulticastOrBroadcastMac(values["mac"]) ->
                     tr("در حالت استاندارد مک‌آدرس درست و غیر چندپخشی لازم است.")
-                values["mode"].orEmpty().ifEmpty { "0" } !in listOf("0", "1") ->
+                values["ipPassSwitch"] == "1" &&
+                    values["mode"].orEmpty().ifEmpty { "0" } !in listOf("0", "1") ->
                     tr("حالت IP Passthrough معتبر نیست.")
                 else -> null
             }
@@ -3432,9 +3462,15 @@ internal fun IpPassthroughCard(client: ModemClient) {
                 }
                 )
         },
-        buildPayload = { values, _ ->
+        buildPayload = { values, loaded ->
             val on = values["ipPassSwitch"] == "1"
-            val mode = values["mode"].orEmpty().ifEmpty { "0" }
+            // Turning off preserves the loaded mode, never a
+            // half-edited/invalid dependent value.
+            val mode = if (on) {
+                values["mode"].orEmpty().ifEmpty { "0" }
+            } else {
+                loaded?.optString("mode").orEmpty().ifEmpty { "0" }
+            }
             val payload = JSONObject()
                 .put("ipPassSwitch", if (on) "1" else "0")
                 .put("mode", mode)
@@ -3469,9 +3505,11 @@ internal fun IpPassthroughCard(client: ModemClient) {
         validatorFor = { values, count, _ ->
             if ((1..count).any { i ->
                     val mode = values["mode$i"].orEmpty().ifEmpty { "0" }
-                    mode !in listOf("0", "1") ||
-                        (values["ipPassFlag$i"] == "1" && mode == "0" &&
-                            isMulticastOrBroadcastMac(values["ipPassMac$i"]))
+                    // Disabled paths never block turning them off.
+                    values["ipPassFlag$i"] == "1" &&
+                        (mode !in listOf("0", "1") ||
+                            (mode == "0" &&
+                                isMulticastOrBroadcastMac(values["ipPassMac$i"])))
                 }
             ) {
                 tr("در حالت استاندارد هر مسیر فعال مک‌آدرس درست و غیر چندپخشی لازم است.")
@@ -3488,17 +3526,26 @@ internal fun IpPassthroughCard(client: ModemClient) {
                 }
                 )
         },
-        buildPayloadFor = { values, count, _ ->
+        buildPayloadFor = { values, count, loaded ->
             val payload = JSONObject()
             for (i in 1..count) {
-                val mode = values["mode$i"].orEmpty().ifEmpty { "0" }
+                val pathOn = values["ipPassFlag$i"] == "1"
+                // Disabled paths preserve loaded mode/MAC.
+                val mode = if (pathOn) {
+                    values["mode$i"].orEmpty().ifEmpty { "0" }
+                } else {
+                    loaded?.optString("mode$i").orEmpty().ifEmpty { "0" }
+                }
                 payload.put("ipPassFlag$i", sw01(values["ipPassFlag$i"]))
                 payload.put("mode$i", mode)
                 payload.put(
                     "ipPassMac$i",
-                    if (mode == "0") {
-                        Validators.normalizeMac(norm(values["ipPassMac$i"]))
-                    } else ""
+                    when {
+                        !pathOn -> loaded?.optString("ipPassMac$i").orEmpty()
+                        mode == "0" ->
+                            Validators.normalizeMac(norm(values["ipPassMac$i"]))
+                        else -> ""
+                    }
                 )
             }
             payload
@@ -4854,8 +4901,12 @@ internal fun L2tpv3Card(client: ModemClient) {
                     }
                     val datas = JSONArray()
                     tunnels.forEachIndexed { index, tunnel ->
+                        // Merge edits into the raw tunnel object so
+                        // unknown modem fields survive the round-trip.
                         datas.put(
-                            JSONObject()
+                            Validators.mergedJson(
+                                tunnel,
+                                JSONObject()
                                 .put("localIP", norm(tunnel.optString("localIP")))
                                 .put("peerIP", norm(tunnel.optString("peerIP")))
                                 .put(
@@ -4880,6 +4931,7 @@ internal fun L2tpv3Card(client: ModemClient) {
                                     tunnel.optString("state").ifEmpty { "0" }
                                 )
                                 .put("number", index.toString())
+                            )
                         )
                     }
                     val result = withContext(Dispatchers.IO) {
@@ -5676,7 +5728,13 @@ internal fun WanLinkDetectCard(client: ModemClient) {
             }
         },
         validator = { values ->
-            wifiRangeError(values, "wanLinkDetectCheckTime", "فاصله‌ی بررسی", 1..1800, false)
+            // Turning detect off is never blocked by dependents
+            // (wan_mode 5/7 forces it on in the panel, so then the
+            // dependents still validate).
+            if (values["wanLinkDetectSwitch"] != "1" &&
+                values["wan_mode"] !in listOf("5", "7")
+            ) null
+            else wifiRangeError(values, "wanLinkDetectCheckTime", "فاصله‌ی بررسی", 1..1800, false)
                 ?: wifiRangeError(values, "reboot_wait_time", "انتظار پیش از ری‌استارت", 3..30, false)
                 ?: if (values["LinkDetectAction"] == "1" &&
                     60 * (normInt(values["reboot_wait_time"]) ?: 0) <
@@ -5710,15 +5768,23 @@ internal fun WanLinkDetectCard(client: ModemClient) {
         buildPayload = { values, json ->
             // Panel sends the switch (and the two timers) as numbers.
             val forcedOn = values["wan_mode"] in listOf("5", "7")
+            val detectOn = forcedOn || values["wanLinkDetectSwitch"] == "1"
+            // Turning off preserves loaded dependents instead of
+            // sending half-edited invalid values.
+            fun eff(key: String): String = if (detectOn) {
+                values[key].orEmpty()
+            } else {
+                json?.optString(key).orEmpty()
+            }
             val payload = JSONObject()
                 .put(
                     "wanLinkDetectSwitch",
                     if (forcedOn || values["wanLinkDetectSwitch"] == "1") 1 else 0
                 )
-            normInt(values["wanLinkDetectCheckTime"])?.let {
+            normInt(eff("wanLinkDetectCheckTime"))?.let {
                 payload.put("wanLinkDetectCheckTime", it)
             }
-            normInt(values["reboot_wait_time"])?.let {
+            normInt(eff("reboot_wait_time"))?.let {
                 payload.put("reboot_wait_time", it)
             }
             // Omit fields the panel did not send (unless filled here)
@@ -5729,13 +5795,13 @@ internal fun WanLinkDetectCard(client: ModemClient) {
                 "dnsv4_server1", "dnsv4_server2", "dnsv4_server3",
                 "dnsv6_server1", "dnsv6_server2", "dnsv6_server3"
             ).forEach {
-                if (json?.has(it) == true || norm(values[it]).isNotEmpty()) {
-                    payload.put(it, norm(values[it]))
+                if (json?.has(it) == true || norm(eff(it)).isNotEmpty()) {
+                    payload.put(it, norm(eff(it)))
                 }
             }
             listOf("dnsv4_server_sw", "dnsv6_server_sw").forEach {
-                if (json?.has(it) == true || values[it] == "1") {
-                    payload.put(it, sw01(values[it]))
+                if (json?.has(it) == true || eff(it) == "1") {
+                    payload.put(it, sw01(eff(it)))
                 }
             }
             payload

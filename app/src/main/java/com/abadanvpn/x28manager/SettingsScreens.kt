@@ -387,7 +387,11 @@ private fun WifiBandCard(
     if (confirmSave) {
         ConfirmDialog(
             title = tr("اعمال تنظیمات وای‌فای؟"),
-            text = if (wifiSames || effectiveSames) {
+            text = (if (wifiOpen && authType == "0") {
+                tr("هشدار جدی: این شبکه بدون رمز است و هر کسی در نزدیکی می‌تواند به آن وصل شود. مطمئنی؟") + " "
+            } else {
+                ""
+            }) + if (wifiSames || effectiveSames) {
                 tr("حالت یکپارچه روشن است؛ روشن/خاموش و دیده‌شدن نام روی هر دو باند اعمال می‌شود و دستگاه‌های وصل ممکن است قطع شوند. ادامه می‌دهی؟")
             } else {
                 tr("با ذخیره، دستگاه‌های وصل به این باند ممکن است قطع شوند و باید با نام/رمز جدید دوباره وصل شوند. گوشی خودت هم اگر روی همین باند است قطع می‌شود.")
@@ -965,7 +969,7 @@ private fun ApnEditDialog(
                 }
                 error?.let {
                     Spacer(Modifier.height(8.dp))
-                    Text(it, color = Color(0xFFFCA5A5), fontSize = 13.sp)
+                    Text(trStatus(it), color = Color(0xFFFCA5A5), fontSize = 13.sp)
                 }
             }
         },

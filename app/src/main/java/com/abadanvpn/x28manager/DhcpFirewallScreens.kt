@@ -761,14 +761,19 @@ internal fun ReservationCard(client: ModemClient) {
                                 .put("datas", bindingDatas)
                         )
                     }
-                    val applyResult = if (bindingResult.ok) {
+                    // cmd 24 and cmd 20 are judged by success==1.
+                    val bindingOk =
+                        ModemClient.successOneSuccess(bindingResult)
+                    val applyResult = if (bindingOk) {
                         withContext(Dispatchers.IO) {
                             client.postCmd(20, tr("اعمال فیلتر"), JSONObject())
                         }
                     } else {
                         null
                     }
-                    val leaseResult = if (applyResult?.ok == true) {
+                    val applyOk = applyResult != null &&
+                        ModemClient.successOneSuccess(applyResult)
+                    val leaseResult = if (applyOk) {
                         withContext(Dispatchers.IO) {
                             client.postCmd(
                                 115, tr("رزرو IP"),
@@ -779,13 +784,13 @@ internal fun ReservationCard(client: ModemClient) {
                     } else {
                         null
                     }
-                    val ok = bindingResult.ok && applyResult?.ok == true &&
+                    val ok = bindingOk && applyOk &&
                         leaseResult?.ok == true
                     val stageError = when {
                         ok -> null
-                        !bindingResult.ok -> bindingResult.error
+                        !bindingOk -> bindingResult.error
                             ?: tr("اتصال IP و مک (مرحله‌ی اول) ناموفق بود؛ چیزی اعمال نشد")
-                        applyResult?.ok != true -> applyResult?.error
+                        !applyOk -> applyResult?.error
                             ?: tr("اتصال IP و مک ذخیره شد ولی اعمال فیلتر (مرحله‌ی دوم) ناموفق بود و رزرو IP فرستاده نشد؛ فهرست دوباره خوانده شد")
                         else -> leaseResult?.error
                             ?: tr("اتصال و فیلتر اعمال شد ولی ذخیره‌ی رزرو IP (مرحله‌ی سوم) ناموفق بود؛ فهرست دوباره خوانده شد")
@@ -796,7 +801,7 @@ internal fun ReservationCard(client: ModemClient) {
                         load()
                         status = tr("رزروها ذخیره شد؛ چند ثانیه طول می‌کشد تا مودم اعمال کند.")
                         statusError = false
-                    } else if (bindingResult.ok) {
+                    } else if (bindingOk) {
                         // Partial success: reload so the list shows the
                         // modem's real state, then keep the stage error.
                         load()
@@ -842,7 +847,7 @@ private fun ReservationEditDialog(
                 )
                 error?.let {
                     Spacer(Modifier.height(8.dp))
-                    Text(it, color = Color(0xFFFCA5A5), fontSize = 13.sp)
+                    Text(trStatus(it), color = Color(0xFFFCA5A5), fontSize = 13.sp)
                 }
             }
         },
@@ -967,7 +972,11 @@ internal fun FirewallSwitchCard(client: ModemClient) {
     if (confirmSave) {
         ConfirmDialog(
             title = tr("اعمال تنظیمات فایروال؟"),
-            text = tr("صفحه‌ی پنل بعد از این تغییر تازه‌سازی می‌شود و ممکن است ") +
+            text = (if (!fwSwitch) {
+                tr("هشدار جدی: فایروال مودم خاموش می‌شود و شبکه‌ی خانه بی‌حفاظ‌تر می‌شود؛ فقط اگر دلیل مشخصی داری خاموشش کن. مطمئنی؟") + " "
+            } else {
+                ""
+            }) + tr("صفحه‌ی پنل بعد از این تغییر تازه‌سازی می‌شود و ممکن است ") +
                 tr("لازم باشد دوباره وارد اپ شوی."),
             onDismiss = { confirmSave = false },
             onConfirm = {

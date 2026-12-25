@@ -279,6 +279,66 @@ class ModemClientTest {
     }
 
     @Test
+    fun numericErrorMessageWithoutDatasIsNotEmptyList() {
+        // {"message":"500"} with no datas is an error, never an
+        // empty rule list a save would write back.
+        assertEquals(null, ModemClient.datasList(json("""{"message":"500"}""")))
+        assertEquals(null, ModemClient.datasList(json("""{"message":500}""")))
+        assertEquals(
+            null,
+            ModemClient.datasList(json("""{"message":"101","datas":[]}"""))
+        )
+        assertEquals(
+            null,
+            ModemClient.datasList(json("""{"success":false}"""))
+        )
+        assertTrue(
+            ModemClient.hasErrorIndicators(json("""{"message":"500"}"""))
+        )
+        assertFalse(
+            ModemClient.successCheck(32, json("""{"message":"500"}"""), false)
+        )
+        // No error indicators: missing datas is still empty, and a
+        // message "0" load keeps working.
+        assertEquals(0, ModemClient.datasList(json("{}"))!!.length())
+        assertEquals(
+            0,
+            ModemClient.datasList(json("""{"message":"0"}"""))!!.length()
+        )
+        assertEquals(
+            null,
+            ModemClient.phonebookData(json("""{"message":"500"}"""))
+        )
+    }
+
+    @Test
+    fun ipsecAndMultiDhcpFlagOnlySuccess() {
+        // cmd 281 IPSec: flag=="1" only.
+        assertTrue(ModemClient.successCheck(281, json("""{"flag":"1"}"""), true))
+        assertFalse(ModemClient.successCheck(281, json("""{"flag":"0"}"""), true))
+        assertFalse(ModemClient.successCheck(281, json("{}"), true))
+        // cmd 289 Multiple DHCP: flag=="0" only.
+        assertTrue(ModemClient.successCheck(289, json("""{"flag":"0"}"""), true))
+        assertFalse(ModemClient.successCheck(289, json("""{"flag":"1"}"""), true))
+        assertFalse(ModemClient.successCheck(289, json("{}"), true))
+    }
+
+    @Test
+    fun autoRefreshAndSystemAutoUpgradeAreDistinctInEnglish() {
+        val wasEn = Lang.en
+        try {
+            Lang.en = true
+            assertEquals("Auto refresh", tr("به‌روزرسانی خودکار"))
+            assertEquals(
+                "System Auto Upgrade",
+                tr("به‌روزرسانی خودکار سیستم")
+            )
+        } finally {
+            Lang.en = wasEn
+        }
+    }
+
+    @Test
     fun datasListMalformedBlocks() {
         assertEquals(null, ModemClient.datasList(null))
         assertEquals(null, ModemClient.datasList(json("{\"datas\":\"x\"}")))

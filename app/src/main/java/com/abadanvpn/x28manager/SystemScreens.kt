@@ -452,15 +452,17 @@ internal fun GenericRulesCard(
                             JSONObject().put("success", true).put("datas", datas)
                         )
                     }
-                    // cmd 20 only after a successful save.
-                    val apply = if (save.ok) {
+                    // Panel judges both saves by success==1.
+                    val saveOk = ModemClient.successOneSuccess(save)
+                    val apply = if (saveOk) {
                         withContext(Dispatchers.IO) {
                             client.postCmd(20, tr("اعمال فیلتر"), JSONObject())
                         }
                     } else {
                         null
                     }
-                    val ok = save.ok && apply?.ok == true
+                    val ok = saveOk && apply != null &&
+                        ModemClient.successOneSuccess(apply)
                     if (ok) {
                         // busy held through the reload; the success
                         // status is set after it, unless the reload
@@ -471,7 +473,7 @@ internal fun GenericRulesCard(
                             statusError = false
                         }
                     } else {
-                        status = if (!save.ok) {
+                        status = if (!saveOk) {
                             save.error ?: tr("اعمال ناموفق بود")
                         } else {
                             apply?.error ?: tr("اعمال فیلتر ناموفق بود")
@@ -544,8 +546,9 @@ private fun GenericRuleEditDialog(
 }
 
 @Composable
-internal fun FiltersTab(client: ModemClient) {
-    GenericRulesCard(
+internal fun FiltersTab(client: ModemClient, urlOnly: Boolean = false) {
+    // Filter-rules subtab: IP/port + MAC; URL subtab: URL only.
+    if (!urlOnly) GenericRulesCard(
         client = client, cmd = 32, title = tr("فیلتر IP و پورت"),
         fields = listOf(
             RuleField("ip", tr("IP مبدأ یا بازه، مثل 192.168.70.50-192.168.70.60")),
@@ -587,7 +590,7 @@ internal fun FiltersTab(client: ModemClient) {
             }
         }
     )
-    GenericRulesCard(
+    if (urlOnly) GenericRulesCard(
         client = client, cmd = 26, title = tr("فیلتر سایت (URL)"),
         fields = listOf(
             RuleField("url", tr("دامنه، مثل example.com")),
@@ -604,7 +607,7 @@ internal fun FiltersTab(client: ModemClient) {
             else "دامنه معتبر نیست، مثل example.com"
         }
     )
-    GenericRulesCard(
+    if (!urlOnly) GenericRulesCard(
         client = client, cmd = 23, title = tr("فیلتر مک‌آدرس"),
         fields = listOf(
             RuleField("mac", tr("مک‌آدرس، مثل AA:BB:CC:DD:EE:FF")),

@@ -145,7 +145,9 @@ private fun InternetFormCard(
     normalizeSwitch: ((String, String) -> String)? = null,
     /** When set, saving with unchanged values is a no-op with this message. */
     noChangeMessage: String? = null,
-    confirmTextFor: ((Map<String, String>) -> String?)? = null
+    confirmTextFor: ((Map<String, String>) -> String?)? = null,
+    /** Payload builder that also sees the loaded GET (preserve-on-off). */
+    buildPayloadWithLoaded: ((Map<String, String>, JSONObject?) -> JSONObject)? = null
 ) {
     val scope = rememberCoroutineScope()
     val formKey = listOf(
@@ -154,6 +156,7 @@ private fun InternetFormCard(
     val values = remember(formKey) {
         androidx.compose.runtime.mutableStateMapOf<String, String>()
     }
+    var loadedJson by remember(formKey) { mutableStateOf<JSONObject?>(null) }
     var loaded by remember(formKey) { mutableStateOf(false) }
     var loadedOk by remember(formKey) { mutableStateOf(false) }
     var status by remember(formKey) { mutableStateOf<String?>(null) }
@@ -173,6 +176,7 @@ private fun InternetFormCard(
                 !ModemClient.hasErrorIndicators(json) &&
                 (loadedCheck?.invoke(json) ?: formPayloadOk(spec, json))
             if (loadedOk) {
+                loadedJson = json
                 spec.fields.forEach { field ->
                     var v = json?.optString(field.key).orEmpty()
                     if (v == "null") v = ""
@@ -288,8 +292,9 @@ private fun InternetFormCard(
     if (confirm) {
         ConfirmDialog(
             title = tr("ذخیره‌ی %s؟").format(tr(spec.title)),
-            text = confirmTextFor?.invoke(values.toMap()) ?: confirmText
-                ?: tr("این تنظیمات روی مودم اعمال می‌شود."),
+            text = (confirmTextFor?.invoke(values.toMap()) ?: confirmText
+                ?: tr("این تنظیمات روی مودم اعمال می‌شود.")) +
+                if (spec.disconnectRisk) " " + tr("هشدار: ذخیره‌ی این بخش ممکن است اینترنت یا وای‌فای را قطع و وصل کند. ادامه می‌دهی؟") else "",
             onDismiss = { confirm = false },
             onConfirm = {
                 confirm = false
@@ -302,7 +307,9 @@ private fun InternetFormCard(
                 }
                 busy = true
                 scope.launch {
-                    val payload = buildPayload?.invoke(snapshot) ?: JSONObject().apply {
+                    val payload = buildPayloadWithLoaded?.invoke(
+                        snapshot, loadedJson
+                    ) ?: buildPayload?.invoke(snapshot) ?: JSONObject().apply {
                         spec.postExtra?.let { extra ->
                             val keys = extra.keys()
                             while (keys.hasNext()) {
@@ -1338,7 +1345,8 @@ internal fun PlmnCard(client: ModemClient) {
     var busy by remember { mutableStateOf(false) }
     var confirmAction by remember { mutableStateOf<String?>(null) }
     var selected by remember { mutableStateOf<PlmnEntry?>(null) }
-    var plmnLocked by remember { mutableStateOf(false) }
+    // null = lock state unknown: scan/select stay disabled.
+    var plmnLocked by remember { mutableStateOf<Boolean?>(null) }
 
     fun parseList(json: JSONObject?) {
         entries.clear()
@@ -1377,8 +1385,12 @@ internal fun PlmnCard(client: ModemClient) {
             val lockResult = withContext(Dispatchers.IO) {
                 client.getCmd(219, tr("قفل PLMN"))
             }
-            if (lockResult.ok) {
-                plmnLocked = lockResult.json.str("lockPlmn") == "1"
+            plmnLocked = if (lockResult.ok &&
+                lockResult.json.str("lockPlmn") in listOf("0", "1")
+            ) {
+                lockResult.json.str("lockPlmn") == "1"
+            } else {
+                null
             }
             loaded = true
         } finally {
@@ -1427,7 +1439,7 @@ internal fun PlmnCard(client: ModemClient) {
                                 selected = entry
                                 confirmAction = "select"
                             },
-                            enabled = !busy && !plmnLocked
+                            enabled = !busy && plmnLocked == false
                         ) { Text(tr("انتخاب")) }
                     }
                 }
@@ -1435,7 +1447,7 @@ internal fun PlmnCard(client: ModemClient) {
         }
         Spacer(Modifier.height(8.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = { confirmAction = "scan" }, enabled = !busy && !plmnLocked) {
+            Button(onClick = { confirmAction = "scan" }, enabled = !busy && plmnLocked == false) {
                 Text(tr("اسکن اپراتورها"))
             }
             OutlinedButton(onClick = { scope.launch { load() } }, enabled = !busy) {
@@ -1450,9 +1462,14 @@ internal fun PlmnCard(client: ModemClient) {
             tr("روی این فریمور اسکن PLMN در پنل هم درست کار نمی‌کند؛ اگر لیست خالی ماند، مشکل از مودم است."),
             color = Muted, fontSize = 13.sp
         )
-        if (plmnLocked) {
+        if (plmnLocked == true) {
             Text(
                 tr("قفل PLMN روشن است؛ اسکن و انتخاب دستی غیرفعال‌اند."),
+                color = Color(0xFFFCA5A5), fontSize = 13.sp
+            )
+        } else if (plmnLocked == null && loaded) {
+            Text(
+                tr("وضعیت قفل PLMN مشخص نیست؛ اسکن و انتخاب دستی غیرفعال‌اند."),
                 color = Color(0xFFFCA5A5), fontSize = 13.sp
             )
         }
@@ -1475,7 +1492,9 @@ internal fun PlmnCard(client: ModemClient) {
                 .replace("،", ",")
                 .split(",").map { it.trim() }.filter { it.isNotEmpty() }
             when {
-                values["lockPlmn"] == "1" && items.isEmpty() ->
+                // Turning the lock off is never blocked by the list.
+                values["lockPlmn"] != "1" -> null
+                items.isEmpty() ->
                     tr("برای روشن کردن قفل PLMN دست‌کم یک PLMN لازم است.")
                 items.size > 64 -> tr("حداکثر ۶۴ PLMN می‌توان ثبت کرد.")
                 items.any { it.length !in 5..6 || !it.all { c -> c in '0'..'9' } } ->
@@ -1488,16 +1507,20 @@ internal fun PlmnCard(client: ModemClient) {
         loadedCheck = { json ->
             json.hasValue("lockPlmn") && json.hasField("lockPlmnList")
         },
-        buildPayload = { values ->
+        buildPayloadWithLoaded = { values, loaded ->
+            // Panel sends the list even when turning off, so preserve
+            // the loaded list instead of a half-edited invalid one.
+            val list = if (values["lockPlmn"] == "1") {
+                Validators.normalizeDigits(values["lockPlmnList"].orEmpty())
+                    .replace("،", ",")
+                    .split(",").map { it.trim() }
+                    .filter { it.isNotEmpty() }.joinToString(",")
+            } else {
+                loaded?.optString("lockPlmnList").orEmpty()
+            }
             JSONObject()
                 .put("lockPlmn", values["lockPlmn"].orEmpty().ifEmpty { "0" })
-                .put(
-                    "lockPlmnList",
-                    Validators.normalizeDigits(values["lockPlmnList"].orEmpty())
-                        .replace("،", ",")
-                        .split(",").map { it.trim() }
-                        .filter { it.isNotEmpty() }.joinToString(",")
-                )
+                .put("lockPlmnList", list)
         }
     )
 

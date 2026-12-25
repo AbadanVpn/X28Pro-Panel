@@ -469,8 +469,15 @@ class ModemClient(private val context: Context, ipInput: String) {
         }
     }
 
-    private fun expiredResult(cmd: Int, title: String, json: JSONObject?): CmdResult {
-        notifySessionExpired()
+    private fun expiredResult(
+        cmd: Int,
+        title: String,
+        json: JSONObject?,
+        notify: Boolean = true
+    ): CmdResult {
+        // actionCmd passes notify=false while postMutex is held and
+        // notifies after releasing it (UI may call logout()).
+        if (notify) notifySessionExpired()
         return CmdResult(
             cmd, title, ok = false, json = json,
             error = tr("نشست منقضی شده؛ دوباره وارد شو"),
@@ -488,28 +495,39 @@ class ModemClient(private val context: Context, ipInput: String) {
      * rotating token or another action, and a lost response is
      * reported as sent-but-unconfirmed instead of a plain failure.
      */
-    fun actionCmd(cmd: Int, title: String, extra: JSONObject? = null): CmdResult =
-        postMutex.withLock { getCmdImpl(cmd, title, extra, writeLike = true) }
+    fun actionCmd(cmd: Int, title: String, extra: JSONObject? = null): CmdResult {
+        val result = postMutex.withLock {
+            getCmdImpl(cmd, title, extra, writeLike = true, notifyExpired = false)
+        }
+        // Notify only after releasing postMutex, like postCmd.
+        if (result.sessionExpired) notifySessionExpired()
+        return result
+    }
 
     private fun getCmdImpl(
         cmd: Int,
         title: String,
         extra: JSONObject?,
-        writeLike: Boolean
+        writeLike: Boolean,
+        notifyExpired: Boolean = true
     ): CmdResult {
         // One consistent session snapshot for the whole request; with
         // no session there is nothing to send (an empty sessionId
         // would only earn a spurious NO_AUTH).
         val state = sessionState
-        if (state.sessionId.isEmpty()) return expiredResult(cmd, title, null)
+        if (state.sessionId.isEmpty()) {
+            return expiredResult(cmd, title, null, notifyExpired)
+        }
         // Calibration / ENDC / system-log reads answer plain text, not JSON.
-        if (cmd in RAW_TEXT_COMMANDS) return getRawCmd(cmd, title, extra, state)
+        if (cmd in RAW_TEXT_COMMANDS) {
+            return getRawCmd(cmd, title, extra, state, notifyExpired)
+        }
         return try {
             val payload = basePayload(cmd, "GET", state)
             mergeExtra(payload, extra)
             val result = rawPost(payload, "index.html", writeLike)
             if (isSessionExpired(result)) {
-                expiredResult(cmd, title, result)
+                expiredResult(cmd, title, result, notifyExpired)
             } else if (
                 // Write-like actions are judged by their own strict
                 // per-command criteria, never by the data-GET fallback
@@ -557,16 +575,19 @@ class ModemClient(private val context: Context, ipInput: String) {
         cmd: Int,
         title: String,
         extra: JSONObject?,
-        state: SessionState
+        state: SessionState,
+        notifyExpired: Boolean = true
     ): CmdResult {
-        if (state.sessionId.isEmpty()) return expiredResult(cmd, title, null)
+        if (state.sessionId.isEmpty()) {
+            return expiredResult(cmd, title, null, notifyExpired)
+        }
         return try {
             val payload = basePayload(cmd, "GET", state)
             mergeExtra(payload, extra)
             val (code, text) = rawRequest(payload, "index.html")
             when {
                 text == "NO_AUTH" || text == "LOGIN_TIMEOUT" ->
-                    expiredResult(cmd, title, null)
+                    expiredResult(cmd, title, null, notifyExpired)
                 code !in 200..299 -> CmdResult(
                     cmd, title, ok = false,
                     error = tr("مودم خطای HTTP %s داد").format(code)
@@ -580,7 +601,7 @@ class ModemClient(private val context: Context, ipInput: String) {
                     }
                     when {
                         json != null && isSessionExpired(json) ->
-                            expiredResult(cmd, title, json)
+                            expiredResult(cmd, title, json, notifyExpired)
                         json != null && !successCheck(
                             cmd, json, isPost = false, request = extra
                         ) ->
@@ -894,9 +915,9 @@ class ModemClient(private val context: Context, ipInput: String) {
         // succeed on flag=="1", others on flag=="0". Generic flag handling
         // would misjudge half of them, so unknown commands ignore `flag`
         // (e.g. cmd 270 AT, where flag carries the result text).
-        private val FLAG_ONE_SUCCESS = setOf(246, 260, 249, 250)
+        private val FLAG_ONE_SUCCESS = setOf(246, 260, 249, 250, 281)
         // 115 = IP-reservation lease save: panel judges it flag=="0".
-        private val FLAG_ZERO_SUCCESS = setOf(290, 251, 458, 363, 255, 115)
+        private val FLAG_ZERO_SUCCESS = setOf(290, 251, 458, 363, 255, 115, 289)
         // GET-shaped commands the panel still judges by message=="0".
         private val MESSAGE_ZERO_GET = setOf(288)
         // POST pages with no field check at all in the panel (any success
@@ -913,7 +934,11 @@ class ModemClient(private val context: Context, ipInput: String) {
          * (dropping it would delete it on the next save).
          */
         fun datasList(json: JSONObject?): JSONArray? {
-            if (json == null) return null
+            // Missing datas is an empty list ONLY with no error
+            // indicators: {"message":"500"} (numeric non-zero error
+            // code) or success:false etc. must block saving, never
+            // read as an empty list a save would write back.
+            if (json == null || hasErrorIndicators(json)) return null
             if (!json.has("datas") || json.isNull("datas")) return JSONArray()
             val datas = json.optJSONArray("datas") ?: return null
             val allObjects = (0 until datas.length()).all {
@@ -946,7 +971,7 @@ class ModemClient(private val context: Context, ipInput: String) {
          * malformed (non-array or non-object entry).
          */
         fun phonebookData(json: JSONObject?): JSONArray? {
-            if (json == null) return null
+            if (json == null || hasErrorIndicators(json)) return null
             if (!json.has("data") || json.isNull("data")) return JSONArray()
             val data = json.optJSONArray("data") ?: return null
             val allObjects = (0 until data.length()).all {
@@ -1000,7 +1025,12 @@ class ModemClient(private val context: Context, ipInput: String) {
                 return true
             }
             if (truthy(json.opt("saveFail")) == true) return true
-            return isErrorMessage(presentString(json, "message"))
+            val message = presentString(json, "message")
+            // Numeric non-zero message is an error code (101..113,
+            // 500, ...), never payload/success on a load gate.
+            val numeric = message?.toIntOrNull()
+            if (numeric != null && numeric != 0) return true
+            return isErrorMessage(message)
         }
 
         /**
@@ -1164,8 +1194,15 @@ class ModemClient(private val context: Context, ipInput: String) {
                 message !in setOf("", "0", "success")
             ) return false
             // On GETs a payload `message` (e.g. "LTE", a USSD reply) is
-            // data, but an error string is a failure, not data.
+            // data, but an error string is a failure, not data. A
+            // numeric non-zero message is an error code on GETs too:
+            // a rule-list load answering {"message":"500"} without
+            // datas must fail, not read as an empty list.
             if (!isPost && isErrorMessage(message)) return false
+            if (!isPost) {
+                val numeric = message?.toIntOrNull()
+                if (numeric != null && numeric != 0) return false
+            }
 
             // 228 SCCAN_PLMN has two POST operations with different
             // panel criteria (PANEL-API-MAP): scan (sccan_plmn:"1")
