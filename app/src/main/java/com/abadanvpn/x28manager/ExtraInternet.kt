@@ -937,6 +937,7 @@ internal fun SimSwitchCard(client: ModemClient) {
         FormSpec(
             title = tr("تعویض سیم‌کارت"),
             cmd = 246,
+            disconnectRisk = true,
             fields = listOf(
                 FField(
                     "current_card_type", tr("سیم فعال"), FType.CHOICE,
@@ -1333,6 +1334,7 @@ internal fun PlmnCard(client: ModemClient) {
     var busy by remember { mutableStateOf(false) }
     var confirmAction by remember { mutableStateOf<String?>(null) }
     var selected by remember { mutableStateOf<PlmnEntry?>(null) }
+    var plmnLocked by remember { mutableStateOf(false) }
 
     fun parseList(json: JSONObject?) {
         entries.clear()
@@ -1340,7 +1342,10 @@ internal fun PlmnCard(client: ModemClient) {
         raw.split("|").forEach { entry ->
             val parts = entry.split(",")
             if (parts.size >= 5 && parts[1].isNotBlank()) {
-                entries.add(PlmnEntry(parts[0], parts[1], parts[2], parts[3], parts[4]))
+                val e = PlmnEntry(parts[0], parts[1], parts[2], parts[3], parts[4])
+                if (entries.none { it.plmn == e.plmn && it.act == e.act }) {
+                    entries.add(e)
+                }
             }
         }
     }
@@ -1364,6 +1369,12 @@ internal fun PlmnCard(client: ModemClient) {
                 status = if (keepStatus) reloadFailedMessage(status, result.error)
                 else result.error ?: tr("خواندن از مودم ناموفق بود؛ ذخیره غیرفعال است.")
                 statusError = !result.unsupported
+            }
+            val lockResult = withContext(Dispatchers.IO) {
+                client.getCmd(219, tr("قفل PLMN"))
+            }
+            if (lockResult.ok) {
+                plmnLocked = lockResult.json.str("lockPlmn") == "1"
             }
             loaded = true
         } finally {
@@ -1412,7 +1423,7 @@ internal fun PlmnCard(client: ModemClient) {
                                 selected = entry
                                 confirmAction = "select"
                             },
-                            enabled = !busy
+                            enabled = !busy && !plmnLocked
                         ) { Text(tr("انتخاب")) }
                     }
                 }
@@ -1420,7 +1431,7 @@ internal fun PlmnCard(client: ModemClient) {
         }
         Spacer(Modifier.height(8.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = { confirmAction = "scan" }, enabled = !busy) {
+            Button(onClick = { confirmAction = "scan" }, enabled = !busy && !plmnLocked) {
                 Text(tr("اسکن اپراتورها"))
             }
             OutlinedButton(onClick = { scope.launch { load() } }, enabled = !busy) {
@@ -1431,6 +1442,16 @@ internal fun PlmnCard(client: ModemClient) {
             tr("اسکن و انتخاب دستی اپراتور اتصال را قطع می‌کند و ممکن است چند دقیقه طول بکشد."),
             color = Muted, fontSize = 13.sp
         )
+        Text(
+            tr("روی این فریمور اسکن PLMN در پنل هم درست کار نمی‌کند؛ اگر لیست خالی ماند، مشکل از مودم است."),
+            color = Muted, fontSize = 13.sp
+        )
+        if (plmnLocked) {
+            Text(
+                tr("قفل PLMN روشن است؛ اسکن و انتخاب دستی غیرفعال‌اند."),
+                color = Color(0xFFFCA5A5), fontSize = 13.sp
+            )
+        }
     }
 
     InternetFormCard(
@@ -1438,6 +1459,7 @@ internal fun PlmnCard(client: ModemClient) {
         FormSpec(
             title = tr("قفل PLMN"),
             cmd = 219,
+            disconnectRisk = true,
             fields = listOf(
                 FField("lockPlmn", tr("قفل PLMN فعال باشد"), FType.SWITCH),
                 FField("lockPlmnList", tr("لیست PLMNها با کاما"), FType.TEXT)
@@ -1513,9 +1535,7 @@ internal fun PlmnCard(client: ModemClient) {
                     status = if (ok) tr("انجام شد؛ لیست را دوباره بخوان.")
                     else result.error ?: tr("ناموفق بود")
                     statusError = !ok
-                    if (result.ok && result.json != null &&
-                        !ModemClient.hasErrorIndicators(result.json)
-                    ) {
+                    if (ok && result.json != null) {
                         parseList(result.json)
                     }
                     load(keepStatus = true)

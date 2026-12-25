@@ -326,7 +326,7 @@ private fun WifiBandCard(
                 ) { Text(tr("تلاش دوباره")) }
             }
             readOnly -> Text(
-                tr("این باند در حالت یکپارچه فقط خواندنی است؛ تنظیمش از باند دیگر انجام می‌شود."),
+                tr("حالت یکپارچه روشن است: نام و رمز هر دو باند یکی است و این باند قفل است؛ تنظیم از باند ترجیحی انجام می‌شود."),
                 color = Muted, fontSize = 13.sp
             )
             effectiveSames && cmd == 211 -> Text(
@@ -936,8 +936,8 @@ private fun ApnEditDialog(
     var name by remember { mutableStateOf(item.name) }
     var apnName by remember { mutableStateOf(item.apnName) }
     var auth by remember { mutableStateOf(item.auth) }
-    var user by remember { mutableStateOf(item.user) }
-    var password by remember { mutableStateOf(item.password) }
+    // Panel APN dialog has only Name/APN/Auth; existing credential
+    // values returned by the modem are preserved untouched on save.
     var error by remember { mutableStateOf<String?>(null) }
 
     AlertDialog(
@@ -968,18 +968,6 @@ private fun ApnEditDialog(
                     Spacer(Modifier.height(8.dp))
                     Text(it, color = Color(0xFFFCA5A5), fontSize = 13.sp)
                 }
-                if (auth != "0") {
-                    Spacer(Modifier.height(8.dp))
-                    OutlinedTextField(
-                        value = user, onValueChange = { user = it },
-                        label = { Text(tr("نام کاربری APN")) }, singleLine = true
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    EyePasswordField(
-                        value = password, onValueChange = { password = it },
-                        label = tr("رمز APN")
-                    )
-                }
             }
         },
         confirmButton = {
@@ -994,8 +982,7 @@ private fun ApnEditDialog(
                 } else {
                     onSave(
                         item.copy(
-                            name = name.trim(), apnName = apnName, auth = auth,
-                            user = user, password = password
+                            name = name.trim(), apnName = apnName, auth = auth
                         )
                     )
                 }

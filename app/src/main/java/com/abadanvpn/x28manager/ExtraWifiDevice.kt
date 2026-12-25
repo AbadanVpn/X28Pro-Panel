@@ -612,7 +612,11 @@ private fun WifiFormCard(
     if (confirm) {
         ConfirmDialog(
             title = tr("ذخیره‌ی %s؟").format(tr(spec.title)),
-            text = confirmText ?: tr("این تنظیمات روی مودم اعمال می‌شود."),
+            text = confirmText ?: if (spec.disconnectRisk) {
+                tr("هشدار: ذخیره‌ی این بخش ممکن است اینترنت یا وای‌فای را قطع و وصل کند. ادامه می‌دهی؟")
+            } else {
+                tr("این تنظیمات روی مودم اعمال می‌شود.")
+            },
             onDismiss = { confirm = false },
             onConfirm = {
                 confirm = false
@@ -1652,7 +1656,7 @@ internal fun TpcCard(client: ModemClient) {
             title = "کنترل توان 5G (TPC)",
             cmd = 242,
             fields = listOf(sw("tpcSwitch", "TPC روشن باشد")),
-            note = "این صفحه در پنل فقط برای سوپرادمین است و ممکن است روی فریمور تو اثری نداشته باشد."
+            note = "این صفحه در پنل فقط برای سوپرادمین و فقط باند ۵ گیگاهرتز است و روی این فریمور ناپایدار است؛ ممکن است اثری نداشته باشد."
         ),
         preSave = { wifiInitError(client) }
     )
@@ -2329,6 +2333,7 @@ internal fun WifiScheduleCard(client: ModemClient) {
         FormSpec(
             title = "زمان‌بندی خاموش/روشن وای‌فای",
             cmd = 503,
+            disconnectRisk = true,
             fields = listOf(
                 sw("wifiSwitch", "زمان‌بندی فعال باشد"),
                 nm("wifi_on_start_hour", "ساعت روشن شدن (۰ تا ۲۳)", "0"),
@@ -3110,6 +3115,7 @@ internal fun PortalCard(client: ModemClient) {
         FormSpec(
             title = "پورتال اختصاصی (Captive Portal)",
             cmd = 468,
+            omitWhenSwitchOff = "protalSw",
             fields = listOf(
                 sw("protalSw", "پورتال فعال باشد"),
                 nm("heartTime", "فاصله‌ی ضربان (ثانیه، ۶۰ تا ۳۶۰۰)"),
@@ -3173,6 +3179,7 @@ internal fun AutoSleepCard(client: ModemClient) {
         FormSpec(
             title = "خواب خودکار مودم",
             cmd = 371,
+            disconnectRisk = true,
             fields = listOf(
                 ch(
                     "sleepTime", "خواب بعد از بی‌کاری",
@@ -3375,6 +3382,8 @@ internal fun IpPassthroughCard(client: ModemClient) {
         FormSpec(
             title = "IP Passthrough",
             cmd = 251,
+            disconnectRisk = true,
+            omitWhenSwitchOff = "ipPassSwitch",
             fields = listOf(
                 sw("ipPassSwitch", "IP Passthrough فعال باشد"),
                 ch(
@@ -3496,6 +3505,7 @@ internal fun DdnsCard(client: ModemClient) {
         FormSpec(
             title = "DDNS (دامنه‌ی پویا)",
             cmd = 221,
+            omitWhenSwitchOff = "enable",
             fields = listOf(
                 sw("enable", "DDNS فعال باشد"),
                 ch(
@@ -4585,6 +4595,8 @@ internal fun GreCard(client: ModemClient) {
         FormSpec(
             title = "تونل GRE",
             cmd = 260,
+            disconnectRisk = true,
+            omitWhenSwitchOff = "greSwitch",
             fields = listOf(
                 sw("greSwitch", "تونل GRE فعال باشد"),
                 tx("url", "آدرس سرور GRE"),
@@ -4893,6 +4905,8 @@ internal fun VxlanCard(client: ModemClient) {
         FormSpec(
             title = "تونل VXLAN",
             cmd = 332,
+            disconnectRisk = true,
+            omitWhenSwitchOff = "vxlanSwitch",
             fields = listOf(
                 sw("vxlanSwitch", "VXLAN فعال باشد"),
                 tx("tunnelName", "نام تونل"),
@@ -4939,6 +4953,7 @@ internal fun SliceCard(client: ModemClient) {
         FormSpec(
             title = "برش شبکه‌ی 5G (Slice)",
             cmd = 254,
+            disconnectRisk = true,
             fields = listOf(
                 sw("slice_sw", "برش شبکه فعال باشد"),
                 tx("slice_dnn", "DNN"),
@@ -5118,6 +5133,7 @@ internal fun EsimCard(client: ModemClient) {
         FormSpec(
             title = "سرور eSIM",
             cmd = 261,
+            disconnectRisk = true,
             fields = listOf(tx("esimUrl", "آدرس سرور eSIM")),
             note = "فقط آدرس رسمی اپراتور/سازنده را وارد کن."
         ),
@@ -5214,6 +5230,10 @@ internal fun SimUnlockCard(client: ModemClient) {
     val stateKnown = remain != null && functionSwitch.trim() in setOf("0", "1")
 
     SectionCard(tr("آنلاک سیم‌کارت (NCK)")) {
+        Text(
+            tr("هشدار: اگر مودم آنلاک است دست نزن؛ کد اشتباه می‌تواند آنلاک را بپراند یا مودم را برای همیشه قفل کند."),
+            color = Color(0xFFFCA5A5), fontSize = 13.sp
+        )
         StatusLine(status, statusError)
         if (!loaded) {
             Text(tr("در حال خواندن از مودم…"), color = Muted)
@@ -5350,6 +5370,8 @@ internal fun MeshCard(client: ModemClient) {
         FormSpec(
             title = "MESH (شبکه‌ی مش)",
             cmd = 314,
+            disconnectRisk = true,
+            omitWhenSwitchOff = "mesh_switch",
             fields = listOf(
                 sw("mesh_switch", "MESH فعال باشد"),
                 ro("mesh_role", "نقش فعلی"),
@@ -5572,11 +5594,17 @@ internal fun AntennaCard(client: ModemClient) {
         } else {
             KeyValueRow(
                 tr("وضعیت آنتن"),
-                antennaStatus.ifEmpty { "-" }
+                when (antennaStatus.lowercase()) {
+                    "auto", "0", "" -> tr("خودکار (Auto)")
+                    else -> antennaStatus
+                }
             )
             KeyValueRow(
                 tr("وضعیت دستی"),
-                manualStatus.ifEmpty { "-" }
+                when (manualStatus.lowercase()) {
+                    "auto", "0", "" -> tr("خودکار (Auto)")
+                    else -> manualStatus
+                }
             )
         }
         Text(
@@ -5599,6 +5627,7 @@ internal fun WanLinkDetectCard(client: ModemClient) {
         FormSpec(
             title = "تشخیص قطع اینترنت (WAN Link Detect)",
             cmd = 336,
+            disconnectRisk = true,
             fields = listOf(
                 sw("wanLinkDetectSwitch", "تشخیص قطع فعال باشد"),
                 nm("wanLinkDetectCheckTime", "فاصله‌ی بررسی (ثانیه، ۱ تا ۱۸۰۰)"),
@@ -5734,7 +5763,7 @@ internal fun MultiApnCard(client: ModemClient) {
     DynamicIndexedCard(
         client = client, cmd = 130, title = "APN چندگانه (Multiple APN)",
         note = tr("APNهای اضافی پنل؛ پروفایل فعال با آن‌ها اشتباه نشود."),
-        indexBase = 1, allowAddRemove = true, maxCount = 15,
+        indexBase = 1, allowAddRemove = false, maxCount = 15,
         getExtra = JSONObject().put("methods", "GET"), counterKey = "multiApnNum",
         detectCount = { normInt(it?.optString("multiApnNum")) ?: -1 },
         fieldsFor = { i -> listOf(
@@ -5802,8 +5831,8 @@ internal fun multiDhcpLanMark(loaded: String?, count: Int): String {
 internal fun MultiDhcpCard(client: ModemClient) {
     DynamicIndexedCard(
         client = client, cmd = 289, title = "DHCP چندگانه (Multiple DHCP)",
-        note = tr("هشدار: تغییر شبکه‌های LAN اضافی می‌تواند دسترسی به پنل را قطع کند."),
-        indexBase = 1, allowAddRemove = true, maxCount = 15,
+        note = tr("روی این فریمور DHCP چندگانه عملاً پشتیبانی نمی‌شود (پورت‌ها جز USB غیرفعال‌اند)؛ این بخش فقط برای مشاهده است و تغییرش توصیه نمی‌شود."),
+        indexBase = 1, allowAddRemove = false, maxCount = 15,
         getExtra = JSONObject().put("methods", "GET"),
         requiredExtraKeys = setOf("lanMark"),
         confirmText = tr("هشدار جدی: DHCP چندگانه روی مودم اعمال می‌شود؛ تنظیم اشتباه دسترسی به پنل را قطع می‌کند."),
@@ -5876,6 +5905,7 @@ internal fun IpsecCard(client: ModemClient) {
         client,
         FormSpec(
             title = "VPN آی‌پی‌سک (IPSec)", cmd = 281,
+            disconnectRisk = true,
             getExtra = JSONObject().put("subcmd", 0),
             postExtra = JSONObject().put("subcmd", 0),
             omitWhenSwitchOff = "ipsecSwitch",

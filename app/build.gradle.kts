@@ -14,7 +14,7 @@ android {
         applicationId = "com.abadanvpn.x28manager"
         minSdk = 26
         targetSdk = 34
-        versionCode = 38
+        versionCode = 39
         versionName = "0.8.2"
     }
 

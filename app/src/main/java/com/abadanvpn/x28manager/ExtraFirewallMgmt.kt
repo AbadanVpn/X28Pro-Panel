@@ -1061,7 +1061,7 @@ internal fun RemoteWebCard(client: ModemClient) {
     if (confirm) {
         ConfirmDialog(
             title = tr("ذخیره‌ی پورت دسترسی از راه دور؟"),
-            text = tr("پورت پنل از راه دور عوض می‌شود."),
+            text = tr("هشدار امنیتی: این پورت پنل مودم را از بیرون خانه باز می‌کند. مطمئنی؟"),
             onDismiss = { confirm = false },
             onConfirm = {
                 confirm = false
@@ -2623,7 +2623,7 @@ internal fun FotaCard(client: ModemClient) {
                 FField("checkTime", tr("فاصله‌ی بررسی (عدد)"), FType.NUMBER, defaultValue = "0"),
                 FField("idleTime", tr("زمان بیکاری (عدد)"), FType.NUMBER, defaultValue = "0")
             ),
-            note = tr("این تنظیمات را اپراتور تعیین می‌کند؛ بدون دانستن نشانی درست سرور، روشنش نکن.")
+            note = tr("هشدار: به‌روزرسانی فریمور ممکن است آنلاک مودم را از بین ببرد؛ بدون اطمینان دست نزن. این تنظیمات را اپراتور تعیین می‌کند.")
         ),
         loadedCheck = { json ->
             json.fwHasValue("fotaSwitch") &&
@@ -2711,7 +2711,7 @@ internal fun AutoUpgradeCard(client: ModemClient) {
         client = client,
         cmd = 238,
         title = tr("بررسی نسخه‌ی جدید"),
-        note = tr("اگر نسخه‌ی جدیدی باشد، شماره‌اش در پاسخ بالا دیده می‌شود.")
+        note = tr("هشدار: به‌روزرسانی خودکار ممکن است آنلاک مودم را از بین ببرد؛ خاموش نگهش دار مگر با اطمینان کامل.")
     )
     UpgradeNowCard(client)
 }

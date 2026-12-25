@@ -78,7 +78,9 @@ internal data class FormSpec(
      * Optional validation over the current values; return a Persian error
      * message to block saving, or null when the values are acceptable.
      */
-    val validator: ((Map<String, String>) -> String?)? = null
+    val validator: ((Map<String, String>) -> String?)? = null,
+    /** Save may disconnect internet/Wi-Fi: warn in the confirm dialog. */
+    val disconnectRisk: Boolean = false
 )
 
 /**
@@ -280,7 +282,11 @@ internal fun GenericFormCard(client: ModemClient, spec: FormSpec) {
     if (confirm) {
         ConfirmDialog(
             title = tr("ذخیره‌ی %s").format(tr(spec.title)) + tr("؟"),
-            text = tr("این تنظیمات روی مودم اعمال می‌شود."),
+            text = if (spec.disconnectRisk) {
+                tr("هشدار: ذخیره‌ی این بخش ممکن است اینترنت یا وای‌فای را قطع و وصل کند. ادامه می‌دهی؟")
+            } else {
+                tr("این تنظیمات روی مودم اعمال می‌شود.")
+            },
             onDismiss = { confirm = false },
             onConfirm = {
                 confirm = false

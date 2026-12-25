@@ -287,4 +287,23 @@ class AuditFixTest {
         )
         assertNull(preservedRawField(null, "bindPort0"))
     }
+    @Test
+    fun devicesDedupedByMac() {
+        val dhcp = JSONArray()
+            .put(JSONObject().put("hostname", "PS5").put("mac", "aa-bb-cc-dd-ee-ff").put("ip", "192.168.70.100"))
+            .put(JSONObject().put("hostname", "Phone").put("mac", "11:22:33:44:55:66").put("ip", "192.168.70.101"))
+        val wifi24 = JSONArray()
+            .put(JSONObject().put("user", "").put("mac", "AA:BB:CC:DD:EE:FF").put("ip", "").put("ssid", "Home"))
+        val wifi5 = JSONArray()
+            .put(JSONObject().put("mac", "11:22:33:44:55:66").put("ssid", "Home5"))
+            .put(JSONObject().put("mac", "").put("ssid", "x"))
+        val devices = dedupeDevices(dhcp, wifi24, wifi5)
+        assertEquals(2, devices.size)
+        assertEquals("PS5", devices[0].name)
+        assertEquals("192.168.70.100", devices[0].ip)
+        assertEquals("Home", devices[0].ssid)
+        assertEquals("2.4 GHz", devices[0].band)
+        assertEquals("5 GHz", devices[1].band)
+    }
+
 }

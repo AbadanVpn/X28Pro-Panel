@@ -813,9 +813,9 @@ private fun AppContent(store: SecureStore) {
             when (tab to subTab) {
                 0 to 0 -> { DashboardTab(results); StatusExtrasCard(activeClient, results) }
                 1 to 0 -> { InfoTab(results); NeighborCard(activeClient) }
-                1 to 1 -> DevicesTab(results)
-                1 to 2 -> DevicesTab(results)
-                1 to 3 -> DevicesTab(results)
+                1 to 1 -> DevicesTab(results, 223)
+                1 to 2 -> DevicesTab(results, 224)
+                1 to 3 -> DevicesTab(results, 225)
                 1 to 4 -> InfoTab(results)
                 1 to 5 -> { CalibrationCard(activeClient); DiagnosticsTab(context, ip, activeClient.level, results) }
                 2 to 0 -> { NetworkModeCard(activeClient); NetworkExtrasCard(activeClient); PlmnCard(activeClient); NetworkSystemTab(activeClient, results, showReboot = false) {} }
@@ -1112,15 +1112,95 @@ private fun DashboardTab(results: Map<Int, CmdResult>) {
     }
 }
 
+internal data class ConnectedDevice(
+    val mac: String,
+    val name: String = "",
+    val ip: String = "",
+    val ssid: String = "",
+    val band: String = ""
+)
+
+/**
+ * Merge DHCP (223) + Wi-Fi 2.4 (224) + Wi-Fi 5 (225) lists, deduped
+ * by normalized MAC: on this firmware the same device appears in
+ * several lists (and band lists can mismatch), so one row per MAC,
+ * preferring Wi-Fi fields and filling gaps from DHCP.
+ */
+internal fun dedupeDevices(
+    dhcp: org.json.JSONArray?,
+    wifi24: org.json.JSONArray?,
+    wifi5: org.json.JSONArray?
+): List<ConnectedDevice> {
+    fun normMac(raw: String): String =
+        raw.trim().uppercase().replace('-', ':')
+    val byMac = linkedMapOf<String, ConnectedDevice>()
+    fun add(row: org.json.JSONObject, band: String) {
+        val mac = normMac(row.optString("mac"))
+        if (mac.isEmpty()) return
+        val prev = byMac[mac]
+        val name = row.optString("hostname").ifEmpty { row.optString("user") }
+        byMac[mac] = ConnectedDevice(
+            mac = mac,
+            name = name.ifEmpty { prev?.name.orEmpty() },
+            ip = row.optString("ip").ifEmpty { prev?.ip.orEmpty() },
+            ssid = row.optString("ssid").ifEmpty { prev?.ssid.orEmpty() },
+            band = band.ifEmpty { prev?.band.orEmpty() }
+        )
+    }
+    fun addAll(array: org.json.JSONArray?, band: String) {
+        if (array == null) return
+        for (i in 0 until array.length()) {
+            array.optJSONObject(i)?.let { add(it, band) }
+        }
+    }
+    addAll(dhcp, "")
+    addAll(wifi24, "2.4 GHz")
+    addAll(wifi5, "5 GHz")
+    return byMac.values.toList()
+}
+
 @Composable
-internal fun DevicesTab(results: Map<Int, CmdResult>) {
-    listOf(223, 224, 225).forEach { cmd ->
-        val result = results[cmd]
-        SectionCard(result?.title ?: tr("دستگاه‌ها")) {
-            when {
-                result == null -> Text(tr("در حال دریافت…"), color = Muted)
-                !result.ok -> Text(result.error ?: tr("خطا"), color = Color(0xFFFCA5A5))
-                else -> GenericJson(result.json)
+internal fun DevicesTab(results: Map<Int, CmdResult>, focusCmd: Int? = null) {
+    val cmds = if (focusCmd == null) listOf(223, 224, 225) else listOf(focusCmd)
+    SectionCard(tr("دستگاه‌های متصل")) {
+        if (cmds.any { results[it] == null }) {
+            Text(tr("در حال دریافت…"), color = Muted)
+            return@SectionCard
+        }
+        cmds.forEach { cmd ->
+            val result = results[cmd]
+            if (result != null && !result.ok) {
+                Text(
+                    tr(result.title) + ": " + (result.error ?: tr("خطا")),
+                    color = Color(0xFFFCA5A5), fontSize = 13.sp
+                )
+            }
+        }
+        val devices = dedupeDevices(
+            if (focusCmd == null || focusCmd == 223) {
+                results[223]?.json?.optJSONArray("dhcp_list_info")
+            } else null,
+            if (focusCmd == null || focusCmd == 224) {
+                results[224]?.json?.optJSONArray("wlan24g_wifi_info")
+            } else null,
+            if (focusCmd == null || focusCmd == 225) {
+                results[225]?.json?.optJSONArray("wlan5g_wifi_info")
+            } else null
+        )
+        if (devices.isEmpty()) {
+            Text(tr("دستگاهی گزارش نشد."), color = Muted)
+        }
+        devices.forEach { device ->
+            Column(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+                Text(
+                    device.name.ifEmpty { device.mac },
+                    fontWeight = FontWeight.Bold, fontSize = 15.sp
+                )
+                Text(
+                    listOf(device.mac, device.ip, device.ssid, device.band)
+                        .filter { it.isNotEmpty() }.joinToString(" • "),
+                    color = Muted, fontSize = 13.sp
+                )
             }
         }
     }

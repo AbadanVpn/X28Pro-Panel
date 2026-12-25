@@ -677,7 +677,7 @@ internal val EN_EXTRA: Map<String, String> = mapOf(
     "سلول‌های 5G" to "5G cells",
     "سه کدک باید با هم فرق داشته باشند." to "The three codecs must differ.",
     "سیستم و رمز" to "System & password",
-    "سیم داخلی (eSIM)" to "Internal SIM (eSIM)",
+    "سیم داخلی (eSIM)" to "Built-in SIM (eSIM)",
     "سیم فعال" to "Active SIM",
     "سیم و مش" to "SIM & mesh",
     "سیم‌کارت" to "SIM card",
@@ -884,7 +884,7 @@ internal val EN_EXTRA: Map<String, String> = mapOf(
     "هشدار: VXLAN اشتباه شبکه‌ی خانه را به شبکه‌ی دیگری وصل می‌کند؛ " to "Warning: a wrong VXLAN connects the home network to another network; ",
     "هشدار: اگر ردیف اول را بدون IP روشن کنی، ورود همه‌ی دستگاه‌های خانه به پنل بسته می‌شود." to "Warning: if you enable the first row without an IP, all home devices will be blocked from the panel.",
     "هشدار: این بخش تعیین می‌کند اینترنت از سیم‌کارت، کابل، وای‌فای یا " to "Warning: this section determines whether internet comes from SIM, cable, Wi-Fi or ",
-    "هشدار: تعویض سیم اتصال را قطع می‌کند و مودم ممکن است ری‌استارت شود. اگر سیم داخلی فعال نیست، اینترنت قطع می‌ماند." to "Warning: switching SIM disconnects and the modem may restart. If the internal SIM is not active, internet stays off.",
+    "هشدار: تعویض سیم اتصال را قطع می‌کند و مودم ممکن است ری‌استارت شود. اگر سیم داخلی فعال نیست، اینترنت قطع می‌ماند." to "Warning: switching SIM disconnects and the modem may restart. If the built-in SIM is not active, internet stays off.",
     "هشدار: تغییر WAN اشتباه اینترنت و دسترسی به پنل را قطع می‌کند. " to "Warning: a wrong WAN change cuts internet and panel access. ",
     "هشدار: تونل اشتباه ترافیک را به مقصد نامعلوم می‌فرستد یا " to "Warning: a wrong tunnel sends traffic to an unknown destination or ",
     "هشدار: تونل لایه‌ی دو اشتباه شبکه‌ی خانه را به شبکه‌ی دیگری وصل می‌کند." to "Warning: a wrong layer-2 tunnel connects the home network to another network.",
@@ -1560,5 +1560,24 @@ internal val EN_EXTRA: Map<String, String> = mapOf(
     "قبلش از تنظیمات مهمت یادداشت بردار." to "Note down your important settings first.",
     "این کار برگشت ندارد. مطمئنی؟" to "This cannot be undone. Are you sure?",
     "آپلود فایل فریمور عمداً در اپ نیست و فقط از پنل وب مودم انجام می‌شود؛ چون قطع شدن این کار وسط راه می‌تواند مودم را از کار بیندازد. برای این کار با مرورگر وارد پنل مودم شو و از بخش Management استفاده کن." to "Firmware upload is deliberately not in the app and is done only from the modem web panel, because interrupting it could brick the modem. Use a browser to open the modem panel, Management section.",
+
+    "دستگاه‌های متصل" to "Connected devices",
+    "دستگاهی گزارش نشد." to "No devices reported.",
+
+    "حالت یکپارچه روشن است: نام و رمز هر دو باند یکی است و این باند قفل است؛ تنظیم از باند ترجیحی انجام می‌شود." to "Unified mode is on: both bands share one name and password and this band is locked; configure it from the preferred band.",
+    "خودکار (Auto)" to "Auto",
+    "روی این فریمور DHCP چندگانه عملاً پشتیبانی نمی‌شود (پورت‌ها جز USB غیرفعال‌اند)؛ این بخش فقط برای مشاهده است و تغییرش توصیه نمی‌شود." to "Multiple DHCP is effectively unsupported on this firmware (ports other than USB are disabled); this section is for viewing only and changing it is not recommended.",
+    "روی این فریمور اسکن PLMN در پنل هم درست کار نمی‌کند؛ اگر لیست خالی ماند، مشکل از مودم است." to "PLMN scan does not work properly in the panel on this firmware either; if the list stays empty, it is a modem issue.",
+    "قفل PLMN روشن است؛ اسکن و انتخاب دستی غیرفعال‌اند." to "PLMN lock is on; scan and manual selection are disabled.",
+    "این صفحه در پنل فقط برای سوپرادمین و فقط باند ۵ گیگاهرتز است و روی این فریمور ناپایدار است؛ ممکن است اثری نداشته باشد." to "In the panel this page is superadmin-only and 5 GHz only, and it is unstable on this firmware; it may have no effect.",
+
+    "هشدار امنیتی: DMZ همه‌ی ترافیک ورودی را به آن دستگاه می‌فرستد و آن را در معرض اینترنت می‌گذارد. مطمئنی؟" to "Security warning: DMZ forwards all incoming traffic to that device and exposes it to the internet. Are you sure?",
+    "هشدار امنیتی: UPnP به دستگاه‌ها و برنامه‌ها اجازه می‌دهد خودشان پورت باز کنند. مطمئنی؟" to "Security warning: UPnP lets devices and apps open ports by themselves. Are you sure?",
+    "هشدار امنیتی: این پورت پنل مودم را از بیرون خانه باز می‌کند. مطمئنی؟" to "Security warning: this port exposes the modem panel from outside your home. Are you sure?",
+    "هشدار: اگر مودم آنلاک است دست نزن؛ کد اشتباه می‌تواند آنلاک را بپراند یا مودم را برای همیشه قفل کند." to "Warning: if the modem is unlocked, do not touch this; a wrong code can lose the unlock or permanently lock the modem.",
+    "هشدار: به‌روزرسانی خودکار ممکن است آنلاک مودم را از بین ببرد؛ خاموش نگهش دار مگر با اطمینان کامل." to "Warning: auto update may remove the modem unlock; keep it off unless you are completely sure.",
+    "هشدار: به‌روزرسانی فریمور ممکن است آنلاک مودم را از بین ببرد؛ بدون اطمینان دست نزن. این تنظیمات را اپراتور تعیین می‌کند." to "Warning: a firmware update may remove the modem unlock; do not touch it unless sure. These settings are set by the operator.",
+
+    "هشدار: ذخیره‌ی این بخش ممکن است اینترنت یا وای‌فای را قطع و وصل کند. ادامه می‌دهی؟" to "Warning: saving this section may disconnect and reconnect the internet or Wi-Fi. Continue?",
 
 )

@@ -1245,7 +1245,7 @@ internal fun DmzCard(client: ModemClient) {
     if (confirmSave) {
         ConfirmDialog(
             title = tr("اعمال DMZ؟"),
-            text = tr("تنظیم DMZ روی مودم اعمال می‌شود."),
+            text = tr("هشدار امنیتی: DMZ همه‌ی ترافیک ورودی را به آن دستگاه می‌فرستد و آن را در معرض اینترنت می‌گذارد. مطمئنی؟"),
             onDismiss = { confirmSave = false },
             onConfirm = {
                 confirmSave = false
@@ -1362,7 +1362,7 @@ internal fun UpnpCard(client: ModemClient) {
     if (confirmSave) {
         ConfirmDialog(
             title = tr("اعمال UPnP؟"),
-            text = tr("تنظیم UPnP روی مودم اعمال می‌شود."),
+            text = tr("هشدار امنیتی: UPnP به دستگاه‌ها و برنامه‌ها اجازه می‌دهد خودشان پورت باز کنند. مطمئنی؟"),
             onDismiss = { confirmSave = false },
             onConfirm = {
                 confirmSave = false
