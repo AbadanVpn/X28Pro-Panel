@@ -732,62 +732,6 @@ class ModemClient(private val context: Context, ipInput: String) {
      * the panel links to. Returns null on any failure — never a stale file
      * from an earlier export.
      */
-    fun downloadConfig(): ByteArray? {
-        return try {
-            val state = sessionState
-            if (state.sessionId.isEmpty()) return null
-            val export = getCmd(180, tr("خروجی تنظیمات"))
-            // Positive export success is required before touching the
-            // file link: an empty {} / indicator-free answer does not
-            // prove the modem regenerated the export, and downloading
-            // anyway could hand back a stale file from an earlier
-            // export (PANEL-API-MAP: cmd 180, then the file link).
-            if (!export.ok || export.json == null ||
-                !configExportOk(export.json)
-            ) {
-                return null
-            }
-            // Session changed (logout / re-login) while exporting:
-            // do not download under the old session's cookie.
-            if (sessionState.generation != state.generation ||
-                sessionState.sessionId != state.sessionId
-            ) {
-                return null
-            }
-            val url = URL("http://$ip/cfg_export_config_file.conf")
-            val connection = openConnection(url)
-            try {
-                connection.requestMethod = "GET"
-                // A redirect means the login page, not the config file.
-                connection.instanceFollowRedirects = false
-                connection.connectTimeout = 8000
-                connection.readTimeout = 15000
-                connection.setRequestProperty("Referer", "http://$ip/index.html")
-                connection.setRequestProperty(
-                    "Cookie", "sessionId=${state.sessionId}"
-                )
-                if (connection.responseCode !in 200..299) return null
-                val bytes = readCapped(connection.inputStream, MAX_CONFIG_BYTES)
-                when {
-                    // Session expiry first: it can arrive as a JSON
-                    // body ({"message":"NO_AUTH"}), which the generic
-                    // JSON rejection below would otherwise swallow
-                    // without ever notifying the UI to log out.
-                    isConfigSessionExpired(bytes) -> {
-                        notifySessionExpired()
-                        null
-                    }
-                    isPlausibleConfig(bytes) -> bytes
-                    else -> null
-                }
-            } finally {
-                connection.disconnect()
-            }
-        } catch (e: Exception) {
-            null
-        }
-    }
-
     fun logout() {
         postMutex.withLock {
             val state = sessionState
@@ -833,7 +777,6 @@ class ModemClient(private val context: Context, ipInput: String) {
     companion object {
         /** Hard cap for any single panel response body. */
         const val MAX_RESPONSE_BYTES = 4 * 1024 * 1024
-        const val MAX_CONFIG_BYTES = 8 * 1024 * 1024
 
         private const val TOKEN_OK = 0
         private const val TOKEN_EXPIRED = 1
@@ -1100,75 +1043,12 @@ class ModemClient(private val context: Context, ipInput: String) {
                 v?.toString() == "1" || v?.toString() == "true"
         }
 
+        /** Panel `1==success`: int 1, bool true or string "1" only. */
         /**
-         * True when a config-download body is a session-expiry
-         * answer: plain NO_AUTH/LOGIN_TIMEOUT (optionally quoted)
-         * or a JSON object whose top-level message/status says so.
+         * A positive success indicator actually present in the answer
+         * (truthy `success`, `message` ""/"0"/"success", or a zero
+         * errorCode/sendInfo/isSuccess). An empty {} has none.
          */
-        fun isConfigSessionExpired(bytes: ByteArray): Boolean {
-            val text = bytes.toString(Charsets.UTF_8)
-                .trim().trim('\uFEFF').trim()
-            if (text in setOf(
-                    "NO_AUTH", "LOGIN_TIMEOUT",
-                    "\"NO_AUTH\"", "\"LOGIN_TIMEOUT\""
-                )
-            ) {
-                return true
-            }
-            if (!text.startsWith("{")) return false
-            return try {
-                isSessionExpired(JSONObject(text))
-            } catch (e: Exception) {
-                false
-            }
-        }
-
-        /**
-         * A downloaded body that can plausibly be the config export.
-         * The real file's exact shape is not in the panel captures
-         * (it may be binary or key=value text), so this rejects only
-         * what cannot be a config: empty/tiny bodies, HTML login or
-         * error pages, JSON answers, and short plain-text error
-         * replies ("error", "404 Not Found", ...). Anything larger
-         * or structured passes untouched.
-         */
-        fun isPlausibleConfig(bytes: ByteArray): Boolean {
-            if (bytes.size < 16) return false
-            val text = bytes.toString(Charsets.UTF_8)
-                .trimStart().trimStart('\uFEFF').trimStart()
-            if (text.startsWith("<") || text.startsWith("{") ||
-                text.startsWith("[")
-            ) {
-                return false
-            }
-            val trimmed = text.trim()
-            val singleLine = !trimmed.contains('\n')
-            if (singleLine && trimmed.length < 200) {
-                val lower = trimmed.lowercase()
-                val errorWords = listOf(
-                    "error", "fail", "not found", "unauthorized",
-                    "forbidden", "no_auth", "login_timeout",
-                    "invalid", "denied", "timeout"
-                )
-                // key=value structure is config-shaped even when a
-                // value contains an error-like word (timeout=30).
-                if (!trimmed.contains('=') &&
-                    errorWords.any { lower.contains(it) }
-                ) {
-                    return false
-                }
-                // A one-line body with no key=value structure and no
-                // whitespace-separated fields is an error reply, not
-                // a full modem config.
-                if (!trimmed.contains('=') &&
-                    trimmed.split(Regex("\\s+")).size < 3
-                ) {
-                    return false
-                }
-            }
-            return true
-        }
-
         /** Panel `1==success`: int 1, bool true or string "1" only. */
         private fun successIsOne(json: JSONObject): Boolean {
             if (!present(json, "success")) return false
@@ -1176,11 +1056,6 @@ class ModemClient(private val context: Context, ipInput: String) {
             return v == 1 || v == true || v?.toString()?.trim() == "1"
         }
 
-        /**
-         * A positive success indicator actually present in the answer
-         * (truthy `success`, `message` ""/"0"/"success", or a zero
-         * errorCode/sendInfo/isSuccess). An empty {} has none.
-         */
         private fun hasPositiveIndicator(json: JSONObject): Boolean {
             if (present(json, "success") &&
                 truthy(json.opt("success")) == true
@@ -1191,23 +1066,6 @@ class ModemClient(private val context: Context, ipInput: String) {
             return listOf("errorCode", "sendInfo", "isSuccess").any {
                 presentString(json, it) == "0"
             }
-        }
-
-        /**
-         * Cmd 180 CONFIG_EXPORT actually succeeded (PANEL-API-MAP:
-         * export request, then the file link is shown). The panel
-         * reads no fields, but downloading on an indicator-free {}
-         * answer risks serving a stale file from an earlier export,
-         * so a positive indicator is required and any failure
-         * indicator (including a non-success `message`) fails.
-         */
-        fun configExportOk(json: JSONObject): Boolean {
-            if (hasErrorIndicators(json)) return false
-            val message = presentString(json, "message")
-            if (message != null && message !in setOf("", "0", "success")) {
-                return false
-            }
-            return hasPositiveIndicator(json)
         }
 
         /**

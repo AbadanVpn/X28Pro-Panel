@@ -44,8 +44,8 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
-// Extra Firewall + Management features (panel Section D). Firmware upload and
-// config restore-from-file are intentionally NOT implemented here; see
+// Extra Firewall + Management features (panel Section D). Firmware upload
+// is intentionally NOT implemented here; see
 // FirmwareNoteCard at the end of this file.
 
 private suspend fun applyFilterExtra(client: ModemClient): Boolean =
@@ -3266,7 +3266,7 @@ internal fun SelfCheckCard(client: ModemClient) {
 internal fun FirmwareNoteCard() {
     SectionCard(tr("آپلود فریمور و برگرداندن تنظیمات")) {
         Text(
-            tr("آپلود فایل فریمور و برگرداندن فایل تنظیمات عمداً در اپ نیست و فقط از پنل وب مودم انجام می‌شود؛ چون قطع شدن این کار وسط راه می‌تواند مودم را از کار بیندازد. برای این دو کار با مرورگر وارد پنل مودم شو و از بخش Management استفاده کن."),
+            tr("آپلود فایل فریمور عمداً در اپ نیست و فقط از پنل وب مودم انجام می‌شود؛ چون قطع شدن این کار وسط راه می‌تواند مودم را از کار بیندازد. برای این کار با مرورگر وارد پنل مودم شو و از بخش Management استفاده کن."),
             color = Muted, fontSize = 13.sp
         )
     }

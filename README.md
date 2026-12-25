@@ -49,7 +49,7 @@ English (LTR). Essentially every panel section is included:
   acceleration, remote web access, ACL, static ARP, default policies
 - **Parental Control** — master switch, time limits, blocked sites,
   per-device speed limits
-- **Management** — username and password, config backup, system
+- **Management** — username and password, system
   switches (ADB/SSH/telnet/logs/lights), time and DST, scheduled
   reboot, Wi-Fi on/off schedule, logs, FOTA/auto-upgrade, AT commands,
   diagnosis tools,
@@ -69,8 +69,8 @@ with the read-again button. Dangerous sections show explicit warnings.
 - Built and tested against one X28 Pro firmware at admin level; other
   firmware versions may return different fields, and missing values are
   simply not shown
-- Firmware upload and config restore stay in the web panel on purpose:
-  interrupting them can brick the modem
+- Firmware upload stays in the web panel on purpose:
+  interrupting it can brick the modem
 - Access control: only the first IP of each row is editable in the app;
   the other stored IPs are preserved unchanged
 - New ACL rules are created as accept; there is no accept/reject choice

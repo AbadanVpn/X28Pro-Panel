@@ -596,68 +596,6 @@ class ModemClientTest {
     }
 
     @Test
-    fun configDownloadVerdict() {
-        // Expiry is recognised in plain and JSON form, before the
-        // generic JSON rejection.
-        assertTrue(
-            ModemClient.isConfigSessionExpired(
-                "NO_AUTH".toByteArray(Charsets.UTF_8)
-            )
-        )
-        assertTrue(
-            ModemClient.isConfigSessionExpired(
-                """{"message":"LOGIN_TIMEOUT"}""".toByteArray(Charsets.UTF_8)
-            )
-        )
-        assertFalse(
-            ModemClient.isConfigSessionExpired(
-                "lanIp=192.168.70.1\nssid=Home\n".toByteArray(Charsets.UTF_8)
-            )
-        )
-        // Plain-text error bodies are not a config export.
-        assertFalse(
-            ModemClient.isPlausibleConfig(
-                "error".toByteArray(Charsets.UTF_8)
-            )
-        )
-        assertFalse(
-            ModemClient.isPlausibleConfig(
-                "404 Not Found".toByteArray(Charsets.UTF_8)
-            )
-        )
-        assertFalse(
-            ModemClient.isPlausibleConfig(
-                "<html><body>login</body></html>".toByteArray(Charsets.UTF_8)
-            )
-        )
-        assertFalse(
-            ModemClient.isPlausibleConfig(
-                """{"message":"0"}""".toByteArray(Charsets.UTF_8)
-            )
-        )
-        assertFalse(ModemClient.isPlausibleConfig(ByteArray(0)))
-        // Key=value text and binary bodies pass untouched.
-        assertTrue(
-            ModemClient.isPlausibleConfig(
-                "lanIp=192.168.70.1\nnetMask=255.255.255.0\nssid=Home\n"
-                    .toByteArray(Charsets.UTF_8)
-            )
-        )
-        assertTrue(
-            ModemClient.isPlausibleConfig(
-                ByteArray(256) { (it * 37 % 256).toByte() }
-            )
-        )
-        // Error-like words inside key=value structure still pass.
-        assertTrue(
-            ModemClient.isPlausibleConfig(
-                "timeout=30;ssid=Home;lanIp=192.168.70.1"
-                    .toByteArray(Charsets.UTF_8)
-            )
-        )
-    }
-
-    @Test
     fun storedStatusRelocalizes() {
         // Exact strings both directions.
         assertEquals(
@@ -743,24 +681,6 @@ class ModemClientTest {
             ModemClient.successCheck(228, json("""{"message":"0"}"""), true)
         )
         assertFalse(ModemClient.successCheck(228, json("{}"), true))
-    }
-
-    @Test
-    fun configExportNeedsPositiveSuccess() {
-        // Empty/indicator-free export must not download a stale file.
-        assertFalse(ModemClient.configExportOk(json("{}")))
-        assertFalse(ModemClient.configExportOk(json("""{"message":"LTE"}""")))
-        assertFalse(ModemClient.configExportOk(json("""{"message":"101"}""")))
-        assertFalse(
-            ModemClient.configExportOk(
-                json("""{"success":true,"errorCode":"3"}""")
-            )
-        )
-        assertFalse(ModemClient.configExportOk(json("""{"success":false}""")))
-        assertTrue(ModemClient.configExportOk(json("""{"success":true}""")))
-        assertTrue(ModemClient.configExportOk(json("""{"message":"0"}""")))
-        assertTrue(ModemClient.configExportOk(json("""{"message":""}""")))
-        assertTrue(ModemClient.configExportOk(json("""{"errorCode":"0"}""")))
     }
 
     @Test

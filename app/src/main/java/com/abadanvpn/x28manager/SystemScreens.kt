@@ -34,7 +34,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.core.content.FileProvider
 import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -1188,90 +1187,6 @@ internal fun ChangePasswordCard(
 }
 
 @Composable
-internal fun ConfigBackupCard(client: ModemClient) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    var status by remember { mutableStateOf<String?>(null) }
-    var statusError by remember { mutableStateOf(false) }
-    var busy by remember { mutableStateOf(false) }
-    var confirmShare by remember { mutableStateOf(false) }
-
-    SectionCard(tr("پشتیبان‌گیری از تنظیمات مودم")) {
-        StatusLine(status, statusError)
-        Button(
-            onClick = { confirmShare = true },
-            enabled = !busy,
-            modifier = Modifier.fillMaxWidth()
-        ) { Text(tr("گرفتن فایل پشتیبان تنظیمات")) }
-        Text(
-            tr("فایل تنظیمات ممکن است رمزهای وای‌فای و VPN را داخل خودش داشته باشد؛ ") +
-                tr("جای امنی نگهش دار و برای کسی نفرست. برگرداندن فایل (Restore) ") +
-                tr("فعلاً از پنل وب انجام می‌شود."),
-            color = Muted, fontSize = 13.sp
-        )
-    }
-
-    if (confirmShare) {
-        ConfirmDialog(
-            title = tr("گرفتن و اشتراک فایل تنظیمات؟"),
-            text = tr("فایل تنظیمات ممکن است رمزهای وای‌فای و VPN را داشته باشد. فقط در جای امن ذخیره‌اش کن و برای کسی نفرست. ادامه می‌دهی؟"),
-            confirmLabel = tr("بله، بگیر و اشتراک بگذار"),
-            onDismiss = { confirmShare = false },
-            onConfirm = {
-                confirmShare = false
-                busy = true
-                scope.launch {
-                    val bytes = withContext(Dispatchers.IO) {
-                        client.downloadConfig()
-                    }
-                    busy = false
-                    // Null/empty means failure: never share a stale file.
-                    if (bytes == null || bytes.isEmpty()) {
-                        status = tr("گرفتن فایل تنظیمات از مودم ناموفق بود")
-                        statusError = true
-                    } else {
-                        val file = saveAndShareConfig(context, bytes)
-                        status = if (file != null) {
-                            tr("فایل تنظیمات گرفته شد (%s بایت) و آماده‌ی اشتراک است.").format(bytes.size)
-                        } else {
-                            tr("فایل گرفته شد ولی ذخیره‌اش روی گوشی ناموفق بود")
-                        }
-                        statusError = file == null
-                    }
-                }
-            }
-        )
-    }
-}
-
-private fun saveAndShareConfig(context: Context, bytes: ByteArray): File? {
-    return try {
-        // Unique name + previous temp copies removed first: no stale
-        // backup is ever re-shared. (cacheDir would need a cache-path
-        // entry in res/xml/file_paths.xml, which only has external-files.)
-        val dir = File(context.cacheDir, "backup")
-        dir.mkdirs()
-        dir.listFiles()?.forEach { it.delete() }
-        val file = File(
-            dir, "x28-config-backup-${System.currentTimeMillis()}.conf"
-        )
-        file.writeBytes(bytes)
-        val uri = FileProvider.getUriForFile(
-            context, context.packageName + ".fileprovider", file
-        )
-        val intent = Intent(Intent.ACTION_SEND).apply {
-            type = "application/octet-stream"
-            putExtra(Intent.EXTRA_STREAM, uri)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        context.startActivity(Intent.createChooser(intent, tr("ذخیره فایل تنظیمات")))
-        file
-    } catch (e: Exception) {
-        null
-    }
-}
-
-@Composable
 internal fun FactoryResetCard(
     client: ModemClient,
     onLoggedOut: () -> Unit
@@ -1288,7 +1203,7 @@ internal fun FactoryResetCard(
         Text(
             tr("همه‌ی تنظیمات مودم پاک می‌شود: وای‌فای، APN، رزروها، قفل باند و ") +
                 tr("رمز پنل به حالت اول برمی‌گردد و مودم ری‌استارت می‌شود. ") +
-                tr("قبلش حتماً فایل پشتیبان بگیر."),
+                tr("قبلش از تنظیمات مهمت یادداشت بردار."),
             color = Color(0xFFFCA5A5), fontSize = 14.sp
         )
         Spacer(Modifier.height(10.dp))
@@ -1311,7 +1226,7 @@ internal fun FactoryResetCard(
     if (confirmStep == 2) {
         ConfirmDialog(
             title = tr("تأیید نهایی ریست کارخانه‌ای"),
-            text = tr("این کار برگشت ندارد. فایل پشتیبان را گرفته‌ای؟"),
+            text = tr("این کار برگشت ندارد. مطمئنی؟"),
             confirmLabel = tr("بله، ریست کن"),
             onDismiss = { confirmStep = 0 },
             onConfirm = {

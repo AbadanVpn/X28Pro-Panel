@@ -1135,9 +1135,6 @@ internal val EN_EXTRA: Map<String, String> = mapOf(
     "رمز VPN نباید خالی باشد" to "VPN password must not be empty",
     "MTU باید بین ۵۷۶ تا ۱۵۰۰ باشد" to "MTU must be between 576 and 1500",
     "رمز جدید باید ۸ تا ۶۳ نویسه و شامل حرف، عدد و نویسه خاص باشد و فاصله نداشته باشد" to "New password must be 8 to 63 characters, include a letter, a digit and a special character, and contain no spaces",
-    "گرفتن و اشتراک فایل تنظیمات؟" to "Get and share the config file?",
-    "فایل تنظیمات ممکن است رمزهای وای‌فای و VPN را داشته باشد. فقط در جای امن ذخیره‌اش کن و برای کسی نفرست. ادامه می‌دهی؟" to "The config file may contain Wi-Fi and VPN passwords. Store it only in a safe place and do not send it to anyone. Continue?",
-    "بله، بگیر و اشتراک بگذار" to "Yes, get it and share it",
     "ریست کارخانه‌ای ناموفق بود" to "Factory reset failed",
     "مودم خطای HTTP %s داد" to "Modem returned HTTP error %s",
     "ذخیره انجام شد ولی خواندن دوباره برای تأیید ناموفق بود." to "Saved, but re-reading to verify failed.",
@@ -1464,4 +1461,11 @@ internal val EN_EXTRA: Map<String, String> = mapOf(
     "پذیرش" to "Accept",
     "رد" to "Reject",
     "برای هر مک‌آدرس حداکثر ۱۰ قانون سایت ممنوع می‌شود ثبت کرد" to "At most 10 blocked-site rules per MAC address",
+    "نشست فعال نیست؛ دوباره وارد شو." to "No active session; log in again.",
+    "نشست منقضی شده؛ دوباره وارد شو." to "Session expired; log in again.",
+
+    "قبلش از تنظیمات مهمت یادداشت بردار." to "Note down your important settings first.",
+    "این کار برگشت ندارد. مطمئنی؟" to "This cannot be undone. Are you sure?",
+    "آپلود فایل فریمور عمداً در اپ نیست و فقط از پنل وب مودم انجام می‌شود؛ چون قطع شدن این کار وسط راه می‌تواند مودم را از کار بیندازد. برای این کار با مرورگر وارد پنل مودم شو و از بخش Management استفاده کن." to "Firmware upload is deliberately not in the app and is done only from the modem web panel, because interrupting it could brick the modem. Use a browser to open the modem panel, Management section.",
+
 )

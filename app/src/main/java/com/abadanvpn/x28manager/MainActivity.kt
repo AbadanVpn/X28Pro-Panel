@@ -890,7 +890,6 @@ private fun AppContent(store: SecureStore) {
                             forgetPassword = true
                         )
                     }
-                    ConfigBackupCard(activeClient)
                     SystemSwitchesCard(activeClient)
                     FactoryResetCard(activeClient) {
                         clearSession(
