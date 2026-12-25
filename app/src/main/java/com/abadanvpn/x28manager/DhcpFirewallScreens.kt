@@ -7,7 +7,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.OutlinedButton
@@ -825,7 +824,7 @@ private fun ReservationEditDialog(
     var ip by remember { mutableStateOf(reservation.ip) }
     var mac by remember { mutableStateOf(reservation.mac) }
     var error by remember { mutableStateOf<String?>(null) }
-    AlertDialog(
+    AppAlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(tr("رزرو IP")) },
         text = {
@@ -872,7 +871,7 @@ private fun ReservationEditDialog(
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text(tr("انصراف")) }
+            DialogCancelButton(onDismiss)
         }
     )
 }

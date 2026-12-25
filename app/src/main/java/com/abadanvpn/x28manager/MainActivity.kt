@@ -31,7 +31,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
@@ -41,6 +43,7 @@ import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Shapes
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -101,6 +104,48 @@ internal val Accent2 = Color(0xFF818CF8)
 internal val Accent3 = Color(0xFFFB923C)
 internal val Muted = Color(0xFF94A3B8)
 
+/**
+ * Every dialog in the app goes through here so secondary windows match
+ * the main glass-navy theme (same navy surface, 24dp corners and
+ * gradient border as [SectionCard]) instead of Material's default grey.
+ */
+@Composable
+internal fun AppAlertDialog(
+    onDismissRequest: () -> Unit,
+    title: @Composable (() -> Unit)? = null,
+    text: @Composable (() -> Unit)? = null,
+    confirmButton: @Composable () -> Unit,
+    dismissButton: @Composable (() -> Unit)? = null
+) {
+    AlertDialog(
+        onDismissRequest = onDismissRequest,
+        title = title,
+        text = text,
+        confirmButton = confirmButton,
+        dismissButton = dismissButton,
+        modifier = Modifier.border(
+            1.dp,
+            Brush.linearGradient(
+                listOf(Color(0x665EA8FF), Color(0x22818CF8), Color(0x33FB923C))
+            ),
+            RoundedCornerShape(24.dp)
+        ),
+        shape = RoundedCornerShape(24.dp),
+        containerColor = Color(0xFF0D1730),
+        titleContentColor = Color.White,
+        textContentColor = Color(0xFFCBD5E1),
+        tonalElevation = 0.dp
+    )
+}
+
+/** Muted cancel/dismiss button used inside dialogs. */
+@Composable
+internal fun DialogCancelButton(onClick: () -> Unit, label: String = tr("انصراف")) {
+    TextButton(
+        onClick = onClick,
+        colors = ButtonDefaults.textButtonColors(contentColor = Muted)
+    ) { Text(label) }
+}
 
 /** Eye toggle shown inside every password field. */
 @Composable
@@ -178,10 +223,38 @@ class MainActivity : ComponentActivity() {
                     surfaceVariant = Color(0xFF16213A),
                     onSurfaceVariant = Color(0xFFCBD5E1),
                     outline = Color(0xFF475569),
+                    outlineVariant = Color(0xFF2A3A5C),
                     background = Bg,
                     surface = CardBg,
                     onBackground = Color.White,
-                    onSurface = Color.White
+                    onSurface = Color.White,
+                    // Dialogs/menus/text-fields use the surface-container
+                    // roles; keep them navy glass, not Material grey.
+                    surfaceDim = Color(0xFF070D1F),
+                    surfaceBright = Color(0xFF1B2A4A),
+                    surfaceContainerLowest = Color(0xFF050A18),
+                    surfaceContainerLow = Color(0xFF0A1128),
+                    surfaceContainer = Color(0xFF0D1730),
+                    surfaceContainerHigh = Color(0xFF111E3C),
+                    surfaceContainerHighest = Color(0xFF16264A),
+                    primaryContainer = Color(0xFF1E3A8A),
+                    onPrimaryContainer = Color(0xFFDBEAFE),
+                    secondaryContainer = Color(0xFF1E2A4A),
+                    onSecondaryContainer = Color(0xFFE0E7FF),
+                    tertiary = Accent3,
+                    onTertiary = Color.White,
+                    error = Color(0xFFFCA5A5),
+                    onError = Color(0xFF450A0A),
+                    errorContainer = Color(0xFF3B1420),
+                    onErrorContainer = Color(0xFFFECACA),
+                    scrim = Color(0xCC02040A)
+                ),
+                shapes = Shapes(
+                    extraSmall = RoundedCornerShape(8.dp),
+                    small = RoundedCornerShape(12.dp),
+                    medium = RoundedCornerShape(16.dp),
+                    large = RoundedCornerShape(24.dp),
+                    extraLarge = RoundedCornerShape(24.dp)
                 ),
                 typography = MaterialTheme.typography.copy(
                     bodyLarge = MaterialTheme.typography.bodyLarge.copy(fontFamily = Vazir),

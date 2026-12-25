@@ -9,7 +9,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -1918,7 +1917,7 @@ private fun PhonebookEditDialog(
     }
     var error by remember(contact) { mutableStateOf<String?>(null) }
 
-    AlertDialog(
+    AppAlertDialog(
         onDismissRequest = onDismiss,
         title = {
             Text(if (contact == null) tr("افزودن مخاطب") else tr("ویرایش مخاطب"))
@@ -2026,7 +2025,7 @@ private fun PhonebookEditDialog(
             }) { Text(tr("ذخیره")) }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text(tr("انصراف")) }
+            DialogCancelButton(onDismiss)
         }
     )
 }

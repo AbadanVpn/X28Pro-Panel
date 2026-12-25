@@ -9,7 +9,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.OutlinedButton
@@ -57,7 +56,7 @@ internal fun ConfirmDialog(
     onDismiss: () -> Unit,
     onConfirm: () -> Unit
 ) {
-    AlertDialog(
+    AppAlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(tr(title)) },
         text = { Text(text) },
@@ -65,7 +64,7 @@ internal fun ConfirmDialog(
             Button(onClick = onConfirm) { Text(confirmLabel) }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text(tr("انصراف")) }
+            DialogCancelButton(onDismiss)
         }
     )
 }
@@ -940,7 +939,7 @@ private fun ApnEditDialog(
     // values returned by the modem are preserved untouched on save.
     var error by remember { mutableStateOf<String?>(null) }
 
-    AlertDialog(
+    AppAlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(tr("ویرایش APN")) },
         text = {
@@ -989,7 +988,7 @@ private fun ApnEditDialog(
             }) { Text(tr("ثبت در لیست")) }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text(tr("انصراف")) }
+            DialogCancelButton(onDismiss)
         }
     )
 }

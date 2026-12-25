@@ -9,7 +9,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilterChip
@@ -787,7 +786,7 @@ private fun FwRuleEditDialog(
         }
     }
     var error by remember(rule) { mutableStateOf<String?>(null) }
-    AlertDialog(
+    AppAlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(tr(title)) },
         text = {
@@ -821,7 +820,7 @@ private fun FwRuleEditDialog(
             }) { Text(tr("ثبت در لیست")) }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text(tr("انصراف")) }
+            DialogCancelButton(onDismiss)
         }
     )
 }
