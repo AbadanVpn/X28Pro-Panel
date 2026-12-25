@@ -418,8 +418,12 @@ private fun wifiDefaultPayload(
             payload.put(k, extra.get(k))
         }
     }
+    val omitKey = spec.omitWhenSwitchOff
     spec.fields.forEach { field ->
         if (field.type == FType.READONLY) return@forEach
+        if (omitKey != null && sw01(values[omitKey]) == "0" && field.key != omitKey) {
+            return@forEach
+        }
         val raw = values[field.key].orEmpty()
         when {
             field.key in numericKeys && shouldNormalizeDigits(field.key) -> {
@@ -5720,4 +5724,191 @@ internal fun NrThresholdCard(client: ModemClient) {
         },
         successCheck = { wifiSuccessTruthy(it) }
     )
+}
+
+/** Multiple APN (panel APN Settings > Multiple APN), cmd 130. */
+@Composable
+internal fun MultiApnCard(client: ModemClient) {
+    DynamicIndexedCard(
+        client = client, cmd = 130, title = "APN چندگانه (Multiple APN)",
+        note = tr("APNهای اضافی پنل؛ پروفایل فعال با آن‌ها اشتباه نشود."),
+        indexBase = 1, allowAddRemove = false, requireNonEmptyCount = true,
+        getExtra = JSONObject().put("methods", "GET"), counterKey = "multiApnNum",
+        detectCount = { normInt(it?.optString("multiApnNum")) ?: -1 },
+        fieldsFor = { i -> listOf(
+            sw("apnSwitch$i", tr("APN %s فعال باشد").format(i)),
+            tx("apnProfileName$i", tr("APN %s — نام پروفایل").format(i)),
+            sw("apnNat$i", tr("APN %s — NAT").format(i)),
+            tx("apnName$i", tr("APN %s — نام APN").format(i)),
+            nm("apnMTU$i", tr("APN %s — MTU").format(i)),
+            ch("pppType$i", tr("APN %s — نوع IP").format(i), *ipVersionOptions),
+            ch("authType$i", tr("APN %s — احراز هویت").format(i),
+                "0" to "بدون احراز هویت", "1" to "PAP", "2" to "CHAP", "3" to "PAP/CHAP"),
+            tx("pppUsername$i", tr("APN %s — نام کاربری").format(i)),
+            pw("pppPasswd$i", tr("APN %s — رمز").format(i))
+        ) },
+        validatorFor = { values, count, _ ->
+            (1..count).firstNotNullOfOrNull { i ->
+                if (values["apnSwitch$i"] != "1") null else {
+                    val mtu = normInt(values["apnMTU$i"])
+                    when {
+                        values["apnProfileName$i"].orEmpty().isBlank() ->
+                            tr("نام پروفایل APN فعال لازم است.")
+                        mtu == null || mtu !in 576..1500 ->
+                            tr("MTU APN باید بین ۵۷۶ تا ۱۵۰۰ باشد.")
+                        else -> null
+                    }
+                }
+            }
+        },
+        successCheck = { wifiMessageZero(it) },
+        buildPayloadFor = { values, count, _ ->
+            val p = JSONObject()
+            for (i in 1..count) {
+                p.put("apnSwitch$i", sw01(values["apnSwitch$i"]))
+                p.put("apnProfileName$i", values["apnProfileName$i"].orEmpty())
+                p.put("apnNat$i", sw01(values["apnNat$i"]))
+                p.put("apnName$i", norm(values["apnName$i"]))
+                p.put("apnMTU$i", norm(values["apnMTU$i"]))
+                p.put("pppType$i", values["pppType$i"].orEmpty())
+                p.put("authType$i", values["authType$i"].orEmpty())
+                p.put("pppUsername$i", values["pppUsername$i"].orEmpty())
+                p.put("pppPasswd$i", values["pppPasswd$i"].orEmpty())
+            }
+            p
+        }
+    )
+}
+
+/** Multiple DHCP (panel Device > DHCP > Multiple DHCP), cmd 289. Count from lanMark bits. */
+internal fun multiDhcpCount(lanMark: String?): Int {
+    val v = lanMark?.trim()?.toLongOrNull(16) ?: return -1
+    val low = (v and 0xFFFF).toString(2)
+    return if (low == "0") 0 else low.length - 1
+}
+
+@Composable
+internal fun MultiDhcpCard(client: ModemClient) {
+    DynamicIndexedCard(
+        client = client, cmd = 289, title = "DHCP چندگانه (Multiple DHCP)",
+        note = tr("هشدار: تغییر شبکه‌های LAN اضافی می‌تواند دسترسی به پنل را قطع کند."),
+        indexBase = 1, allowAddRemove = false, requireNonEmptyCount = true,
+        getExtra = JSONObject().put("methods", "GET"),
+        requiredExtraKeys = setOf("lanMark"),
+        confirmText = tr("هشدار جدی: DHCP چندگانه روی مودم اعمال می‌شود؛ تنظیم اشتباه دسترسی به پنل را قطع می‌کند."),
+        detectCount = { multiDhcpCount(it?.optString("lanMark")) },
+        fieldsFor = { i -> listOf(
+            tx("lanIp$i", tr("LAN %s — IP مودم").format(i)),
+            tx("netMask$i", tr("LAN %s — ماسک شبکه").format(i)),
+            sw("dhcpServer$i", tr("LAN %s — سرور DHCP").format(i)),
+            tx("mainDns$i", tr("LAN %s — DNS اصلی").format(i)),
+            tx("viceDns$i", tr("LAN %s — DNS دوم").format(i)),
+            tx("ipBegin$i", tr("LAN %s — شروع بازه").format(i)),
+            tx("ipEnd$i", tr("LAN %s — پایان بازه").format(i)),
+            nm("expireTime$i", tr("LAN %s — مدت اجاره (ساعت)").format(i)),
+            ch("ipv6_mode$i", tr("LAN %s — حالت IPv6").format(i),
+                "0" to "بدون حالت (Stateless)", "1" to "با حالت (Stateful)", "2" to "SLAAC"),
+            tx("ipv6_startIp$i", tr("LAN %s — شروع IPv6").format(i)),
+            tx("ipv6_endIp$i", tr("LAN %s — پایان IPv6").format(i)),
+            tx("ipv6_main_dns$i", tr("LAN %s — DNS اصلی IPv6").format(i)),
+            tx("ipv6_vice_dns$i", tr("LAN %s — DNS دوم IPv6").format(i)),
+            tx("bindPort$i", tr("LAN %s — پورت‌های متصل (هگز، مثل پنل)").format(i))
+        ) },
+        validatorFor = { values, count, _ ->
+            (1..count).firstNotNullOfOrNull { i ->
+                val exp = norm(values["expireTime$i"]).removeSuffix("h").toIntOrNull()
+                when {
+                    !Validators.isValidIpv4(norm(values["lanIp$i"])) ||
+                        !isValidNetmask(values["netMask$i"]) ->
+                        tr("IP یا ماسک یکی از LANها درست نیست.")
+                    values["dhcpServer$i"] == "1" &&
+                        (!Validators.isValidIpv4(norm(values["ipBegin$i"])) ||
+                            !Validators.isValidIpv4(norm(values["ipEnd$i"])) ||
+                            exp == null || exp !in 1..168) ->
+                        tr("بازه‌ی DHCP یا مدت اجاره‌ی یکی از LANها درست نیست.")
+                    else -> null
+                }
+            }
+        },
+        successCheck = { wifiFlagIs(it, "0") },
+        buildPayloadFor = { values, count, loaded ->
+            val p = JSONObject()
+            // Preserve lanMark exactly (count/bindings unchanged by this form).
+            p.put("lanMark", loaded?.optString("lanMark").orEmpty())
+            for (i in 1..count) {
+                p.put("lanIp$i", norm(values["lanIp$i"]))
+                p.put("netMask$i", norm(values["netMask$i"]))
+                p.put("dhcpServer$i", if (values["dhcpServer$i"] == "1") 1 else 0)
+                p.put("mainDns$i", norm(values["mainDns$i"]))
+                p.put("viceDns$i", norm(values["viceDns$i"]))
+                p.put("ipBegin$i", norm(values["ipBegin$i"]))
+                p.put("ipEnd$i", norm(values["ipEnd$i"]))
+                p.put("expireTime$i", norm(values["expireTime$i"]).removeSuffix("h") + "h")
+                p.put("ipv6_mode$i", values["ipv6_mode$i"].orEmpty().ifEmpty { "0" })
+                p.put("ipv6_startIp$i", norm(values["ipv6_startIp$i"]))
+                p.put("ipv6_endIp$i", norm(values["ipv6_endIp$i"]))
+                p.put("ipv6_main_dns$i", norm(values["ipv6_main_dns$i"]))
+                p.put("ipv6_vice_dns$i", norm(values["ipv6_vice_dns$i"]))
+                val bp = norm(values["bindPort$i"])
+                if (bp.isNotEmpty()) p.put("bindPort$i", bp)
+            }
+            p
+        }
+    )
+}
+
+/** IPSec VPN (panel Device > VPN > IPSec), cmd 281 subcmd 0; success flag=="1". */
+@Composable
+internal fun IpsecCard(client: ModemClient) {
+    WifiFormCard(
+        client,
+        FormSpec(
+            title = "VPN آی‌پی‌سک (IPSec)", cmd = 281,
+            getExtra = JSONObject().put("subcmd", 0),
+            postExtra = JSONObject().put("subcmd", 0),
+            omitWhenSwitchOff = "ipsecSwitch",
+            note = "با GRE/L2TPv3/VXLAN و VPN دیگر هم‌زمان فعال نمی‌شود؛ پنل خودش جلوی تداخل را می‌گیرد.",
+            fields = listOf(
+                sw("ipsecSwitch", "IPSec فعال باشد"),
+                tx("ruleName", "نام قانون"),
+                ch("connectType", "نوع اتصال", "tunnel" to "تونل", "transport" to "انتقال"),
+                nm("mtu", "MTU"),
+                tx("localIp", "IP محلی"), tx("localSubnetIp", "زیرشبکه‌ی محلی"),
+                tx("localMask", "ماسک محلی", "255.255.255.0"),
+                tx("peerIp", "IP طرف مقابل"), tx("peerSubnetIp", "زیرشبکه‌ی طرف مقابل"),
+                tx("peerMask", "ماسک طرف مقابل", "255.255.255.0"),
+                ch("ikeVersion", "نسخه‌ی IKE", "1" to "IKEv1", "2" to "IKEv2"),
+                tx("ikeEncrypt", "رمزنگاری IKE"), tx("ikeDic", "احراز IKE"),
+                pw("preshare", "کلید مشترک (PSK)"),
+                tx("ikeGroup", "گروه IKE"), nm("ikeLifeTime", "عمر IKE (ساعت)"),
+                sw("ikeDpdSwitch", "تشخیص قطع همتا (DPD)"),
+                nm("ikeDpddelay", "فاصله‌ی DPD"), nm("ikeDpdtimeout", "مهلت DPD"),
+                nm("lifeTime", "عمر IPsec (ساعت)"),
+                tx("encrypt", "رمزنگاری IPsec"), tx("dic", "احراز IPsec"),
+                tx("group", "گروه PFS")
+            )
+        ),
+        validator = { v ->
+            if (v["ipsecSwitch"] != "1") null else {
+                val mtu = normInt(v["mtu"])
+                when {
+                    v["ruleName"].orEmpty().isBlank() -> tr("نام قانون IPSec لازم است.")
+                    mtu == null || mtu !in 1..1500 -> tr("MTU باید بین ۱ تا ۱۵۰۰ باشد.")
+                    !Validators.isValidIpv4(norm(v["peerIp"])) ->
+                        tr("IP طرف مقابل IPSec درست نیست.")
+                    v["connectType"] == "tunnel" &&
+                        (!Validators.isValidIpv4(norm(v["localIp"])) ||
+                            !Validators.isValidIpv4(norm(v["localSubnetIp"])) ||
+                            !isValidNetmask(v["localMask"]) ||
+                            !Validators.isValidIpv4(norm(v["peerSubnetIp"])) ||
+                            !isValidNetmask(v["peerMask"])) ->
+                        tr("آدرس‌ها یا ماسک‌های تونل IPSec درست نیستند.")
+                    else -> null
+                }
+            }
+        },
+        successCheck = { wifiFlagIs(it, "1") },
+        requiredKeys = setOf("ipsecSwitch")
+    )
+    InfoCard(client, 281, "وضعیت IPSec", JSONObject().put("subcmd", 1))
 }

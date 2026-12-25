@@ -685,16 +685,16 @@ private fun AppContent(store: SecureStore) {
     val activeClient = client!!
     val groups = listOf(
         tr("داشبورد") to listOf(tr("داشبورد")),
-        tr("وضعیت سیستم") to listOf(tr("اطلاعات شبکه"), tr("دستگاه‌ها"), tr("دکل‌های همسایه"), tr("کالیبراسیون"), tr("تشخیص")),
-        tr("اینترنت") to listOf(tr("تنظیمات شبکه"), "APN", tr("سیم‌کارت"), "eSIM", tr("ترافیک"), tr("اپراتور و PLMN"), tr("دیتای موبایل")),
-        tr("وای‌فای") to listOf(tr("اصلی"), tr("SSID اضافی"), tr("پیشرفته"), tr("WPS و لیست مک"), tr("پوشش و NFC")),
-        tr("دستگاه") to listOf(tr("DHCP و رزرو"), tr("VLAN و مسیریابی"), tr("دما"), tr("VPN و تونل"), tr("صدا"), tr("TR069 و TR369"), tr("پورتال و خواب و SNMP و تبادل"), tr("IP Passthrough و چند WAN"), tr("پیشرفته"), tr("آنلاک سیم"), tr("MESH و آنتن")),
+        tr("وضعیت سیستم") to listOf(tr("اطلاعات WAN"), tr("اطلاعات DHCP"), tr("اطلاعات وای‌فای ۲٫۴"), tr("اطلاعات وای‌فای ۵"), tr("اطلاعات دستگاه"), tr("اطلاعات تشخیص")),
+        tr("اینترنت") to listOf(tr("تنظیمات شبکه"), tr("تنظیمات APN"), tr("عملکرد سیم‌کارت"), tr("نحوه‌ی نمایش 4G/5G"), tr("پیکربندی UE"), tr("تنظیمات ترافیک")),
+        tr("وای‌فای") to listOf(tr("تنظیمات ۲٫۴ گیگاهرتز"), tr("پیشرفته ۲٫۴ گیگاهرتز"), tr("تنظیمات ۵ گیگاهرتز"), tr("پیشرفته ۵ گیگاهرتز"), "WPS", tr("لیست سیاه/سفید"), tr("پوشش و NFC")),
+        tr("دستگاه") to listOf("DHCP", "VLAN", tr("مسیریابی"), tr("دمای هوشمند"), "VPN", tr("صدا"), "TR069", "TR369", tr("پورتال اختصاصی"), tr("خواب خودکار"), "SNMP", tr("تبادل"), "IP Passthrough", tr("پیشرفته"), tr("آنلاک سیم"), "MESH", tr("آنتن هوشمند")),
         "USSD" to listOf("USSD"),
         tr("پیامک") to listOf(tr("پیامک")),
         tr("دفترچه تلفن") to listOf(tr("دفترچه تلفن")),
-        tr("فایروال") to listOf(tr("کلید و DMZ و فوروارد پورت"), tr("فیلترها"), tr("پیشرفته فایروال")),
+        tr("فایروال") to listOf(tr("کلید فایروال"), "DMZ", tr("فوروارد پورت"), tr("قانون‌های فیلتر"), tr("فیلتر URL"), tr("اتصال IP و مک"), "DDOS", tr("محدودیت سرعت"), tr("شتاب‌دهنده‌ی بازی"), "UPNP", tr("وب از راه دور"), tr("کنترل دسترسی")),
         tr("والدین") to listOf(tr("کنترل والدین")),
-        tr("مدیریت") to listOf(tr("تنظیمات سیستم"), tr("زمان و DST"), tr("زمان‌بندی"), tr("لاگ"), tr("به‌روزرسانی"), tr("دستور AT"), tr("ابزار تشخیص"), tr("ری‌استارت"))
+        tr("مدیریت") to listOf(tr("تنظیمات سیستم"), tr("زمان‌بندی"), tr("لاگ سیستم"), tr("خروجی لاگ"), tr("اطلاعات لاگ"), tr("به‌روزرسانی سیستم"), "FOTA", tr("به‌روزرسانی خودکار"), tr("دستور AT"), tr("تشخیص"), tr("خودآزمایی دستگاه"), tr("ری‌استارت"))
     )
     Box(modifier = Modifier.fillMaxSize()) {
     Column(modifier = Modifier.fillMaxSize()) {
@@ -812,102 +812,87 @@ private fun AppContent(store: SecureStore) {
         ) {
             when (tab to subTab) {
                 0 to 0 -> { DashboardTab(results); StatusExtrasCard(activeClient, results) }
-                1 to 0 -> InfoTab(results)
+                1 to 0 -> { InfoTab(results); NeighborCard(activeClient) }
                 1 to 1 -> DevicesTab(results)
-                1 to 2 -> NeighborCard(activeClient)
-                1 to 3 -> CalibrationCard(activeClient)
-                1 to 4 -> DiagnosticsTab(context, ip, activeClient.level, results)
-                2 to 0 -> { NetworkModeCard(activeClient); NetworkExtrasCard(activeClient) }
-                2 to 1 -> ApnTab(activeClient)
-                2 to 2 -> { SimPinCard(activeClient); SimSwitchCard(activeClient); DisplaySolutionCard(activeClient); UeConfigCard(activeClient) }
-                2 to 3 -> EsimCard(activeClient)
-                2 to 4 -> TrafficCard(activeClient)
-                2 to 5 -> PlmnCard(activeClient)
-                2 to 6 -> NetworkSystemTab(activeClient, results, showReboot = false) {}
+                1 to 2 -> DevicesTab(results)
+                1 to 3 -> DevicesTab(results)
+                1 to 4 -> InfoTab(results)
+                1 to 5 -> { CalibrationCard(activeClient); DiagnosticsTab(context, ip, activeClient.level, results) }
+                2 to 0 -> { NetworkModeCard(activeClient); NetworkExtrasCard(activeClient); PlmnCard(activeClient); NetworkSystemTab(activeClient, results, showReboot = false) {} }
+                2 to 1 -> { ApnTab(activeClient); MultiApnCard(activeClient) }
+                2 to 2 -> { SimPinCard(activeClient); SimSwitchCard(activeClient); EsimCard(activeClient) }
+                2 to 3 -> DisplaySolutionCard(activeClient)
+                2 to 4 -> { UeConfigCard(activeClient); NrThresholdCard(activeClient) }
+                2 to 5 -> TrafficCard(activeClient)
                 3 to 0 -> {
-                    WifiSettingsTab(
-                        activeClient,
-                        onSaved = { wifiQrRefresh++ }
-                    )
+                    WifiSettingsTab(activeClient, onSaved = { wifiQrRefresh++ })
                     key(wifiQrRefresh) { WifiQrCard(activeClient) }
-                }
-                3 to 1 -> {
                     AuxSsidCard(activeClient, 2, 1, tr("SSID اضافی ۱ — ۲٫۴ گیگاهرتز"))
                     AuxSsidCard(activeClient, 2, 2, tr("SSID اضافی ۲ — ۲٫۴ گیگاهرتز"))
                     AuxSsidCard(activeClient, 2, 3, tr("SSID اضافی ۳ — ۲٫۴ گیگاهرتز"))
+                }
+                3 to 1 -> WifiAdvancedCard(activeClient, 230, tr("وای‌فای پیشرفته ۲٫۴ گیگاهرتز"), false)
+                3 to 2 -> {
                     AuxSsidCard(activeClient, 211, 1, tr("SSID اضافی ۱ — ۵ گیگاهرتز"))
                     AuxSsidCard(activeClient, 211, 2, tr("SSID اضافی ۲ — ۵ گیگاهرتز"))
                     AuxSsidCard(activeClient, 211, 3, tr("SSID اضافی ۳ — ۵ گیگاهرتز"))
                 }
-                3 to 2 -> {
-                    WifiAdvancedCard(activeClient, 230, tr("وای‌فای پیشرفته ۲٫۴ گیگاهرتز"), false)
-                    WifiAdvancedCard(activeClient, 231, tr("وای‌فای پیشرفته ۵ گیگاهرتز"), true)
-                    TpcCard(activeClient)
-                }
-                3 to 3 -> {
-                    WpsCard(activeClient, 0, tr("WPS — ۲٫۴ گیگاهرتز"))
-                    WpsCard(activeClient, 1, tr("WPS — ۵ گیگاهرتز"))
-                    WifiMacListCard(activeClient, "1", tr("لیست سیاه/سفید مک — ۲٫۴ گیگاهرتز"))
-                    WifiMacListCard(activeClient, "0", tr("لیست سیاه/سفید مک — ۵ گیگاهرتز"))
-                }
-                3 to 4 -> { WifiPowerCard(activeClient); NfcCard(activeClient) }
-                4 to 0 -> { DhcpCard(activeClient); ReservationCard(activeClient) }
-                4 to 1 -> { VlanCard(activeClient); RouteCard(activeClient) }
-                4 to 2 -> TemperatureCard(activeClient)
-                4 to 3 -> { VpnCard(activeClient); GreCard(activeClient); L2tpv3Card(activeClient); VxlanCard(activeClient); SliceCard(activeClient) }
-                4 to 4 -> VoiceCard(activeClient)
-                4 to 5 -> { Tr069Card(activeClient); Tr369Card(activeClient) }
-                4 to 6 -> { PortalCard(activeClient); AutoSleepCard(activeClient); SnmpCard(activeClient); ExchangeCard(activeClient) }
-                4 to 7 -> { IpPassthroughCard(activeClient); MultiWanCard(activeClient); NetChangeCard(activeClient) }
-                4 to 8 -> {
-                    DdnsCard(activeClient); BandLockCard(activeClient); PciLockCard(activeClient)
-                    AlgCard(activeClient); ArpAgingCard(activeClient)
-                    NrThresholdCard(activeClient); WanLinkDetectCard(activeClient)
-                }
-                4 to 9 -> SimUnlockCard(activeClient)
-                4 to 10 -> { MeshCard(activeClient); AntennaCard(activeClient) }
+                3 to 3 -> { WifiAdvancedCard(activeClient, 231, tr("وای‌فای پیشرفته ۵ گیگاهرتز"), true); TpcCard(activeClient) }
+                3 to 4 -> { WpsCard(activeClient, 0, tr("WPS — ۲٫۴ گیگاهرتز")); WpsCard(activeClient, 1, tr("WPS — ۵ گیگاهرتز")) }
+                3 to 5 -> { WifiMacListCard(activeClient, "1", tr("لیست سیاه/سفید مک — ۲٫۴ گیگاهرتز")); WifiMacListCard(activeClient, "0", tr("لیست سیاه/سفید مک — ۵ گیگاهرتز")) }
+                3 to 6 -> { WifiPowerCard(activeClient); NfcCard(activeClient) }
+                4 to 0 -> { DhcpCard(activeClient); ReservationCard(activeClient); MultiDhcpCard(activeClient) }
+                4 to 1 -> VlanCard(activeClient)
+                4 to 2 -> { RouteCard(activeClient); ArpAgingCard(activeClient) }
+                4 to 3 -> TemperatureCard(activeClient)
+                4 to 4 -> { VpnCard(activeClient); GreCard(activeClient); L2tpv3Card(activeClient); VxlanCard(activeClient); IpsecCard(activeClient); SliceCard(activeClient) }
+                4 to 5 -> VoiceCard(activeClient)
+                4 to 6 -> Tr069Card(activeClient)
+                4 to 7 -> Tr369Card(activeClient)
+                4 to 8 -> PortalCard(activeClient)
+                4 to 9 -> AutoSleepCard(activeClient)
+                4 to 10 -> SnmpCard(activeClient)
+                4 to 11 -> ExchangeCard(activeClient)
+                4 to 12 -> IpPassthroughCard(activeClient)
+                4 to 13 -> { DdnsCard(activeClient); BandLockCard(activeClient); PciLockCard(activeClient); AlgCard(activeClient); MultiWanCard(activeClient); NetChangeCard(activeClient); WanLinkDetectCard(activeClient) }
+                4 to 14 -> SimUnlockCard(activeClient)
+                4 to 15 -> MeshCard(activeClient)
+                4 to 16 -> AntennaCard(activeClient)
                 5 to 0 -> UssdCard(activeClient)
                 6 to 0 -> SmsUssdTab(activeClient, showUssd = false)
                 7 to 0 -> PhonebookTab(activeClient)
-                8 to 0 -> {
-                    FirewallSwitchCard(activeClient); DmzCard(activeClient)
-                    PortForwardCard(activeClient)
-                }
-                8 to 1 -> FiltersTab(activeClient)
-                8 to 2 -> {
-                    IpMacBindingCard(activeClient); DdosCard(activeClient); SpeedLimitCard(activeClient)
-                    GameAccelCard(activeClient); UpnpCard(activeClient); RemoteWebCard(activeClient); AccessControlCard(activeClient)
-                    AclCard(activeClient); StaticArpCard(activeClient); DefaultFilterCard(activeClient)
-                }
+                8 to 0 -> FirewallSwitchCard(activeClient)
+                8 to 1 -> DmzCard(activeClient)
+                8 to 2 -> PortForwardCard(activeClient)
+                8 to 3 -> FiltersTab(activeClient)
+                8 to 4 -> FiltersTab(activeClient)
+                8 to 5 -> IpMacBindingCard(activeClient)
+                8 to 6 -> DdosCard(activeClient)
+                8 to 7 -> SpeedLimitCard(activeClient)
+                8 to 8 -> GameAccelCard(activeClient)
+                8 to 9 -> UpnpCard(activeClient)
+                8 to 10 -> RemoteWebCard(activeClient)
+                8 to 11 -> { AccessControlCard(activeClient); AclCard(activeClient); StaticArpCard(activeClient); DefaultFilterCard(activeClient) }
                 9 to 0 -> ParentalTab(activeClient)
                 10 to 0 -> {
-                    UsernameCard(activeClient) { message ->
-                        clearSession(message)
-                    }
-                    ChangePasswordCard(activeClient) {
-                        clearSession(
-                            tr("نشست بسته شد؛ دوباره وارد شو."),
-                            forgetPassword = true
-                        )
-                    }
-                    SystemSwitchesCard(activeClient)
-                    FactoryResetCard(activeClient) {
-                        clearSession(
-                            tr("نشست بسته شد؛ دوباره وارد شو."),
-                            forgetPassword = true
-                        )
-                    }
+                    ChangePasswordCard(activeClient) { clearSession(tr("نشست بسته شد؛ دوباره وارد شو."), forgetPassword = true) }
+                    UsernameCard(activeClient) { message -> clearSession(message) }
+                    TimeCard(activeClient); DstCard(activeClient)
+                    FactoryResetCard(activeClient) { clearSession(tr("نشست بسته شد؛ دوباره وارد شو."), forgetPassword = true) }
+                    SystemSwitchesCard(activeClient); SfpCard(activeClient)
                 }
-                10 to 1 -> { TimeCard(activeClient); DstCard(activeClient); SfpCard(activeClient) }
-                10 to 2 -> { ScheduleRebootCard(activeClient); WifiScheduleCard(activeClient) }
+                10 to 1 -> { ScheduleRebootCard(activeClient); WifiScheduleCard(activeClient) }
+                10 to 2 -> LogsCard(activeClient)
                 10 to 3 -> LogsCard(activeClient)
-                10 to 4 -> { FotaCard(activeClient); AutoUpgradeCard(activeClient); FirmwareNoteCard() }
-                10 to 5 -> AtCommandCard(activeClient)
-                10 to 6 -> { DiagnosisCard(activeClient); SelfCheckCard(activeClient) }
-                10 to 7 -> NetworkSystemTab(activeClient, results, showData = false) {
-                    clearSession(
-                        tr("مودم در حال ری‌استارت است؛ حدود دو دقیقه صبر کن و دوباره وارد شو.")
-                    )
+                10 to 4 -> LogsCard(activeClient)
+                10 to 5 -> FirmwareNoteCard()
+                10 to 6 -> FotaCard(activeClient)
+                10 to 7 -> AutoUpgradeCard(activeClient)
+                10 to 8 -> AtCommandCard(activeClient)
+                10 to 9 -> DiagnosisCard(activeClient)
+                10 to 10 -> SelfCheckCard(activeClient)
+                10 to 11 -> NetworkSystemTab(activeClient, results, showData = false) {
+                    clearSession(tr("مودم در حال ری‌استارت است؛ حدود دو دقیقه صبر کن و دوباره وارد شو."))
                 }
                 else -> DashboardTab(results)
             }
