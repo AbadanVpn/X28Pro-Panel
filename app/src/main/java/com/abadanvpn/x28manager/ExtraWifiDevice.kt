@@ -849,9 +849,11 @@ private fun DynamicIndexedCard(
             Text(tr(note), color = Muted, fontSize = 13.sp)
             Spacer(Modifier.height(6.dp))
         }
-        if (requireNonEmptyCount && count == 0) {
+        if (count == 0 && loadedOk) {
+            // Empty list is a normal state (e.g. no extra LAN yet),
+            // not an error: neutral note, Add stays available.
             Text(
-                tr("مودم هیچ موردی گزارش نکرد؛ ذخیره غیرفعال است."),
+                tr("موردی ثبت نشده است؛ با دکمه‌ی افزودن می‌توانی اضافه کنی."),
                 color = Muted, fontSize = 13.sp
             )
             Spacer(Modifier.height(6.dp))
@@ -2209,9 +2211,9 @@ internal fun QrImage(payload: String) {
     }
 }
 
-/** Wi-Fi QR code image + copyable payload text for both bands. */
+/** Wi-Fi QR code image + copyable payload text for one band (cmd 2 or 211). */
 @Composable
-internal fun WifiQrCard(client: ModemClient) {
+internal fun WifiQrCard(client: ModemClient, cmd: Int) {
     val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
     var payloads by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
@@ -2225,7 +2227,7 @@ internal fun WifiQrCard(client: ModemClient) {
     suspend fun load() {
         busy = true
         val out = mutableListOf<Pair<String, String>>()
-        for ((cmd, label) in listOf(2 to "وای‌فای ۲٫۴ گیگاهرتز", 211 to "وای‌فای ۵ گیگاهرتز")) {
+        for ((cmd, label) in listOf(cmd to if (cmd == 2) "وای‌فای ۲٫۴ گیگاهرتز" else "وای‌فای ۵ گیگاهرتز")) {
             val result = withContext(Dispatchers.IO) {
                 client.getCmd(cmd, label, JSONObject().put("subcmd", 0))
             }
@@ -5732,7 +5734,7 @@ internal fun MultiApnCard(client: ModemClient) {
     DynamicIndexedCard(
         client = client, cmd = 130, title = "APN چندگانه (Multiple APN)",
         note = tr("APNهای اضافی پنل؛ پروفایل فعال با آن‌ها اشتباه نشود."),
-        indexBase = 1, allowAddRemove = false, requireNonEmptyCount = true,
+        indexBase = 1, allowAddRemove = true, maxCount = 15,
         getExtra = JSONObject().put("methods", "GET"), counterKey = "multiApnNum",
         detectCount = { normInt(it?.optString("multiApnNum")) ?: -1 },
         fieldsFor = { i -> listOf(
@@ -5787,25 +5789,34 @@ internal fun multiDhcpCount(lanMark: String?): Int {
     return if (low == "0") 0 else low.length - 1
 }
 
+/** lanMark for [count] extra LANs: low bits all-ones (panel appends
+ * "1" per add), VLAN high part preserved from the loaded value. */
+internal fun multiDhcpLanMark(loaded: String?, count: Int): String {
+    val vlanHex = loaded?.trim()?.dropLast(4)?.toLongOrNull(16)
+        ?.and(0xFFFF)?.toString(16).orEmpty()
+    val low = ((1 shl (count + 1)) - 1).toString(16).padStart(4, '0')
+    return (vlanHex + low).toLongOrNull(16)?.toString(16) ?: low
+}
+
 @Composable
 internal fun MultiDhcpCard(client: ModemClient) {
     DynamicIndexedCard(
         client = client, cmd = 289, title = "DHCP چندگانه (Multiple DHCP)",
         note = tr("هشدار: تغییر شبکه‌های LAN اضافی می‌تواند دسترسی به پنل را قطع کند."),
-        indexBase = 1, allowAddRemove = false, requireNonEmptyCount = true,
+        indexBase = 1, allowAddRemove = true, maxCount = 15,
         getExtra = JSONObject().put("methods", "GET"),
         requiredExtraKeys = setOf("lanMark"),
         confirmText = tr("هشدار جدی: DHCP چندگانه روی مودم اعمال می‌شود؛ تنظیم اشتباه دسترسی به پنل را قطع می‌کند."),
         detectCount = { multiDhcpCount(it?.optString("lanMark")) },
         fieldsFor = { i -> listOf(
             tx("lanIp$i", tr("LAN %s — IP مودم").format(i)),
-            tx("netMask$i", tr("LAN %s — ماسک شبکه").format(i)),
+            tx("netMask$i", tr("LAN %s — ماسک شبکه").format(i), "255.255.255.0"),
             sw("dhcpServer$i", tr("LAN %s — سرور DHCP").format(i)),
             tx("mainDns$i", tr("LAN %s — DNS اصلی").format(i)),
             tx("viceDns$i", tr("LAN %s — DNS دوم").format(i)),
             tx("ipBegin$i", tr("LAN %s — شروع بازه").format(i)),
             tx("ipEnd$i", tr("LAN %s — پایان بازه").format(i)),
-            nm("expireTime$i", tr("LAN %s — مدت اجاره (ساعت)").format(i)),
+            nm("expireTime$i", tr("LAN %s — مدت اجاره (ساعت)").format(i), "24"),
             ch("ipv6_mode$i", tr("LAN %s — حالت IPv6").format(i),
                 "0" to "بدون حالت (Stateless)", "1" to "با حالت (Stateful)", "2" to "SLAAC"),
             tx("ipv6_startIp$i", tr("LAN %s — شروع IPv6").format(i)),
@@ -5833,8 +5844,9 @@ internal fun MultiDhcpCard(client: ModemClient) {
         successCheck = { wifiFlagIs(it, "0") },
         buildPayloadFor = { values, count, loaded ->
             val p = JSONObject()
-            // Preserve lanMark exactly (count/bindings unchanged by this form).
-            p.put("lanMark", loaded?.optString("lanMark").orEmpty())
+            // Panel rebuilds lanMark from the list count, keeping the
+            // VLAN high part (dhcpSettingMulti.js btnSaveList).
+            p.put("lanMark", multiDhcpLanMark(loaded?.optString("lanMark"), count))
             for (i in 1..count) {
                 p.put("lanIp$i", norm(values["lanIp$i"]))
                 p.put("netMask$i", norm(values["netMask$i"]))

@@ -133,20 +133,15 @@ internal fun wifiSaveSames(
 @Composable
 internal fun WifiSettingsTab(
     client: ModemClient,
+    cmd: Int,
     onSaved: () -> Unit = {}
 ) {
-    // Last wifiSames value read from / saved to the modem, shared by
-    // both band cards: toggling unified mode on one band locks or
-    // unlocks the other without waiting for a tab revisit.
-    var sharedSames by remember { mutableStateOf<Boolean?>(null) }
+    // One band per panel page (2.4G page = cmd 2, 5G page = cmd 211);
+    // wifiSames state is read from this band's own response.
+    var sharedSames by remember(cmd) { mutableStateOf<Boolean?>(null) }
     WifiBandCard(
-        client, cmd = 2, title = tr("وای‌فای ۲٫۴ گیگاهرتز"),
-        sharedSames = sharedSames,
-        onSamesKnown = { sharedSames = it },
-        onSaved = onSaved
-    )
-    WifiBandCard(
-        client, cmd = 211, title = tr("وای‌فای ۵ گیگاهرتز"),
+        client, cmd = cmd,
+        title = tr(if (cmd == 2) "وای‌فای ۲٫۴ گیگاهرتز" else "وای‌فای ۵ گیگاهرتز"),
         sharedSames = sharedSames,
         onSamesKnown = { sharedSames = it },
         onSaved = onSaved

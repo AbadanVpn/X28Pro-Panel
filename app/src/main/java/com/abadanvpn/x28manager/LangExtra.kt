@@ -1236,6 +1236,7 @@ internal val EN_EXTRA: Map<String, String> = mapOf(
     "وضعیت تلاش‌ها یا قابلیت آنلاک مشخص نیست؛ آنلاک غیرفعال است." to "Unlock attempts or feature state is unknown; unlocking is disabled.",
     "کد آنلاک باید فقط رقم باشد؛ چیزی فرستاده نشد." to "The unlock code must contain digits only; nothing was sent.",
     "مودم هیچ موردی گزارش نکرد؛ ذخیره غیرفعال است." to "The modem reported no items; saving is disabled.",
+    "موردی ثبت نشده است؛ با دکمه‌ی افزودن می‌توانی اضافه کنی." to "Nothing is configured yet; use Add to create one.",
     "سطح دسترسی نامشخص است؛ تغییر نام کاربری غیرفعال است." to "Access level is unknown; changing the username is disabled.",
     "ادمین" to "admin",
     "کاربر" to "user",

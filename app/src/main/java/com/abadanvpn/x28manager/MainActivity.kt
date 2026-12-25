@@ -825,14 +825,16 @@ private fun AppContent(store: SecureStore) {
                 2 to 4 -> { UeConfigCard(activeClient); NrThresholdCard(activeClient) }
                 2 to 5 -> TrafficCard(activeClient)
                 3 to 0 -> {
-                    WifiSettingsTab(activeClient, onSaved = { wifiQrRefresh++ })
-                    key(wifiQrRefresh) { WifiQrCard(activeClient) }
+                    WifiSettingsTab(activeClient, cmd = 2, onSaved = { wifiQrRefresh++ })
+                    key(wifiQrRefresh) { WifiQrCard(activeClient, cmd = 2) }
                     AuxSsidCard(activeClient, 2, 1, tr("SSID اضافی ۱ — ۲٫۴ گیگاهرتز"))
                     AuxSsidCard(activeClient, 2, 2, tr("SSID اضافی ۲ — ۲٫۴ گیگاهرتز"))
                     AuxSsidCard(activeClient, 2, 3, tr("SSID اضافی ۳ — ۲٫۴ گیگاهرتز"))
                 }
                 3 to 1 -> WifiAdvancedCard(activeClient, 230, tr("وای‌فای پیشرفته ۲٫۴ گیگاهرتز"), false)
                 3 to 2 -> {
+                    WifiSettingsTab(activeClient, cmd = 211, onSaved = { wifiQrRefresh++ })
+                    key(wifiQrRefresh) { WifiQrCard(activeClient, cmd = 211) }
                     AuxSsidCard(activeClient, 211, 1, tr("SSID اضافی ۱ — ۵ گیگاهرتز"))
                     AuxSsidCard(activeClient, 211, 2, tr("SSID اضافی ۲ — ۵ گیگاهرتز"))
                     AuxSsidCard(activeClient, 211, 3, tr("SSID اضافی ۳ — ۵ گیگاهرتز"))
