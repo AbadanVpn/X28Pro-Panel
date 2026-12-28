@@ -134,7 +134,10 @@ class ModemClient(private val context: Context, ipInput: String) {
     var onSessionExpired: (() -> Unit)? = null
     private val expiryNotified = AtomicBoolean(false)
 
-    private val postMutex = ReentrantLock()
+    // Shared per panel IP across client instances: two clients for
+    // the same modem must never POST (and rotate the single-use
+    // token) in parallel.
+    private val postMutex = postLockFor(ip)
 
     /**
      * Network to reach the panel on. Wi-Fi is preferred and bound
@@ -145,8 +148,8 @@ class ModemClient(private val context: Context, ipInput: String) {
      * there is no Wi-Fi to bind to, fail clearly instead of silently
      * sending cleartext panel traffic into the tunnel.
      */
-    private fun modemNetwork(): Network? {
-        val (wifi, vpnActive) = try {
+    private fun scanNetworks(): Pair<Network?, Boolean>? {
+        return try {
             val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE)
                 as ConnectivityManager
             var wifiNetwork: Network? = null
@@ -155,8 +158,6 @@ class ModemClient(private val context: Context, ipInput: String) {
                 val caps = cm.getNetworkCapabilities(network) ?: continue
                 val isVpn = caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
                 if (isVpn) vpn = true
-                // A VPN network must never be picked as the "Wi-Fi"
-                // network even if it also claims the Wi-Fi transport.
                 if (wifiNetwork == null && !isVpn &&
                     caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
                 ) {
@@ -165,12 +166,25 @@ class ModemClient(private val context: Context, ipInput: String) {
             }
             wifiNetwork to vpn
         } catch (e: Exception) {
-            // Cannot inspect networks: keep the previous default-route
-            // behaviour rather than bricking panel access entirely.
-            return null
+            null
         }
-        return when (networkChoice(wifi != null, vpnActive)) {
-            NetworkChoice.WIFI -> wifi
+    }
+
+    private fun modemNetwork(): Network? {
+        var scan = scanNetworks() ?: return null
+        // Wi-Fi briefly disappears while the modem restarts a radio
+        // (e.g. saving WPS): re-scan once after a short wait instead
+        // of falsely reporting "VPN on, modem Wi-Fi not connected".
+        if (networkChoice(scan.first != null, scan.second) ==
+            NetworkChoice.BLOCKED_VPN
+        ) {
+            try { Thread.sleep(1500) } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+            scan = scanNetworks() ?: return null
+        }
+        return when (networkChoice(scan.first != null, scan.second)) {
+            NetworkChoice.WIFI -> scan.first
             NetworkChoice.DEFAULT -> null
             NetworkChoice.BLOCKED_VPN -> throw ModemException(
                 tr(
@@ -215,6 +229,10 @@ class ModemClient(private val context: Context, ipInput: String) {
         var sent = false
         try {
             connection.requestMethod = "POST"
+            // Never follow redirects: the private-IP guard checked the
+            // panel address, and a 307/308 from a LAN impostor must not
+            // replay the body (session/token/password hash) elsewhere.
+            connection.instanceFollowRedirects = false
             connection.connectTimeout = 8000
             connection.readTimeout = 12000
             connection.doOutput = true
@@ -445,6 +463,25 @@ class ModemClient(private val context: Context, ipInput: String) {
         }
     }
 
+    /**
+     * Refresh with retries: saving WPS (and similar radio changes)
+     * restarts Wi-Fi, so the first token request after the POST can
+     * fail while the radio comes back. Caller holds [postMutex].
+     */
+    private fun refreshPostTokenWithRetry(attempts: Int = 5): Int {
+        var result = refreshPostTokenInternal()
+        var left = attempts - 1
+        while (result == TOKEN_FAILED && left > 0) {
+            try { Thread.sleep(2000) } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                break
+            }
+            result = refreshPostTokenInternal()
+            left--
+        }
+        return result
+    }
+
     fun refreshPostToken() {
         val state = postMutex.withLock { refreshPostTokenInternal() }
         if (state == TOKEN_EXPIRED) notifySessionExpired()
@@ -638,10 +675,14 @@ class ModemClient(private val context: Context, ipInput: String) {
                         sessionExpired = true
                     )
                 }
-                // No token, no POST: an empty token would be rejected
-                // (or worse, half-applied) by the panel.
-                if (postToken.isEmpty()) {
-                    when (refreshPostTokenInternal()) {
+                // Refresh the rotating token immediately before the
+                // POST, under the per-modem lock: a token fetched at
+                // login (or after the previous POST) may have been
+                // rotated away by the web panel or another client,
+                // and a stale/empty token would be rejected (or
+                // worse, half-applied). No fresh token, no POST.
+                run {
+                    when (refreshPostTokenWithRetry(3)) {
                         TOKEN_EXPIRED -> {
                             expired = true
                             return@withLock CmdResult(
@@ -675,7 +716,33 @@ class ModemClient(private val context: Context, ipInput: String) {
                     if (e !is UncertainResponseException) throw e
                     // Rotate: the panel may have consumed the
                     // single-use token even though the answer was lost.
-                    if (refreshPostTokenInternal() == TOKEN_EXPIRED) {
+                    val refresh = refreshPostTokenWithRetry()
+                    if (refresh == TOKEN_OK && cmd == 132) {
+                        // WPS save restarts the radio and the answer is
+                        // routinely lost; once the token is back, verify
+                        // by re-reading the switch instead of reporting
+                        // an uncertain failure for an applied change.
+                        val sub = extra.optInt("subcmd", 0)
+                        val key = if (sub == 0) "wlan2g_wps_switch"
+                            else "wlan5g_wps_switch"
+                        val want = extra.optString(key)
+                        val check = try {
+                            rawPost(
+                                basePayload(132, "GET", state)
+                                    .put("subcmd", sub),
+                                "index.html"
+                            )
+                        } catch (e2: Exception) { null }
+                        if (check != null && !isSessionExpired(check) &&
+                            present(check, key) &&
+                            check.optString(key) == want
+                        ) {
+                            return@withLock CmdResult(
+                                cmd, title, ok = true, json = check
+                            )
+                        }
+                    }
+                    if (refresh == TOKEN_EXPIRED) {
                         // Modem reachable and session gone: the action was
                         // most likely applied but its answer was lost.
                         // Report it as sent (not a plain failure) so a
@@ -685,7 +752,7 @@ class ModemClient(private val context: Context, ipInput: String) {
                             "ارسال شد ولی پاسخ کامل نیامد و نشست منقضی شده؛ دوباره وارد شو و قبل از تکرار، نتیجه را بررسی کن"
                         )
                         return@withLock CmdResult(
-                            cmd, title, ok = true, error = notice,
+                            cmd, title, ok = false, error = notice,
                             sessionExpired = true, notice = notice,
                             uncertain = true
                         )
@@ -699,7 +766,7 @@ class ModemClient(private val context: Context, ipInput: String) {
                     )
                 }
                 // Rotate even on failure: the panel may have consumed the token.
-                val tokenExpired = refreshPostTokenInternal() == TOKEN_EXPIRED
+                val tokenExpired = refreshPostTokenWithRetry() == TOKEN_EXPIRED
                 when {
                     isSessionExpired(json) -> {
                         expired = true
@@ -832,6 +899,11 @@ class ModemClient(private val context: Context, ipInput: String) {
         private fun latestLoginGeneration(ip: String): Long =
             loginGenerations[ip]?.get() ?: 0L
 
+        private val postLocks = ConcurrentHashMap<String, ReentrantLock>()
+
+        internal fun postLockFor(ip: String): ReentrantLock =
+            postLocks.computeIfAbsent(ip) { ReentrantLock() }
+
         internal fun shouldSendLogout(
             hasSession: Boolean,
             generation: Long,
@@ -915,6 +987,9 @@ class ModemClient(private val context: Context, ipInput: String) {
         // succeed on flag=="1", others on flag=="0". Generic flag handling
         // would misjudge half of them, so unknown commands ignore `flag`
         // (e.g. cmd 270 AT, where flag carries the result text).
+        // 272 = VPN (L2TP/PPTP) save: panel fails only on flag=="0"
+        // (vpn.js); judged here as flag=="1" so {flag:0,success:true}
+        // is a failure and a missing flag needs a success field.
         private val FLAG_ONE_SUCCESS = setOf(246, 260, 249, 250, 281)
         // 115 = IP-reservation lease save: panel judges it flag=="0".
         private val FLAG_ZERO_SUCCESS = setOf(290, 251, 458, 363, 255, 115, 289)
@@ -925,6 +1000,13 @@ class ModemClient(private val context: Context, ipInput: String) {
         // 336 WAN link detect, 30 default filter, 168 network tools
         // (PANEL-API-MAP.md). Only these may succeed on an empty {} answer.
         private val UNCHECKED_POST = setOf(332, 17, 337, 336, 30, 168)
+        // POST pages whose own panel check accepts an empty message
+        // (PANEL-API-MAP): 226 flight/CA (message "0" or ""), 340 NCK
+        // unlock ("0" or ""), 372 temperature (""==message), and
+        // 251/458 IP passthrough (flag=="0", else "" shown as
+        // success). Every other command: an empty message alone is
+        // NOT success — it is a missing success field.
+        private val EMPTY_MESSAGE_SUCCESS = setOf(226, 340, 372, 251, 458)
 
         /**
          * Rule-list `datas` as the panel treats it: missing/null means
@@ -958,10 +1040,10 @@ class ModemClient(private val context: Context, ipInput: String) {
             val datas = datasList(json) ?: return null
             if (datas.length() == 0) return false
             val first = datas.optJSONObject(0) ?: return null
-            val acceptAll = first.opt("acceptAll")
-            val on = acceptAll == true ||
-                acceptAll?.toString()?.trim() in listOf("true", "1") ||
-                (acceptAll is Number && acceptAll.toInt() == 1)
+            if (!first.has("acceptAll") || first.isNull("acceptAll")) {
+                return null
+            }
+            val on = parseAcceptAll(first.opt("acceptAll")) ?: return null
             return !on
         }
 
@@ -1076,7 +1158,8 @@ class ModemClient(private val context: Context, ipInput: String) {
         /** Panel `1==success`: int 1, bool true or string "1" only. */
         /**
          * A positive success indicator actually present in the answer
-         * (truthy `success`, `message` ""/"0"/"success", or a zero
+         * (truthy `success`, `message` "0"/"success" — "" only for
+         * the commands whose panel check allows it — or a zero
          * errorCode/sendInfo/isSuccess). An empty {} has none.
          */
         /** Panel `1==success`: int 1, bool true or string "1" only. */
@@ -1086,13 +1169,16 @@ class ModemClient(private val context: Context, ipInput: String) {
             return v == 1 || v == true || v?.toString()?.trim() == "1"
         }
 
-        private fun hasPositiveIndicator(json: JSONObject): Boolean {
+        private fun hasPositiveIndicator(
+            cmd: Int,
+            json: JSONObject
+        ): Boolean {
             if (present(json, "success") &&
                 truthy(json.opt("success")) == true
             ) return true
-            if (presentString(json, "message") in setOf("", "0", "success")) {
-                return true
-            }
+            val message = presentString(json, "message")
+            if (message in setOf("0", "success")) return true
+            if (message == "" && cmd in EMPTY_MESSAGE_SUCCESS) return true
             return listOf("errorCode", "sendInfo", "isSuccess").any {
                 presentString(json, it) == "0"
             }
@@ -1130,12 +1216,12 @@ class ModemClient(private val context: Context, ipInput: String) {
                         // 2 downloading, 3 upgrading, 5 rebooting,
                         // 7 auto-loading; 4/other is failed per panel.
                         state != null -> state in setOf("2", "3", "5", "7")
-                        else -> hasPositiveIndicator(json)
+                        else -> hasPositiveIndicator(cmd, json)
                     }
                 }
                 else -> {
                     val flag = presentString(json, "flag")
-                    hasPositiveIndicator(json) ||
+                    hasPositiveIndicator(cmd, json) ||
                         (cmd in FLAG_ONE_SUCCESS && flag == "1") ||
                         (cmd in FLAG_ZERO_SUCCESS && flag == "0")
                 }
@@ -1164,9 +1250,24 @@ class ModemClient(private val context: Context, ipInput: String) {
             ) return false
 
             // 245 REMOTE_PACKET_CAPTURE: the panel judges the POST by
-            // `saveFail` alone — truthy is failure, anything else
-            // (absent, JSON null, "0", false) is success.
+            // `saveFail` alone — but an explicit error indicator
+            // (success:false, a non-zero errorCode/sendInfo/
+            // isSuccess, an error/numeric message) is a failure
+            // even when saveFail is absent; only then does the
+            // saveFail-only rule apply.
             if (cmd == 245 && isPost) {
+                if (present(json, "success") &&
+                    truthy(json.opt("success")) == false
+                ) return false
+                if (listOf("errorCode", "sendInfo", "isSuccess").any {
+                        presentString(json, it)?.let { v -> v != "0" } == true
+                    }
+                ) return false
+                val msg245 = presentString(json, "message")
+                if (msg245 != null && msg245 !in setOf("", "0", "success") &&
+                    (isErrorMessage(msg245) ||
+                        (msg245.toIntOrNull()?.let { it != 0 } == true))
+                ) return false
                 return truthy(json.opt("saveFail")) != true
             }
 
@@ -1188,10 +1289,20 @@ class ModemClient(private val context: Context, ipInput: String) {
             val message = presentString(json, "message")
             val flag = presentString(json, "flag")
             if (truthy(json.opt("saveFail")) == true) return false
+            // 315 NETWORK_TOPOLOPY (MESH map): panel message "0"=ok,
+            // "1"=normalError (MESH off), anything else=noSupport.
+            // All are a normal off/unsupported state the card renders
+            // neutrally, never a read error (real modem 2026-12-27).
+            if (cmd == 315 && !isPost) return true
             // On POSTs a non-success message is an error code / refusal
-            // ("function close", 101..113, ...), never payload.
+            // ("function close", 101..113, ...), never payload. The
+            // panel's unchecked pages still fail on an explicit
+            // error string / numeric code; only an absent/empty/
+            // benign message may succeed unchecked there.
             if (isPost && message != null &&
-                message !in setOf("", "0", "success")
+                message !in setOf("", "0", "success") &&
+                (cmd !in UNCHECKED_POST || isErrorMessage(message) ||
+                    (message.toIntOrNull()?.let { it != 0 } == true))
             ) return false
             // On GETs a payload `message` (e.g. "LTE", a USSD reply) is
             // data, but an error string is a failure, not data. A
@@ -1199,7 +1310,10 @@ class ModemClient(private val context: Context, ipInput: String) {
             // a rule-list load answering {"message":"500"} without
             // datas must fail, not read as an empty list.
             if (!isPost && isErrorMessage(message)) return false
-            if (!isPost) {
+            if (!isPost && cmd != 350) {
+                // cmd 350 USSD poll: message "506"/"507" is the
+                // operator status the caller renders specifically,
+                // not a generic read failure.
                 val numeric = message?.toIntOrNull()
                 if (numeric != null && numeric != 0) return false
             }
@@ -1241,6 +1355,8 @@ class ModemClient(private val context: Context, ipInput: String) {
             if (cmd in FLAG_ONE_SUCCESS && flag != null && flag != "1") {
                 return false
             }
+            // 272 VPN: panel fails only on flag=="0" (vpn.js).
+            if (cmd == 272 && isPost && flag == "0") return false
             // 115's flag=="0" rule is the lease *save* judgement and
             // 290's is the VLAN save judgement (handled above); a GET
             // load carrying some other flag must not fail.
@@ -1259,7 +1375,10 @@ class ModemClient(private val context: Context, ipInput: String) {
             if (isPost && (cmd in FLAG_ONE_SUCCESS || cmd in FLAG_ZERO_SUCCESS) &&
                 flag == null &&
                 !(present(json, "success") &&
-                    truthy(json.opt("success")) == true)
+                    truthy(json.opt("success")) == true) &&
+                // 251/458: panel shows "" message as success when
+                // no flag comes back.
+                !(cmd in EMPTY_MESSAGE_SUCCESS && message == "")
             ) return false
 
             // Positive indicators.
@@ -1274,9 +1393,11 @@ class ModemClient(private val context: Context, ipInput: String) {
             if ((cmd in FLAG_ONE_SUCCESS || cmd in FLAG_ZERO_SUCCESS) &&
                 flag != null
             ) return true // already verified above
+            if (cmd == 272 && isPost && flag == "1") return true
             if (cmd == 270 && isPost) return true // flag text verified above
             if (cmd == 244) return true // random_ping verified above
-            if (message != null && message in setOf("", "0", "success")) return true
+            if (message != null && message in setOf("0", "success")) return true
+            if (message == "" && cmd in EMPTY_MESSAGE_SUCCESS) return true
 
             // Fallback: data GETs succeed on any well-formed answer with
             // no failure indicator. POSTs need a positive indicator,
@@ -1301,7 +1422,7 @@ class ModemClient(private val context: Context, ipInput: String) {
             "imei", "imsi", "iccid", "serial", "passwd", "password", "token",
             "session", "auth", "mac", "phone", "msisdn", "pin", "puk",
             "ssid", "hostname", "host_name", "device_sn", "module_sn",
-            "psk", "secret", "community", "mobilnumber", "email",
+            "psk", "secret", "community", "mobilnumber", "email", "preshare",
             "user", "cell", "enodeb", "ecgi", "ncgi", "plmn", "tac", "lac",
             "identifier", "subscriber", "account", "eid", "meid", "esn",
             "uuid", "guid", "barcode"
@@ -1326,7 +1447,8 @@ class ModemClient(private val context: Context, ipInput: String) {
                 key.endsWith("Pass") || lower == "pass" ||
                 lower.endsWith("_pass") || lower.endsWith("-pass") ||
                 lower == "key" || lower.endsWith("_key") ||
-                (lower.endsWith("key") && lower.contains("wifi")) ||
+                // presharedKey / wifiKey / any camelCase *Key secret.
+                key.endsWith("Key") || lower.contains("preshared") ||
                 lower == "sn" || lower.endsWith("_sn")
         }
 

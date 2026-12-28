@@ -27,6 +27,17 @@ internal object Validators {
         }
     }
 
+    /**
+     * Unsigned decimal only: a signed value ("+80", "-0") is invalid
+     * even though toIntOrNull() would parse it into range. Persian/
+     * Arabic digits are normalized first. Null when not unsigned.
+     */
+    fun parseUnsignedInt(value: String): Int? {
+        val text = normalizeDigits(value).trim()
+        if (text.isEmpty() || !text.all { it in '0'..'9' }) return null
+        return text.toIntOrNull()
+    }
+
     fun isValidIpv4(value: String): Boolean {
         val parts = normalizeDigits(value).trim().split(".")
         if (parts.size != 4) return false
@@ -74,6 +85,32 @@ internal object Validators {
             text.matches(Regex("(?i)[0-9a-f]{12}"))
     }
 
+    /**
+     * A MAC that can belong to one device: valid format, not
+     * multicast (odd first octet, incl. broadcast FF:…), not the
+     * all-zero address. Panel checkMac + checkInvalidMac.
+     */
+    fun isValidUnicastMac(value: String): Boolean {
+        if (!isValidMac(value)) return false
+        val normalized = normalizeMac(value)
+        if (normalized == "00:00:00:00:00:00") return false
+        val first = normalized.substring(0, 2).toIntOrNull(16) ?: return false
+        return first and 1 == 0
+    }
+
+    /**
+     * Host IPv4 for tunnel endpoints (panel ipFormat): a real host
+     * address — first octet not 0/127 and below 224 (no multicast),
+     * last octet not 0/255.
+     */
+    fun isValidHostIpv4(value: String): Boolean {
+        val text = normalizeDigits(value).trim()
+        if (!isValidIpv4(text)) return false
+        val parts = text.split(".").map { it.toInt() }
+        return parts[0] != 0 && parts[0] != 127 && parts[0] < 224 &&
+            parts[3] != 0 && parts[3] != 255
+    }
+
     /** Canonical AA:BB:CC:DD:EE:FF form, or the input unchanged if invalid. */
     fun normalizeMac(value: String): String {
         if (!isValidMac(value)) return value.trim()
@@ -95,7 +132,7 @@ internal object Validators {
     }
 
     fun isValidPort(value: String): Boolean {
-        val port = normalizeDigits(value).trim().toIntOrNull() ?: return false
+        val port = parseUnsignedInt(value) ?: return false
         return isValidPort(port)
     }
 
@@ -124,7 +161,7 @@ internal object Validators {
 
     /** MTU bounds per APN IP type: IPv4 576..1500, IPv6(-involved) 1280..1500. */
     fun isValidMtu(value: String, ipType: String): Boolean {
-        val mtu = normalizeDigits(value).trim().toIntOrNull() ?: return false
+        val mtu = parseUnsignedInt(value) ?: return false
         val min = if (ipType.uppercase().contains("V6") ||
             ipType.uppercase().contains("IPV6")
         ) 1280 else 576
@@ -143,7 +180,7 @@ internal object Validators {
         val text = normalizeDigits(value).trim()
         if (text.isEmpty()) return true
         return text.split(",").all { entry ->
-            val pci = entry.trim().toIntOrNull()
+            val pci = parseUnsignedInt(entry)
             pci != null && pci in 0..1007
         }
     }
@@ -164,7 +201,7 @@ internal object Validators {
     }
 
     fun isPositiveInt(value: String, max: Int = Int.MAX_VALUE): Boolean {
-        val number = normalizeDigits(value).trim().toIntOrNull() ?: return false
+        val number = parseUnsignedInt(value) ?: return false
         return number in 1..max
     }
 
@@ -204,6 +241,18 @@ internal object Validators {
                 } &&
                 !label.startsWith("-") && !label.endsWith("-")
         }
+    }
+
+    /**
+     * Host value as sent to the modem: an IP-like host typed with
+     * Persian/Arabic digits ("۱۹۲.۱۶۸.۷۰.۱") is normalized to ASCII,
+     * while a hostname keeps its exact characters (its digits are
+     * part of the name and a Persian-digit hostname is invalid).
+     */
+    fun normalizeHost(value: String): String {
+        val text = value.trim()
+        val normalized = normalizeDigits(text)
+        return if (isValidIpv4(normalized)) normalized else text
     }
 
     /** Domain for URL filters; a leading "*." wildcard is allowed. */

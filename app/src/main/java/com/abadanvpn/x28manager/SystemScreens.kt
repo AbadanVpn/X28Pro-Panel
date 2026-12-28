@@ -46,18 +46,13 @@ import org.json.JSONObject
 internal data class RuleField(
     val key: String,
     val label: String,
-    val defaultValue: String = ""
+    val defaultValue: String = "",
+    /** Non-empty = enum field, rendered as a dropdown in rule dialogs. */
+    val options: List<Pair<String, String>> = emptyList()
 )
 
-private fun isBadMacAddress(mac: String): Boolean {
-    val normalized = Validators.normalizeMac(mac)
-    if (normalized == "FF:FF:FF:FF:FF:FF" ||
-        normalized == "00:00:00:00:00:00"
-    ) return true
-    val firstOctet = normalized.substringBefore(":").toIntOrNull(16)
-        ?: return true
-    return firstOctet % 2 == 1 // multicast bit
-}
+private fun isBadMacAddress(mac: String): Boolean =
+    !Validators.isValidUnicastMac(mac)
 
 /** Canonical form of one generic-rule field for validation + payload. */
 private fun normalizeRuleValue(key: String, value: String): String =
@@ -87,6 +82,14 @@ private fun normalizedRule(
         copy.put(
             field.key,
             normalizeRuleValue(field.key, rule.optString(field.key))
+        )
+    }
+    // enableRule arrives as bool / "true" / 1 / "1" depending on
+    // firmware; always write the panel's boolean form back.
+    if (copy.has("enableRule") && !copy.isNull("enableRule")) {
+        copy.put(
+            "enableRule",
+            checkboxValueOrDefault(copy.opt("enableRule"))
         )
     }
     return copy
@@ -255,7 +258,7 @@ internal fun GenericRulesCard(
         // malformed datas blocks saving.
         val datasArray = ModemClient.datasList(result.json)
         val hasNonObject = result.ok && datasArray == null
-        val ok = result.ok && datasArray != null
+        val ok = result.ok && rulesCheckboxOk(datasArray, "enableRule")
         val failure = if (hasNonObject) {
             tr("فهرست قانون‌ها مورد نامعتبر دارد؛ ذخیره غیرفعال است")
         } else {
@@ -320,7 +323,7 @@ internal fun GenericRulesCard(
                     .padding(vertical = 4.dp)
             ) {
                 Checkbox(
-                    checked = rule.optBoolean("enableRule", true),
+                    checked = checkboxValueOrDefault(rule.opt("enableRule")),
                     onCheckedChange = { checked ->
                         rules[index] = JSONObject(rule.toString())
                             .put("enableRule", checked)
@@ -351,7 +354,6 @@ internal fun GenericRulesCard(
                 }
             }
         }
-        Spacer(Modifier.height(8.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(
                 onClick = { addingNew = true },
@@ -506,16 +508,24 @@ private fun GenericRuleEditDialog(
         onDismissRequest = onDismiss,
         title = { Text(tr(title)) },
         text = {
-            Column {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 fields.forEachIndexed { index, field ->
-                    OutlinedTextField(
-                        value = values[index],
-                        onValueChange = { values[index] = it },
-                        label = { Text(tr(field.label)) },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Spacer(Modifier.height(8.dp))
+                    if (field.options.isNotEmpty()) {
+                        AppDropdown(
+                            label = field.label,
+                            value = values[index],
+                            options = field.options,
+                            onChange = { values[index] = it }
+                        )
+                    } else {
+                        OutlinedTextField(
+                            value = values[index],
+                            onValueChange = { values[index] = it },
+                            label = { Text(tr(field.label)) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
                 }
                 error?.let {
                     Text(tr(it), color = Color(0xFFFCA5A5), fontSize = 13.sp)
@@ -555,7 +565,16 @@ internal fun FiltersTab(client: ModemClient, urlOnly: Boolean = false) {
             RuleField("destIp", tr("IP مقصد (اختیاری)")),
             RuleField("srcPort", tr("پورت مبدأ (اختیاری)")),
             RuleField("destPort", tr("پورت مقصد (اختیاری)")),
-            RuleField("protocol", tr("پروتکل: TCP یا UDP یا All یا ICMP"), "TCP"),
+            RuleField(
+                "protocol", tr("پروتکل"), "TCP",
+                options = listOf(
+                    "TCP" to "TCP", "UDP" to "UDP", "ICMP" to "ICMP"
+                )
+            ),
+            RuleField(
+                "ippro", tr("نوع IP"), "IPV4",
+                options = listOf("IPV4" to "IPv4", "IPV6" to "IPv6")
+            ),
             RuleField("remark", tr("توضیح"))
         ),
         summary = { rule ->
@@ -563,7 +582,6 @@ internal fun FiltersTab(client: ModemClient, urlOnly: Boolean = false) {
                 "→ ${rule.optString("destIp")} ${rule.optString("remark")}"
         },
         note = tr("قانون فعال یعنی ترافیک منطبق مسدود می‌شود؛ مراقب باش IP خودت را نبندی."),
-        newRuleExtra = JSONObject().put("ippro", "IPV4"),
         defaultFilterCmd = 28,
         validate = { rule ->
             // Existing IPv6 rules (created in the panel) stay valid
@@ -617,7 +635,6 @@ internal fun FiltersTab(client: ModemClient, urlOnly: Boolean = false) {
             "${rule.optString("mac")} ${rule.optString("remark")}"
         },
         note = tr("دستگاه با این مک‌آدرس از اینترنت محروم می‌شود؛ مک گوشی خودت را وارد نکن."),
-        newRuleExtra = JSONObject().put("ippro", "IPV4"),
         defaultFilterCmd = 28,
         duplicateFields = listOf("mac"),
         validate = { rule ->
@@ -858,46 +875,130 @@ internal fun VpnCard(client: ModemClient) {
     var vpnNat by remember { mutableStateOf(false) }
     var vpnDefault by remember { mutableStateOf(false) }
     var connected by remember { mutableStateOf<Boolean?>(null) }
+    // L2TP-only fields (panel cmd 272, vpn.js/vpn.html).
+    var lnsCheckup by remember { mutableStateOf(false) }
+    var ipSec by remember { mutableStateOf(false) }
+    var presharedKey by remember { mutableStateOf("") }
+    var lacTunnelName by remember { mutableStateOf("") }
+    var lacLocalIp by remember { mutableStateOf("") }
+    var lacAuth by remember { mutableStateOf(false) }
+    var lacChallengePass by remember { mutableStateOf("") }
+    var lnsAuth by remember { mutableStateOf(false) }
+    var lnsTunnelName by remember { mutableStateOf("") }
+    var lnsChallengePass by remember { mutableStateOf("") }
+    var vpnLocalIp by remember { mutableStateOf("") }
+    var vpnPeerIp by remember { mutableStateOf("") }
+    var ipsecConnected by remember { mutableStateOf<Boolean?>(null) }
+    var seniorExpanded by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf<String?>(null) }
     var statusError by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var confirmSave by remember { mutableStateOf(false) }
     var loadFailed by remember { mutableStateOf(false) }
+    // False after a mode switch until that mode's own settings have
+    // been re-read (panel changeMode -> getData with subcmd): saving
+    // the other mode's credentials under the new mode is blocked.
+    var modeLoadOk by remember { mutableStateOf(true) }
+    var rawVpn by remember { mutableStateOf<JSONObject?>(null) }
 
-    suspend fun load(keepFormOnFailure: Boolean = false): Boolean {
+    suspend fun load(
+        subcmd: String? = null,
+        keepFormOnFailure: Boolean = false
+    ): Boolean {
         val result = withContext(Dispatchers.IO) {
-            client.getCmd(272, tr("VPN مودم"))
+            client.getCmd(
+                272, tr("VPN مودم"),
+                subcmd?.let { JSONObject().put("subcmd", it) }
+            )
         }
         val json = result.json
+        // Present, non-null and scalar: JSON null must not load as
+        // the string "null", an object/array not as JSON text.
+        fun presentScalar(key: String): Boolean =
+            json != null && ModemClient.present(json, key) &&
+                isScalarFieldValue(json.opt(key))
+        fun text(key: String): String =
+            if (presentScalar(key)) json!!.optString(key) else ""
+        val effectiveMode = subcmd ?: json?.optString("vpn_mode")
         // Gate on every VPN field: no default mode/NAT/route is ever
-        // written back over a partially-read configuration.
+        // written back over a partially-read configuration. In L2TP
+        // mode the Senior/IPSec fields the payload sends are gated
+        // too, including conditional secrets when their switch is on.
+        val seniorOk = effectiveMode != "0" || (
+            json?.optString("lnsCheckup") in listOf("0", "1") &&
+                json?.optString("IPSec") in listOf("0", "1") &&
+                presentScalar("lac_tunnel_name") &&
+                presentScalar("lac_local_ip") &&
+                json?.optString("lac_auth_enable") in listOf("0", "1") &&
+                json?.optString("lns_auth_enable") in listOf("0", "1") &&
+                (json?.optString("IPSec") != "1" ||
+                    presentScalar("presharedKey")) &&
+                (json?.optString("lac_auth_enable") != "1" ||
+                    presentScalar("lac_challenge_pass")) &&
+                (json?.optString("lns_auth_enable") != "1" ||
+                    (presentScalar("lns_tunnel_name") &&
+                        presentScalar("lns_challenge_pass")))
+            )
         val gateOk = result.ok && json != null &&
             json.optString("vpn_switch") in listOf("0", "1") &&
             json.optString("vpn_mode") in listOf("0", "1") &&
-            json.has("vpn_url") && json.has("username") &&
-            json.has("passwd") && json.has("vpn_mtu") &&
+            presentScalar("vpn_url") && presentScalar("username") &&
+            presentScalar("passwd") && presentScalar("vpn_mtu") &&
             json.optString("vpn_nat") in listOf("0", "1") &&
-            json.optString("vpn_defualt") in listOf("0", "1")
+            json.optString("vpn_defualt") in listOf("0", "1") &&
+            seniorOk
             // vpn_status is informational only; some firmware omits it.
         if (gateOk && json != null) {
-            vpnSwitch = json.optString("vpn_switch") == "1"
-            vpnMode = json.optString("vpn_mode")
-            vpnUrl = json.optString("vpn_url")
-            username = json.optString("username")
-            passwd = json.optString("passwd")
-            mtu = json.optString("vpn_mtu")
-            vpnNat = json.optString("vpn_nat") == "1"
+            rawVpn = json
+            if (subcmd == null) {
+                vpnSwitch = json.optString("vpn_switch") == "1"
+                vpnMode = json.optString("vpn_mode")
+                vpnNat = json.optString("vpn_nat") == "1"
+            } else {
+                // Panel mode reload keeps switch/NAT as the user set
+                // them and only replaces the mode's own settings.
+                vpnMode = subcmd
+            }
+            vpnUrl = text("vpn_url")
+            username = text("username")
+            passwd = text("passwd")
+            mtu = text("vpn_mtu")
             vpnDefault = json.optString("vpn_defualt") == "1"
-            connected = if (json.has("vpn_status")) {
+            connected = if (presentScalar("vpn_status")) {
                 json.optString("vpn_status") == "1"
+            } else {
+                null
+            }
+            lnsCheckup = json.optString("lnsCheckup") == "1"
+            ipSec = json.optString("IPSec") == "1"
+            presharedKey = text("presharedKey")
+            lacTunnelName = text("lac_tunnel_name")
+            lacLocalIp = text("lac_local_ip")
+            lacAuth = json.optString("lac_auth_enable") == "1"
+            lacChallengePass = text("lac_challenge_pass")
+            lnsAuth = json.optString("lns_auth_enable") == "1"
+            lnsTunnelName = text("lns_tunnel_name")
+            lnsChallengePass = text("lns_challenge_pass")
+            vpnLocalIp = text("vpn_local_ip")
+            vpnPeerIp = text("vpn_peer_ip")
+            ipsecConnected = if (presentScalar("vpn_ipsec_status")) {
+                json.optString("vpn_ipsec_status").let { it.isNotEmpty() && it != "0" }
             } else {
                 null
             }
             loaded = true
             loadFailed = false
+            modeLoadOk = true
             status = null
             statusError = false
             return true
+        } else if (subcmd != null) {
+            // Mode reload failed: keep the form visible but block
+            // saving until this mode's settings load successfully.
+            modeLoadOk = false
+            status = result.error ?: tr("خواندن VPN ناموفق بود")
+            statusError = true
+            return false
         } else if (keepFormOnFailure && loaded) {
             status = tr("ذخیره انجام شد ولی خواندن دوباره ناموفق بود؛ فرم با مقادیر فعلی نگه داشته شد.")
             statusError = true
@@ -905,6 +1006,7 @@ internal fun VpnCard(client: ModemClient) {
         } else {
             loaded = false
             loadFailed = true
+            modeLoadOk = false
             status = result.error ?: tr("خواندن VPN ناموفق بود")
             statusError = true
             return false
@@ -933,6 +1035,28 @@ internal fun VpnCard(client: ModemClient) {
                 null -> "-"
             }
         )
+        if (vpnSwitch) {
+            KeyValueRow(
+                tr("IP محلی VPN"),
+                if (vpnLocalIp.isNotEmpty() && vpnLocalIp != "0") vpnLocalIp
+                else tr("IP گرفته نشده است")
+            )
+            KeyValueRow(
+                tr("IP طرف مقابل VPN"),
+                if (vpnPeerIp.isNotEmpty() && vpnPeerIp != "0") vpnPeerIp
+                else tr("IP گرفته نشده است")
+            )
+            if (vpnMode == "0" && ipSec) {
+                KeyValueRow(
+                    tr("وضعیت اتصال IPSec"),
+                    when (ipsecConnected) {
+                        true -> tr("متصل")
+                        false -> tr("قطع")
+                        null -> "-"
+                    }
+                )
+            }
+        }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(tr("VPN روشن باشد"), modifier = Modifier.weight(1f))
             Switch(
@@ -941,40 +1065,39 @@ internal fun VpnCard(client: ModemClient) {
             )
         }
         if (vpnSwitch) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilterChip(
-                    selected = vpnMode == "0",
-                    onClick = { vpnMode = "0" },
-                    enabled = !busy,
-                    label = { Text("L2TP") }
-                )
-                FilterChip(
-                    selected = vpnMode == "1",
-                    onClick = { vpnMode = "1" },
-                    enabled = !busy,
-                    label = { Text("PPTP") }
-                )
-            }
-            Spacer(Modifier.height(8.dp))
+            AppDropdown(
+                label = "نوع VPN",
+                value = vpnMode,
+                options = listOf("0" to "L2TP", "1" to "PPTP"),
+                enabled = !busy,
+                onChange = { newMode ->
+                    if (newMode != vpnMode) {
+                        vpnMode = newMode
+                        modeLoadOk = false
+                        busy = true
+                        scope.launch {
+                            load(subcmd = newMode)
+                            busy = false
+                        }
+                    }
+                }
+            )
             OutlinedTextField(
                 value = vpnUrl, onValueChange = { vpnUrl = it.trim() },
                 label = { Text(tr("آدرس سرور VPN")) },
                 singleLine = true, enabled = !busy,
                 modifier = Modifier.fillMaxWidth()
             )
-            Spacer(Modifier.height(8.dp))
             OutlinedTextField(
                 value = username, onValueChange = { username = it.trim() },
                 label = { Text(tr("نام کاربری VPN")) },
                 singleLine = true, enabled = !busy,
                 modifier = Modifier.fillMaxWidth()
             )
-            Spacer(Modifier.height(8.dp))
             EyePasswordField(
                 value = passwd, onValueChange = { passwd = it },
                 label = tr("رمز VPN"), enabled = !busy
             )
-            Spacer(Modifier.height(8.dp))
             OutlinedTextField(
                 value = mtu,
                 onValueChange = { mtu = it.filter { c -> c.isDigit() } },
@@ -997,20 +1120,135 @@ internal fun VpnCard(client: ModemClient) {
                     enabled = !busy
                 )
             }
+            if (vpnMode == "0") {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(
+                        checked = lnsCheckup,
+                        onCheckedChange = { lnsCheckup = it },
+                        enabled = !busy
+                    )
+                    Text(tr("بررسی LNS فعال باشد"))
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(
+                        checked = ipSec,
+                        onCheckedChange = { ipSec = it },
+                        enabled = !busy
+                    )
+                    Text(tr("IPSec فعال باشد"))
+                }
+                if (ipSec) {
+                    EyePasswordField(
+                        value = presharedKey,
+                        onValueChange = { presharedKey = it },
+                        label = tr("کلید مشترک IPSec"), enabled = !busy
+                    )
+                }
+                TextButton(
+                    onClick = { seniorExpanded = !seniorExpanded },
+                    enabled = !busy
+                ) {
+                    Text(
+                        tr("تنظیمات پیشرفته (Senior Setting)") +
+                            if (seniorExpanded) " ▾" else " ▸"
+                    )
+                }
+                if (seniorExpanded) {
+                    OutlinedTextField(
+                        value = lacTunnelName,
+                        onValueChange = { lacTunnelName = it },
+                        label = { Text(tr("نام تونل LAC")) },
+                        singleLine = true, enabled = !busy,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = lacLocalIp,
+                        onValueChange = { lacLocalIp = it.trim() },
+                        label = { Text(tr("IP محلی")) },
+                        singleLine = true, enabled = !busy,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(tr("احراز هویت تونل LAC"), modifier = Modifier.weight(1f))
+                        Switch(
+                            checked = lacAuth,
+                            onCheckedChange = { lacAuth = it },
+                            enabled = !busy
+                        )
+                    }
+                    if (lacAuth) {
+                        EyePasswordField(
+                            value = lacChallengePass,
+                            onValueChange = { lacChallengePass = it },
+                            label = tr("رمز تونل"), enabled = !busy
+                        )
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(tr("احراز هویت تونل LNS"), modifier = Modifier.weight(1f))
+                        Switch(
+                            checked = lnsAuth,
+                            onCheckedChange = { lnsAuth = it },
+                            enabled = !busy
+                        )
+                    }
+                    if (lnsAuth) {
+                        OutlinedTextField(
+                            value = lnsTunnelName,
+                            onValueChange = { lnsTunnelName = it },
+                            label = { Text(tr("نام تونل LNS")) },
+                            singleLine = true, enabled = !busy,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        EyePasswordField(
+                            value = lnsChallengePass,
+                            onValueChange = { lnsChallengePass = it },
+                            label = tr("رمز تونل"), enabled = !busy
+                        )
+                    }
+                }
+            }
         }
-        Spacer(Modifier.height(10.dp))
+        if (!modeLoadOk) {
+            OutlinedButton(
+                onClick = {
+                    busy = true
+                    scope.launch {
+                        load(subcmd = vpnMode)
+                        busy = false
+                    }
+                },
+                enabled = !busy
+            ) { Text(tr("تلاش دوباره")) }
+        }
         Button(
             onClick = {
                 val error = when {
-                    vpnSwitch && !Validators.isValidHost(vpnUrl.trim()) ->
+                    // Turning VPN off is always allowed; only saving
+                    // this mode's settings waits for its reload.
+                    !modeLoadOk && vpnSwitch ->
+                        tr("تنظیمات این نوع VPN خوانده نشده؛ اول دوباره تلاش کن.")
+                    vpnSwitch && !Validators.isValidHost(
+                        Validators.normalizeHost(vpnUrl)
+                    ) ->
                         tr("آدرس سرور VPN معتبر نیست")
                     vpnSwitch && username.isBlank() ->
                         tr("نام کاربری VPN نباید خالی باشد")
                     vpnSwitch && passwd.isEmpty() ->
                         tr("رمز VPN نباید خالی باشد")
-                    vpnSwitch && mtu.isNotEmpty() &&
-                        !Validators.isValidMtu(mtu, "IP") ->
-                        tr("MTU باید بین ۵۷۶ تا ۱۵۰۰ باشد")
+                    vpnSwitch && Validators.parseUnsignedInt(mtu)?.let {
+                            it !in if (vpnMode == "0") 1000..1460 else 576..1460
+                        } != false ->
+                        if (vpnMode == "0") tr("MTU در L2TP باید بین ۱۰۰۰ تا ۱۴۶۰ باشد")
+                        else tr("MTU در PPTP باید بین ۵۷۶ تا ۱۴۶۰ باشد")
+                    vpnSwitch && vpnMode == "0" && ipSec &&
+                        presharedKey.isEmpty() ->
+                        tr("کلید مشترک IPSec نباید خالی باشد")
+                    vpnSwitch && vpnMode == "0" &&
+                        Validators.normalizeDigits(lacLocalIp).trim().isNotEmpty() &&
+                        !Validators.isValidIpv4(
+                            Validators.normalizeDigits(lacLocalIp).trim()
+                        ) ->
+                        tr("IP محلی معتبر نیست")
                     else -> null
                 }
                 if (error != null) {
@@ -1020,7 +1258,7 @@ internal fun VpnCard(client: ModemClient) {
                     confirmSave = true
                 }
             },
-            enabled = !busy,
+            enabled = !busy && (modeLoadOk || !vpnSwitch),
             modifier = Modifier.fillMaxWidth()
         ) { Text(tr("اعمال VPN")) }
         Text(
@@ -1046,9 +1284,9 @@ internal fun VpnCard(client: ModemClient) {
                             .put("vpn_mode", vpnMode)
                             .put("vpn_nat", if (vpnNat) "1" else "0")
                             .put("vpn_defualt", if (vpnDefault) "1" else "0")
-                            // Server address is a URL/host name: its
-                            // digits are never normalized.
-                            .put("vpn_url", vpnUrl.trim())
+                            // IP-like server with Persian digits ->
+                            // ASCII; a hostname keeps its characters.
+                            .put("vpn_url", Validators.normalizeHost(vpnUrl))
                             .put("username", username.trim())
                             .put("passwd", passwd)
                         // Empty MTU is omitted, never sent as "".
@@ -1057,9 +1295,45 @@ internal fun VpnCard(client: ModemClient) {
                         if (normalizedMtu.isNotEmpty()) {
                             extra.put("vpn_mtu", normalizedMtu)
                         }
+                        if (vpnMode == "0") {
+                            // Exact panel payload (vpn.js clickBtnSave):
+                            // conditional secrets only when enabled.
+                            extra.put("lnsCheckup", if (lnsCheckup) "1" else "0")
+                                .put("IPSec", if (ipSec) "1" else "0")
+                            if (ipSec) {
+                                extra.put("presharedKey", presharedKey)
+                            }
+                            extra.put("lac_tunnel_name", lacTunnelName)
+                                .put(
+                                    "lac_local_ip",
+                                    Validators.normalizeDigits(lacLocalIp).trim()
+                                )
+                                .put("lac_auth_enable", if (lacAuth) "1" else "0")
+                            if (lacAuth) {
+                                extra.put("lac_challenge_pass", lacChallengePass)
+                            }
+                            extra.put("lns_auth_enable", if (lnsAuth) "1" else "0")
+                            if (lnsAuth) {
+                                extra.put("lns_tunnel_name", lnsTunnelName)
+                                    .put("lns_challenge_pass", lnsChallengePass)
+                            }
+                        }
                     } else {
                         extra.put("vpn_switch", "0")
                     }
+                    // Panel conflict gate: bridge mode, GRE/VXLAN/
+                    // L2TPv3 on, or IPSec on with PPTP (L2TP+IPSec ok).
+                    if (vpnSwitch) {
+                        val gateError =
+                            vpnConflictError(client, "vpn_switch", vpnMode)
+                        if (gateError != null) {
+                            status = gateError
+                            statusError = true
+                            busy = false
+                            return@launch
+                        }
+                    }
+                    if (vpnSwitch) mergePreserved(extra, rawVpn)
                     val result = withContext(Dispatchers.IO) {
                         client.postCmd(272, tr("VPN مودم"), extra)
                     }
@@ -1102,17 +1376,14 @@ internal fun ChangePasswordCard(
             value = oldPass, onValueChange = { oldPass = it },
             label = tr("رمز فعلی"), enabled = !busy
         )
-        Spacer(Modifier.height(8.dp))
         EyePasswordField(
             value = newPass, onValueChange = { newPass = it },
             label = tr("رمز جدید"), enabled = !busy
         )
-        Spacer(Modifier.height(8.dp))
         EyePasswordField(
             value = newPass2, onValueChange = { newPass2 = it },
             label = tr("تکرار رمز جدید"), enabled = !busy
         )
-        Spacer(Modifier.height(10.dp))
         Button(
             onClick = {
                 when {
@@ -1208,7 +1479,6 @@ internal fun FactoryResetCard(
                 tr("قبلش از تنظیمات مهمت یادداشت بردار."),
             color = Color(0xFFFCA5A5), fontSize = 14.sp
         )
-        Spacer(Modifier.height(10.dp))
         Button(
             onClick = { confirmStep = 1 },
             enabled = !busy,

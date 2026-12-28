@@ -46,13 +46,21 @@ class SecureStore(context: Context) {
         get() = prefs.getBoolean("remember", false)
         set(value) = prefs.edit().putBoolean("remember", value).apply()
 
-    /** Returns false when encryption or the prefs write failed. */
-    fun savePassword(password: String): Boolean = synchronized(KEY_LOCK) {
+    /**
+     * Returns false when encryption or the prefs write failed. The
+     * password is bound to [ip] + [username]: it is only ever
+     * handed back for that exact panel/account pair.
+     */
+    fun savePassword(
+        password: String,
+        ip: String,
+        username: String
+    ): Boolean = synchronized(KEY_LOCK) {
         try {
-            encryptAndStore(password)
+            encryptAndStore(password, ip, username)
         } catch (e: Exception) {
             if (!isInvalidKeyFailure(e)) {
-                prefs.edit().remove("password").apply()
+                clearStoredPassword()
                 return@synchronized false
             }
             // Invalid key: delete the alias, recreate it and retry
@@ -60,25 +68,57 @@ class SecureStore(context: Context) {
             // failing on every save from now on.
             try {
                 recreateKey()
-                encryptAndStore(password)
+                encryptAndStore(password, ip, username)
             } catch (retryFailure: Exception) {
-                prefs.edit().remove("password").apply()
+                clearStoredPassword()
                 false
             }
         }
     }
 
-    private fun encryptAndStore(password: String): Boolean {
+    private fun encryptAndStore(
+        password: String,
+        ip: String,
+        username: String
+    ): Boolean {
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.ENCRYPT_MODE, secretKey())
         val iv = Base64.encodeToString(cipher.iv, Base64.NO_WRAP)
         val encrypted = Base64.encodeToString(
             cipher.doFinal(password.toByteArray(Charsets.UTF_8)), Base64.NO_WRAP
         )
-        return prefs.edit().putString("password", "$iv:$encrypted").commit()
+        // Ciphertext and its binding commit atomically.
+        return prefs.edit()
+            .putString("password", "$iv:$encrypted")
+            .putString("password_ip", normalizeBindingIp(ip))
+            .putString("password_username", username.trim())
+            .commit()
     }
 
-    fun loadPassword(): String = synchronized(KEY_LOCK) {
+    private fun clearStoredPassword() {
+        prefs.edit()
+            .remove("password")
+            .remove("password_ip")
+            .remove("password_username")
+            .apply()
+    }
+
+    /**
+     * The saved password for exactly [ip] + [username], or "".
+     * A legacy password stored before binding existed counts as
+     * bound to the saved ip/username prefs (they were written
+     * together at login), so it still prefills only for that pair.
+     */
+    fun loadPassword(ip: String, username: String): String =
+        synchronized(KEY_LOCK) {
+        if (!passwordBindingMatches(
+                prefs.getString("password_ip", null),
+                prefs.getString("password_username", null),
+                ip, username, this.ip, this.username
+            )
+        ) {
+            return@synchronized ""
+        }
         val stored = prefs.getString("password", null)
             ?: return@synchronized ""
         val (ivPart, dataPart) = parseStoredPassword(stored)
@@ -104,22 +144,27 @@ class SecureStore(context: Context) {
                     } catch (ignored: Exception) {
                         // Next save retries recovery; load stays "".
                     }
-                    prefs.edit().remove("password").apply()
+                    clearStoredPassword()
                 }
                 e is AEADBadTagException -> {
                     // Ciphertext does not match the current key (key was
                     // replaced, or data corrupted): unrecoverable, so
                     // clear it instead of failing every load. The key
                     // itself may be fine and is left alone.
-                    prefs.edit().remove("password").apply()
+                    clearStoredPassword()
                 }
             }
             ""
         }
     }
 
-    fun clearPassword(): Boolean =
-        prefs.edit().remove("password").commit()
+    fun clearPassword(): Boolean = synchronized(KEY_LOCK) {
+        prefs.edit()
+            .remove("password")
+            .remove("password_ip")
+            .remove("password_username")
+            .commit()
+    }
 
     /** Caller must hold [KEY_LOCK]. */
     private fun secretKey(): SecretKey {
@@ -179,6 +224,28 @@ class SecureStore(context: Context) {
                 current = current.cause
             }
             return false
+        }
+
+        internal fun normalizeBindingIp(ip: String): String =
+            Validators.normalizeDigits(ip.trim().lowercase())
+
+        /**
+         * True only when the requested pair is the bound pair.
+         * Null binding = legacy store, bound to the saved prefs pair.
+         */
+        internal fun passwordBindingMatches(
+            boundIp: String?,
+            boundUsername: String?,
+            ip: String,
+            username: String,
+            legacyIp: String,
+            legacyUsername: String
+        ): Boolean {
+            val expectedIp = boundIp ?: legacyIp
+            val expectedUsername = boundUsername ?: legacyUsername
+            return normalizeBindingIp(ip) ==
+                normalizeBindingIp(expectedIp) &&
+                username.trim() == expectedUsername.trim()
         }
 
         /** Split a stored "iv:ciphertext" value; null when malformed. */

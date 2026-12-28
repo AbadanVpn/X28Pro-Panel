@@ -67,25 +67,7 @@ private fun ExtraChoiceRow(
     options: List<Pair<String, String>>,
     onChange: (String) -> Unit
 ) {
-    Text(tr(label), color = Muted, fontSize = 13.sp)
-    Row(
-        modifier = Modifier.horizontalScroll(rememberScrollState()),
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        options.forEach { (optValue, optLabel) ->
-            FilterChip(
-                selected = value == optValue,
-                onClick = { onChange(optValue) },
-                label = { Text(tr(optLabel)) },
-                colors = FilterChipDefaults.filterChipColors(
-                    selectedContainerColor = Color(0xFF2563EB),
-                    selectedLabelColor = Color.White,
-                    containerColor = Color(0x99131E3A)
-                )
-            )
-        }
-    }
-    Spacer(Modifier.height(6.dp))
+    AppDropdown(label = label, value = value, options = options, onChange = onChange)
 }
 
 @Composable
@@ -95,7 +77,7 @@ private fun ExtraTextField(
     password: Boolean = false,
     onChange: (String) -> Unit
 ) {
-    var showPassword by remember(label) { mutableStateOf(false) }
+    var showPassword by remember { mutableStateOf(false) }
     OutlinedTextField(
         value = value,
         onValueChange = onChange,
@@ -110,7 +92,6 @@ private fun ExtraTextField(
         },
         modifier = Modifier.fillMaxWidth()
     )
-    Spacer(Modifier.height(6.dp))
 }
 
 /** Panel success `1==success`, judged strictly (see ModemClient). */
@@ -258,27 +239,13 @@ private fun FwFieldRow(
                 )
             }
         }
-        FType.CHOICE -> {
-            Text(tr(field.label), color = Muted, fontSize = 13.sp)
-            Row(
-                modifier = Modifier.horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                field.options.forEach { (optValue, optLabel) ->
-                    FilterChip(
-                        selected = value == optValue,
-                        enabled = enabled,
-                        onClick = { values[field.key] = optValue },
-                        label = { Text(tr(optLabel)) },
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = Color(0xFF2563EB),
-                            selectedLabelColor = Color.White,
-                            containerColor = Color(0x99131E3A)
-                        )
-                    )
-                }
-            }
-        }
+        FType.CHOICE -> AppDropdown(
+                label = field.label,
+                value = value,
+                options = field.options,
+                enabled = enabled,
+                onChange = { values[field.key] = it }
+            )
         FType.READONLY -> KeyValueRow(field.label, value.ifEmpty { "-" })
         else -> OutlinedTextField(
             value = value,
@@ -297,7 +264,6 @@ private fun FwFieldRow(
             modifier = Modifier.fillMaxWidth()
         )
     }
-    Spacer(Modifier.height(6.dp))
 }
 
 /** Default payload: postExtra + fields; passwords untrimmed, numericKeys as numbers. */
@@ -362,7 +328,13 @@ private fun FwFormCard(
     buildPayload: ((Map<String, String>, JSONObject?) -> JSONObject)? = null,
     /** Extra key-field requirement; empty/partial payloads disable saving. */
     loadedCheck: ((JSONObject?) -> Boolean)? = null,
-    confirmTextFor: ((Map<String, String>) -> String?)? = null
+    confirmTextFor: ((Map<String, String>) -> String?)? = null,
+    /**
+     * Dangerous form (FOTA): a sent-but-unanswered save locks the
+     * form and polls a reload to learn the real state, instead of
+     * inviting an immediate blind retry.
+     */
+    lockOnUncertain: Boolean = false
 ) {
     val scope = rememberCoroutineScope()
     val formKey = listOf(
@@ -377,15 +349,21 @@ private fun FwFormCard(
     var busy by remember(formKey) { mutableStateOf(false) }
     var confirm by remember(formKey) { mutableStateOf(false) }
 
-    suspend fun load(keepStatus: Boolean = false) {
+    suspend fun load(keepStatus: Boolean = false): Boolean {
         busy = true
         try {
             val result = withContext(Dispatchers.IO) {
                 client.getCmd(spec.loadCmd ?: spec.cmd, spec.title, spec.getExtra)
             }
             loadedJson = result.json
+            // Scalar + known-switch checks run alongside a custom
+            // loadedCheck too: it only names key fields, so without
+            // these an object/array value (or an unknown switch
+            // value read as off) would enable saving it back.
             loadedOk = result.ok && result.json != null &&
                 !ModemClient.hasErrorIndicators(result.json) &&
+                formScalarFieldsOk(spec, result.json) &&
+                formSwitchFieldsOk(spec, result.json) &&
                 (loadedCheck?.invoke(result.json)
                     ?: formPayloadOk(spec, result.json))
             if (loadedOk) {
@@ -413,6 +391,7 @@ private fun FwFormCard(
                 statusError = !result.unsupported
             }
             loaded = true
+            return loadedOk
         } finally {
             busy = false
         }
@@ -431,7 +410,6 @@ private fun FwFormCard(
         }
         if (spec.note != null) {
             Text(tr(spec.note), color = Muted, fontSize = 13.sp)
-            Spacer(Modifier.height(6.dp))
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
@@ -482,6 +460,15 @@ private fun FwFormCard(
                     }
                     val payload = buildPayload?.invoke(snapshot, loadedJson)
                         ?: fwDefaultPayload(spec, snapshot, numericKeys)
+                    val omitKey = spec.omitWhenSwitchOff
+                    val turningOff = omitKey != null &&
+                        snapshot[omitKey] !in setOf("1", "true")
+                    if (!turningOff) {
+                        preservedUnknownFields(spec, loadedJson)
+                            .forEach { (k, v) ->
+                                if (!payload.has(k)) payload.put(k, v)
+                            }
+                    }
                     val result = withContext(Dispatchers.IO) {
                         client.postCmd(spec.cmd, spec.title, payload)
                     }
@@ -491,7 +478,39 @@ private fun FwFormCard(
                     status = if (ok) tr("ذخیره شد.")
                     else result.error ?: tr("ذخیره ناموفق بود")
                     statusError = !ok
-                    if (ok) load(keepStatus = true) else busy = false
+                    when {
+                        ok -> load(keepStatus = true)
+                        lockOnUncertain && result.uncertain -> {
+                            // Sent but unanswered: the save may have
+                            // applied. Lock saving and poll a reload
+                            // to learn the real state; never invite
+                            // an immediate blind retry. If the poll
+                            // cannot read the modem either, the form
+                            // stays locked (loadedOk=false) with the
+                            // reload button as the only way back.
+                            loadedOk = false
+                            status = tr("درخواست ذخیره فرستاده شد ولی پاسخ مودم نرسید؛ ممکن است اعمال شده باشد. ذخیره قفل شد و وضعیت واقعی از مودم خوانده می‌شود؛ دوباره ذخیره نکن.")
+                            statusError = true
+                            var polled = false
+                            for (attempt in 1..3) {
+                                delay(2000)
+                                if (load(keepStatus = true)) {
+                                    polled = true
+                                    break
+                                }
+                            }
+                            if (polled) {
+                                status = tr("پاسخ ذخیره نرسیده بود، ولی وضعیت فعلی از مودم خوانده شد؛ مقادیر نمایش‌داده‌شده وضعیت واقعی مودم است. قبل از ذخیره‌ی دوباره آن‌ها را بررسی کن.")
+                                statusError = true
+                            } else {
+                                loadedOk = false
+                                status = tr("درخواست ذخیره فرستاده شد ولی پاسخ مودم نرسید و خواندن وضعیت هم ناموفق بود؛ ذخیره قفل است. دوباره ذخیره نکن؛ اول «خواندن دوباره» را بزن تا وضعیت واقعی مشخص شود.")
+                                statusError = true
+                            }
+                            busy = false
+                        }
+                        else -> busy = false
+                    }
                 }
             }
         )
@@ -508,7 +527,7 @@ private fun fwRangeError(
 ): String? {
     val raw = Validators.normalizeDigits(values[key].orEmpty()).trim()
     if (raw.isEmpty()) return if (required) tr("%s لازم است.").format(tr(label)) else null
-    val n = raw.toIntOrNull()
+    val n = Validators.parseUnsignedInt(raw)
     return if (n == null || n !in range)
         tr("%s باید عددی بین %s تا %s باشد.").format(tr(label), range.first, range.last)
     else null
@@ -537,16 +556,16 @@ private fun FwRulesCard(
     duplicateKey: ((JSONObject) -> String)? = null
 ) {
     val scope = rememberCoroutineScope()
-    val rules = remember(cmd, title) { mutableStateListOf<JSONObject>() }
-    var loaded by remember(cmd, title) { mutableStateOf(false) }
-    var loadedOk by remember(cmd, title) { mutableStateOf(false) }
-    var status by remember(cmd, title) { mutableStateOf<String?>(null) }
-    var statusError by remember(cmd, title) { mutableStateOf(false) }
-    var busy by remember(cmd, title) { mutableStateOf(false) }
-    var confirmSave by remember(cmd, title) { mutableStateOf(false) }
-    var editingIndex by remember(cmd, title) { mutableStateOf<Int?>(null) }
-    var adding by remember(cmd, title) { mutableStateOf(false) }
-    val deletedSummaries = remember(cmd, title) { mutableStateListOf<String>() }
+    val rules = remember(cmd, checkboxKey) { mutableStateListOf<JSONObject>() }
+    var loaded by remember(cmd, checkboxKey) { mutableStateOf(false) }
+    var loadedOk by remember(cmd, checkboxKey) { mutableStateOf(false) }
+    var status by remember(cmd, checkboxKey) { mutableStateOf<String?>(null) }
+    var statusError by remember(cmd, checkboxKey) { mutableStateOf(false) }
+    var busy by remember(cmd, checkboxKey) { mutableStateOf(false) }
+    var confirmSave by remember(cmd, checkboxKey) { mutableStateOf(false) }
+    var editingIndex by remember(cmd, checkboxKey) { mutableStateOf<Int?>(null) }
+    var adding by remember(cmd, checkboxKey) { mutableStateOf(false) }
+    val deletedSummaries = remember(cmd, checkboxKey) { mutableStateListOf<String>() }
 
     suspend fun load(keepStatus: Boolean = false) {
         busy = true
@@ -559,7 +578,7 @@ private fun FwRulesCard(
             val datas = ModemClient.datasList(result.json)
             loadedOk = result.ok && result.json != null &&
                 !ModemClient.hasErrorIndicators(result.json) &&
-                datas != null
+                rulesCheckboxOk(datas, checkboxKey)
             if (loadedOk && datas != null) {
                 rules.clear()
                 for (i in 0 until datas.length()) {
@@ -598,7 +617,7 @@ private fun FwRulesCard(
         }
     }
 
-    LaunchedEffect(cmd, title) { load() }
+    LaunchedEffect(cmd, checkboxKey) { load() }
 
     SectionCard(title) {
         StatusLine(status, statusError)
@@ -613,7 +632,7 @@ private fun FwRulesCard(
                 modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
             ) {
                 Checkbox(
-                    checked = rule.optBoolean(checkboxKey, true),
+                    checked = checkboxValueOrDefault(rule.opt(checkboxKey)),
                     onCheckedChange = { checked ->
                         rules[index] = JSONObject(rule.toString())
                             .put(checkboxKey, checked)
@@ -634,7 +653,6 @@ private fun FwRulesCard(
                 ) { Text(tr("حذف"), color = Color(0xFFFCA5A5)) }
             }
         }
-        Spacer(Modifier.height(8.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(
                 onClick = {
@@ -791,17 +809,25 @@ private fun FwRuleEditDialog(
         onDismissRequest = onDismiss,
         title = { Text(tr(title)) },
         text = {
-            Column {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 StatusLine(error, true)
                 fields.forEachIndexed { index, field ->
-                    OutlinedTextField(
-                        value = values[index],
-                        onValueChange = { values[index] = it },
-                        label = { Text(tr(field.label)) },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Spacer(Modifier.height(8.dp))
+                    if (field.options.isNotEmpty()) {
+                        AppDropdown(
+                            label = field.label,
+                            value = values[index],
+                            options = field.options,
+                            onChange = { values[index] = it }
+                        )
+                    } else {
+                        OutlinedTextField(
+                            value = values[index],
+                            onValueChange = { values[index] = it },
+                            label = { Text(tr(field.label)) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
                 }
             }
         },
@@ -828,10 +854,15 @@ private fun FwRuleEditDialog(
 
 
 private fun fwNormalizeMac(raw: String): String? {
-    val hex = Validators.normalizeDigits(raw).trim().uppercase()
-        .replace(":", "").replace("-", "").replace(" ", "")
-    return if (hex.length == 12 && hex.all { it in "0123456789ABCDEF" })
-        hex.chunked(2).joinToString(":") else null
+    // Strict panel format (pairs with :/- or 12 plain hex digits)
+    // and a unicast device address: arbitrary groupings/spaces and
+    // multicast/broadcast/zero MACs are rejected, not normalized.
+    val text = Validators.normalizeDigits(raw).trim()
+    return if (Validators.isValidUnicastMac(text)) {
+        Validators.normalizeMac(text)
+    } else {
+        null
+    }
 }
 
 private fun fwIpError(rule: JSONObject, key: String = "ip"): String? {
@@ -862,7 +893,10 @@ internal fun IpMacBindingCard(client: ModemClient) {
             RuleField("ip", tr("IP دستگاه، مثل 192.168.70.50")),
             RuleField("mac", tr("مک‌آدرس، مثل AA:BB:CC:DD:EE:FF")),
             RuleField("remark", tr("توضیح")),
-            RuleField("ippro", tr("نوع IP: IPV4 یا IPV6"), "IPV4")
+            RuleField(
+                "ippro", tr("نوع IP"), "IPV4",
+                options = listOf("IPV4" to "IPv4", "IPV6" to "IPv6")
+            )
         ),
         summary = { rule ->
             "${rule.optString("ip")} • ${rule.optString("mac")} ${rule.optString("remark")}"
@@ -895,7 +929,10 @@ internal fun DdosCard(client: ModemClient) {
         FormSpec(
             title = tr("محافظت DDOS"),
             cmd = 275,
-            fields = listOf(FField("ddosSwich", tr("محافظت DDOS روشن باشد"), FType.SWITCH)),
+            fields = listOf(
+                FField("ddosSwich", tr("محافظت DDOS روشن باشد"), FType.SWITCH),
+                FField("ackFloodSwich", tr("محافظت ACK Flood"), FType.SWITCH)
+            ),
             note = tr("جلوی حمله‌های سیل‌آسا (flood) به مودم را می‌گیرد.")
         ),
         loadedCheck = { it.fwHasValue("ddosSwich") }
@@ -910,7 +947,10 @@ internal fun SpeedLimitCard(client: ModemClient) {
             RuleField("ip", tr("IP دستگاه، مثل 192.168.70.50")),
             RuleField("maxSpeed", tr("حداکثر سرعت (کیلوبایت بر ثانیه، ۱ تا ۱۰۰۰۰)"), "1024"),
             RuleField("remark", tr("توضیح")),
-            RuleField("ippro", tr("نوع IP: IPV4 یا IPV6"), "IPV4")
+            RuleField(
+                "ippro", tr("نوع IP"), "IPV4",
+                options = listOf("IPV4" to "IPv4", "IPV6" to "IPv6")
+            )
         ),
         summary = { rule ->
             tr("%s • حداکثر %s kB/s %s").format(
@@ -949,7 +989,10 @@ internal fun GameAccelCard(client: ModemClient) {
         fields = listOf(
             RuleField("destIp", tr("IP سرور بازی (مقصد)")),
             RuleField("remark", tr("توضیح، مثل اسم بازی")),
-            RuleField("ippro", tr("نوع IP: IPV4 یا IPV6"), "IPV4")
+            RuleField(
+                "ippro", tr("نوع IP"), "IPV4",
+                options = listOf("IPV4" to "IPv4", "IPV6" to "IPv6")
+            )
         ),
         summary = { rule ->
             "${rule.optString("destIp")} ${rule.optString("remark")}"
@@ -1030,7 +1073,7 @@ internal fun RemoteWebCard(client: ModemClient) {
         }
         KeyValueRow(
             tr("نوع اتصال فعلی"),
-            if (httpType == "2") "HTTPS" else "HTTP"
+            when (httpType) { "2" -> "HTTPS"; "1", "0", "" -> "HTTP"; else -> tr("HTTP (نوع %s پنل)").format(httpType) }
         )
         ExtraTextField(
             if (httpType == "2") tr("پورت HTTPS از راه دور (۱ تا ۶۵۵۳۵)")
@@ -1041,12 +1084,10 @@ internal fun RemoteWebCard(client: ModemClient) {
             tr("این پورت برای باز کردن پنل مودم از بیرون خانه است؛ فقط وقتی لازم داری عوضش کن. با CGNAT اپراتور، از اینترنت به این پورت نمی‌رسی و باز کردنش هم خطر امنیتی دارد."),
             color = Muted, fontSize = 13.sp
         )
-        Spacer(Modifier.height(6.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
                 onClick = {
-                    val portNum = Validators.normalizeDigits(port).trim()
-                        .toIntOrNull()
+                    val portNum = Validators.parseUnsignedInt(port)
                     if (portNum == null || portNum !in 1..65535) {
                         status = tr("پورت باید عددی بین ۱ تا ۶۵۵۳۵ باشد.")
                         statusError = true
@@ -1069,7 +1110,7 @@ internal fun RemoteWebCard(client: ModemClient) {
             onDismiss = { confirm = false },
             onConfirm = {
                 confirm = false
-                val portNum = Validators.normalizeDigits(port).trim().toIntOrNull()
+                val portNum = Validators.parseUnsignedInt(port)
                 if (portNum == null || portNum !in 1..65535) {
                     status = tr("پورت باید عددی بین ۱ تا ۶۵۵۳۵ باشد.")
                     statusError = true
@@ -1100,6 +1141,73 @@ internal fun RemoteWebCard(client: ModemClient) {
     }
 }
 
+/**
+ * Access control (cmd 345) load gate vs omitted fields: capture
+ * 2026-12-28 sends all 4 switches + 20 IP fields (blank while
+ * off), but omitted IP fields / switches are a normal off/
+ * empty state, not a failed read. Present values must be
+ * scalar and switches known; at least one switch must be
+ * present so an empty/error-shaped reply never enables saving.
+ */
+internal fun accessControlLoadOk(json: JSONObject?): Boolean {
+    if (json == null || ModemClient.hasErrorIndicators(json)) {
+        return false
+    }
+    val switchKeys = listOf(
+        "enable_web_login_from_lan_sw", "enable_icmp_from_lan_sw",
+        "enable_web_login_from_wan_sw", "enable_icmp_from_wan_sw"
+    )
+    val ipPrefixes = listOf(
+        "lan_ip_for_web_login_", "lan_ip_for_icmp_",
+        "wan_ip_for_web_login_", "wan_ip_for_icmp_"
+    )
+    if (switchKeys.none { ModemClient.present(json, it) }) return false
+    val switchesOk = switchKeys.all { key ->
+        !ModemClient.present(json, key) ||
+            isKnownSwitchValue(json.opt(key)) ||
+            (json.opt(key) as? String)?.isBlank() == true
+    }
+    val ipsOk = ipPrefixes.all { prefix ->
+        (0..4).all { i ->
+            val key = prefix + i
+            !ModemClient.present(json, key) ||
+                isScalarFieldValue(json.opt(key))
+        }
+    }
+    return switchesOk && ipsOk
+}
+
+/**
+ * Access-control payload preserving omissions: a field the
+ * modem did not send is only posted when the user actually
+ * turned its switch on / filled its IP, never as an invented
+ * blank/"0" over a stored value.
+ */
+internal fun accessControlPayload(
+    loaded: JSONObject?,
+    switchKeys: List<String>,
+    switches: List<Boolean>,
+    ipPrefixes: List<String>,
+    ips: List<List<String>>
+): JSONObject {
+    val payload = JSONObject()
+    switchKeys.forEachIndexed { index, key ->
+        val present = loaded != null && ModemClient.present(loaded, key)
+        if (present || switches[index]) {
+            payload.put(key, if (switches[index]) "1" else "0")
+        }
+    }
+    ipPrefixes.forEachIndexed { index, prefix ->
+        ips[index].forEachIndexed { i, ip ->
+            val key = prefix + i
+            val present = loaded != null &&
+                ModemClient.present(loaded, key)
+            if (present || ip.isNotBlank()) payload.put(key, ip)
+        }
+    }
+    return payload
+}
+
 @Composable
 internal fun AccessControlCard(client: ModemClient) {
     val scope = rememberCoroutineScope()
@@ -1124,7 +1232,7 @@ internal fun AccessControlCard(client: ModemClient) {
     var loaded by remember("accessControl") { mutableStateOf(false) }
     var loadedOk by remember("accessControl") { mutableStateOf(false) }
     val switches = remember("accessControl") { mutableStateListOf(false, false, false, false) }
-    val firstIps = remember("accessControl") { mutableStateListOf("", "", "", "") }
+    val allIps = remember("accessControl") { mutableStateListOf(*Array(20) { "" }) }
     var preserved by remember("accessControl") { mutableStateOf(JSONObject()) }
     var status by remember("accessControl") { mutableStateOf<String?>(null) }
     var statusError by remember("accessControl") { mutableStateOf(false) }
@@ -1138,21 +1246,14 @@ internal fun AccessControlCard(client: ModemClient) {
                 client.getCmd(345, tr("کنترل دسترسی"))
             }
             val json = result.json
-            // All four switches and all twenty IP fields must be present;
-            // a partial reply must not enable saving blanks over the rest.
-            loadedOk = result.ok && json != null &&
-                !ModemClient.hasErrorIndicators(json) &&
-                switchKeys.all { json.fwHasValue(it) } &&
-                ipPrefixes.all { prefix ->
-                    (0..4).all { json.fwHasField(prefix + it) }
-                }
+            loadedOk = result.ok && accessControlLoadOk(json)
             if (loadedOk && json != null) {
                 preserved = JSONObject(json.toString())
                 switchKeys.forEachIndexed { index, key ->
                     switches[index] = json.fwSwitchOn(key)
                 }
                 ipPrefixes.forEachIndexed { index, prefix ->
-                    firstIps[index] = json.optString(prefix + "0")
+                    (0..4).forEach { i -> allIps[index * 5 + i] = json.optString(prefix + i) }
                 }
                 if (!keepStatus) {
                     status = null
@@ -1174,29 +1275,13 @@ internal fun AccessControlCard(client: ModemClient) {
     }
 
     fun rowIps(index: Int): List<String> =
-        listOf(Validators.normalizeDigits(firstIps[index]).trim()) +
-            (1..4).map {
-                Validators.normalizeDigits(
-                    preserved.optString(ipPrefixes[index] + it)
-                ).trim()
-            }
+        (0..4).map { Validators.normalizeDigits(allIps[index * 5 + it]).trim() }
 
     fun validate(): String? {
         for (index in ipPrefixes.indices) {
-            // Only the editable first IP is validated. The preserved
-            // IPs (2..5) are written back unchanged, so an invalid or
-            // duplicated preserved value must not block saving; it
-            // only matters when the editable IP duplicates one of them.
-            val editable = Validators.normalizeDigits(firstIps[index]).trim()
-            val preservedIps = (1..4).map {
-                Validators.normalizeDigits(
-                    preserved.optString(ipPrefixes[index] + it)
-                ).trim()
-            }
-            if (!fwIsValidIpOrEmpty(editable) ||
-                (editable.isNotEmpty() && preservedIps.any {
-                    it.equals(editable, ignoreCase = true)
-                })
+            val ips = rowIps(index).filter { it.isNotEmpty() }
+            if (ips.any { !fwIsValidIpOrEmpty(it) } ||
+                ips.map { it.lowercase() }.distinct().size != ips.size
             ) {
                 return tr("IPهای ردیف %s درست نیستند یا تکراری‌اند؛ هر IP باید خالی یا یک IPv4 یا IPv6 معتبر باشد و در یک ردیف تکرار نشود.")
                     .format(index + 1)
@@ -1213,22 +1298,19 @@ internal fun AccessControlCard(client: ModemClient) {
             Text(tr("در حال خواندن از مودم…"), color = Muted)
             return@SectionCard
         }
-        Text(
-            tr("برای هر ردیف فقط IP اول اینجا ویرایش می‌شود؛ IPهای دیگر همان مقدار فعلی مودم می‌مانند."),
-            color = Muted, fontSize = 13.sp
-        )
-        Spacer(Modifier.height(6.dp))
         rowLabels.forEachIndexed { index, label ->
             ExtraSwitchRow(label, switches[index]) { switches[index] = it }
-            ExtraTextField(tr("IP اول این ردیف (اختیاری)"), firstIps[index]) {
-                firstIps[index] = it
+            (0..4).forEach { i ->
+                ExtraTextField(
+                    tr("IP %s این ردیف (اختیاری)").format(i + 1),
+                    allIps[index * 5 + i]
+                ) { allIps[index * 5 + i] = it }
             }
         }
         Text(
             tr("هشدار: اگر ردیف اول را بدون IP روشن کنی، ورود همه‌ی دستگاه‌های خانه به پنل بسته می‌شود."),
             color = Color(0xFFFCA5A5), fontSize = 13.sp
         )
-        Spacer(Modifier.height(6.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
                 onClick = {
@@ -1249,8 +1331,7 @@ internal fun AccessControlCard(client: ModemClient) {
     }
 
     if (confirm) {
-        val forbidAll = switches[0] && firstIps[0].isBlank() &&
-            (1..4).all { preserved.optString(ipPrefixes[0] + it).isBlank() }
+        val forbidAll = switches[0] && rowIps(0).all { it.isBlank() }
         ConfirmDialog(
             title = tr("ذخیره‌ی کنترل دسترسی؟"),
             text = if (forbidAll)
@@ -1267,15 +1348,11 @@ internal fun AccessControlCard(client: ModemClient) {
                 }
                 busy = true
                 scope.launch {
-                    val payload = JSONObject()
-                    switchKeys.forEachIndexed { index, key ->
-                        payload.put(key, if (switches[index]) "1" else "0")
-                    }
-                    ipPrefixes.forEachIndexed { index, prefix ->
-                        rowIps(index).forEachIndexed { i, ip ->
-                            payload.put(prefix + i, ip)
-                        }
-                    }
+                    val payload = accessControlPayload(
+                        preserved, switchKeys, switches.toList(),
+                        ipPrefixes,
+                        ipPrefixes.indices.map { rowIps(it) }
+                    )
                     val save = withContext(Dispatchers.IO) {
                         client.postCmd(345, tr("کنترل دسترسی"), payload)
                     }
@@ -1300,17 +1377,29 @@ internal fun AclCard(client: ModemClient) {
     FwRulesCard(
         client = client, cmd = 31, title = tr("فیلتر ACL"),
         fields = listOf(
-            RuleField("protocol", tr("پروتکل: ALL یا TCP یا UDP"), "ALL"),
+            RuleField(
+                "protocol", tr("پروتکل"), "ALL",
+                options = listOf(
+                    "ALL" to "ALL", "TCP" to "TCP", "UDP" to "UDP"
+                )
+            ),
             RuleField("srcIp", tr("IP مبدأ")),
             RuleField("destIp", tr("IP مقصد")),
             RuleField("remark", tr("توضیح")),
-            RuleField("ippro", tr("نوع IP: IPV4 یا IPV6"), "IPV4")
+            RuleField(
+                "ippro", tr("نوع IP"), "IPV4",
+                options = listOf("IPV4" to "IPv4", "IPV6" to "IPv6")
+            ),
+            RuleField(
+                "enableLink", tr("عمل قانون"), "true",
+                options = listOf("true" to "قبول", "false" to "رد")
+            )
         ),
         summary = { rule ->
             "${rule.optString("protocol")} ${rule.optString("srcIp")} " +
                 "→ ${rule.optString("destIp")} ${rule.optString("remark")}"
         },
-        note = tr("قانون جدید به‌صورت «قبول» ساخته می‌شود؛ قانون‌های قبلی همان حالت خودشان را حفظ می‌کنند. حداکثر ۳۲ قانون."),
+        note = tr("عمل هر قانون قبول یا رد است. حداکثر ۳۲ قانون."),
         newRuleExtra = JSONObject().put("enableLink", true),
         validateRule = { rule ->
             when {
@@ -1332,7 +1421,10 @@ internal fun AclCard(client: ModemClient) {
                 rule.optString("protocol").trim().uppercase()
             )
             rule.put("ippro", rule.optString("ippro").trim().uppercase())
-            if (!rule.has("enableLink")) rule.put("enableLink", true)
+            rule.put(
+                "enableLink",
+                checkboxValueOrDefault(rule.opt("enableLink"))
+            )
             rule
         },
         duplicateKey = { rule ->
@@ -1354,7 +1446,10 @@ internal fun StaticArpCard(client: ModemClient) {
             RuleField("ip", tr("IP دستگاه، مثل 192.168.70.50")),
             RuleField("mac", tr("مک‌آدرس، مثل AA:BB:CC:DD:EE:FF")),
             RuleField("remark", tr("توضیح")),
-            RuleField("ippro", tr("نوع IP: IPV4 یا IPV6"), "IPV4")
+            RuleField(
+                "ippro", tr("نوع IP"), "IPV4",
+                options = listOf("IPV4" to "IPv4", "IPV6" to "IPv6")
+            )
         ),
         summary = { rule ->
             "${rule.optString("ip")} • ${rule.optString("mac")} ${rule.optString("remark")}"
@@ -1416,14 +1511,13 @@ internal fun DefaultFilterCard(client: ModemClient) {
                 !ModemClient.hasErrorIndicators(json) &&
                 (datasMissingOrEmpty ||
                     (first != null && first.has("acceptAll") &&
-                        !first.isNull("acceptAll")))
+                        !first.isNull("acceptAll") &&
+                        parseAcceptAll(first.opt("acceptAll")) != null))
             if (loadedOk) {
                 acceptAll = if (datasMissingOrEmpty) {
                     true // panel default "1"
                 } else {
-                    val raw = first?.opt("acceptAll")
-                    val rawText = raw?.toString()?.trim()?.lowercase()
-                    raw == true || rawText == "true" || rawText == "1"
+                    parseAcceptAll(first?.opt("acceptAll")) ?: true
                 }
                 loadedAcceptAll = acceptAll
                 if (!keepStatus) {
@@ -1469,7 +1563,6 @@ internal fun DefaultFilterCard(client: ModemClient) {
             tr("هشدار: جهت قبول/رد این گزینه روی این فریمور تأیید نشده است؛ برچسب‌های پنل وب وارونه به نظر می‌رسند و ممکن است نتیجه برعکس چیزی باشد که اینجا نشان داده می‌شود. بعد از ذخیره حتماً روی یک دستگاه تست کن."),
             color = Color(0xFFFCA5A5), fontSize = 13.sp
         )
-        Spacer(Modifier.height(6.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
                 onClick = {
@@ -1711,7 +1804,6 @@ internal fun UsernameCard(
                 color = Color(0xFFFCA5A5), fontSize = 13.sp
             )
         }
-        Spacer(Modifier.height(6.dp))
         Button(
             onClick = {
                 val problem = validate()
@@ -2088,6 +2180,46 @@ internal fun DstCard(client: ModemClient) {
     )
 }
 
+/**
+ * Panel timezone options (timeSetting.js timezoneHtml, main theme):
+ * GMT -12..+12 in half hours, sent as the inverted POSIX-style
+ * value (Tehran GMT +3.5 -> "UTC-3:30", GMT -8 -> "UTC8").
+ */
+private val timezoneOptions: List<Pair<String, String>> =
+    (-24..24).map { half ->
+        val sign = if (half < 0) "-" else "+"
+        val absHalf = kotlin.math.abs(half)
+        val hour = absHalf / 2
+        val halfHour = absHalf % 2 == 1
+        val label = "(GMT$sign${hour.toString().padStart(2, '0')}:${if (halfHour) "30" else "00"})" + if (half == 7) " Tehran" else ""
+        val valueSign = if (half > 0) "-" else ""
+        val value = "UTC$valueSign$hour" + if (halfHour) ":30" else ""
+        value to label
+    }
+
+/**
+ * Panel `datetime` value (MMDDHHMMSSYYYY): the manual time when
+ * entered (strictly validated), otherwise the phone's current
+ * time — the panel always sends datetime, so it is never omitted.
+ * Null only for an invalid manual entry.
+ */
+internal fun modemDatetimeValue(manual: String, nowText: String): String? {
+    val manualText = Validators.normalizeDigits(manual).trim()
+    val source = manualText.ifEmpty { nowText.trim() }
+    if (!Regex("^\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}$")
+            .matches(source)
+    ) return null
+    val year = source.substring(0, 4).toIntOrNull() ?: return null
+    if (year !in 2000..2099) return null
+    val format = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+    format.isLenient = false
+    val position = java.text.ParsePosition(0)
+    val parsed = format.parse(source, position)
+    if (parsed == null || position.index != source.length) return null
+    val digits = source.replace("-", "").replace(":", "").replace(" ", "")
+    return digits.substring(4) + digits.substring(0, 4)
+}
+
 @Composable
 internal fun TimeCard(client: ModemClient) {
     val scope = rememberCoroutineScope()
@@ -2118,15 +2250,22 @@ internal fun TimeCard(client: ModemClient) {
             // present (servers/timezone may legitimately be empty).
             loadedOk = result.ok && json != null &&
                 !ModemClient.hasErrorIndicators(json) &&
-                json.fwHasValue("ntpSwitch") &&
+                isKnownSwitchValue(json.opt("ntpSwitch")) &&
                 json.fwHasField("timeServer") &&
                 json.fwHasField("timeServer2") &&
                 json.fwHasField("timeServer3") &&
                 json.fwHasField("timeServer4") &&
-                json.fwHasField("timezone")
+                json.fwHasField("timezone") &&
+                listOf(
+                    "systime", "timeServer", "timeServer2", "timeServer3",
+                    "timeServer4", "timezone"
+                ).all { key ->
+                    !ModemClient.present(json, key) ||
+                        isScalarFieldValue(json.opt(key))
+                }
             if (loadedOk && json != null) {
                 sysTime = json.optString("systime")
-                ntpOn = json.fwSwitchOn("ntpSwitch")
+                ntpOn = knownSwitchOn(json.opt("ntpSwitch")) == true
                 servers[0] = json.optString("timeServer")
                 servers[1] = json.optString("timeServer2")
                 servers[2] = json.optString("timeServer3")
@@ -2167,24 +2306,11 @@ internal fun TimeCard(client: ModemClient) {
     }
 
     fun validateSave(): String? {
-        val manual = Validators.normalizeDigits(manualDateTime).trim()
-        if (manual.isNotEmpty()) {
-            val shapeOk = Regex(
-                "^\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}$"
-            ).matches(manual)
-            val parsed = if (!shapeOk) {
-                null
-            } else {
-                val format = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
-                format.isLenient = false
-                val position = java.text.ParsePosition(0)
-                val date = format.parse(manual, position)
-                if (date != null && position.index == manual.length) date
-                else null
-            }
-            if (parsed == null) {
-                return tr("قالب ساعت دستی درست نیست؛ مثل 2026-12-20 01:30:00 وارد کن.")
-            }
+        val nowText = SimpleDateFormat(
+            "yyyy-MM-dd HH:mm:ss", Locale.US
+        ).format(Date())
+        if (modemDatetimeValue(manualDateTime, nowText) == null) {
+            return tr("قالب ساعت دستی درست نیست؛ مثل 2026-12-20 01:30:00 وارد کن.")
         }
         if (ntpOn) {
             val filled = servers.map { ntpServerValue(it) }
@@ -2233,16 +2359,21 @@ internal fun TimeCard(client: ModemClient) {
                 ) { servers[i] = it }
             }
         }
-        ExtraTextField(tr("منطقه‌ی زمانی (برای تهران UTC-3:30)"), timezone) { timezone = it }
+        AppDropdown(
+            label = "منطقه‌ی زمانی (تهران: GMT +3.5)",
+            value = timezone,
+            options = timezoneOptions,
+            enabled = !busy,
+            onChange = { timezone = it }
+        )
         ExtraTextField(
             tr("ساعت دستی، مثل 2026-12-20 01:30:00 (اختیاری)"),
             manualDateTime
         ) { manualDateTime = it }
         Text(
-            tr("اگر ساعت دستی خالی باشد، فقط سرورهای زمان و منطقه‌ی زمانی ذخیره می‌شوند."),
+            tr("اگر ساعت دستی خالی باشد، ساعت فعلی گوشی مثل پنل وب همراه ذخیره فرستاده می‌شود."),
             color = Muted, fontSize = 13.sp
         )
-        Spacer(Modifier.height(6.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
                 onClick = {
@@ -2280,14 +2411,21 @@ internal fun TimeCard(client: ModemClient) {
                     statusError = true
                     return@ConfirmDialog
                 }
-                val manual = Validators.normalizeDigits(manualDateTime).trim()
-                val transformed = if (manual.isEmpty()) null else {
-                    val digits = manual.replace("-", "").replace(":", "")
-                        .replace(" ", "")
-                    digits.substring(4) + digits.substring(0, 4)
-                }
                 busy = true
                 scope.launch {
+                    // datetime is always sent (panel behaviour):
+                    // manual entry, else phone time at save moment.
+                    val nowText = SimpleDateFormat(
+                        "yyyy-MM-dd HH:mm:ss", Locale.US
+                    ).format(Date())
+                    val transformed =
+                        modemDatetimeValue(manualDateTime, nowText)
+                    if (transformed == null) {
+                        busy = false
+                        status = tr("قالب ساعت دستی درست نیست؛ مثل 2026-12-20 01:30:00 وارد کن.")
+                        statusError = true
+                        return@launch
+                    }
                     val payload = JSONObject()
                         .put(
                             "timezone",
@@ -2320,7 +2458,7 @@ internal fun TimeCard(client: ModemClient) {
                                 if (ntpOn) servers[3] else loadedServers[3]
                             )
                         )
-                    if (transformed != null) payload.put("datetime", transformed)
+                    payload.put("datetime", transformed)
                     val result = withContext(Dispatchers.IO) {
                         client.postCmd(11, tr("تنظیم ساعت مودم"), payload)
                     }
@@ -2412,6 +2550,11 @@ internal fun ScheduleRebootCard(client: ModemClient) {
                 FField("restartHour", tr("ساعت (۰ تا ۲۳)"), FType.NUMBER, defaultValue = "4"),
                 FField("restartMinute", tr("دقیقه (۰ تا ۵۹)"), FType.NUMBER, defaultValue = "0"),
                 FField("restartSecond", tr("ثانیه (۰ تا ۵۹)"), FType.NUMBER, defaultValue = "0"),
+                // In the GET (capture 2026-12-28, both blank) but
+                // not in the panel's POST (timeToRestart.js):
+                // read-only, never editable-but-not-sent.
+                FField("restartDate", tr("تاریخ ری‌استارت (خواندنی)"), FType.READONLY),
+                FField("restartMode", tr("حالت ری‌استارت زمان‌دار (خواندنی)"), FType.READONLY),
                 FField(
                     "restartWeek",
                     tr("روزهای هفته با کاما، مثل 0,1,2,3,4,5,6"),
@@ -2574,17 +2717,22 @@ internal fun LogsCard(client: ModemClient, section: Int = 0) {
             }
         }
         if (section == 0 && logText != null) {
-            Spacer(Modifier.height(8.dp))
-            Text(logText.orEmpty().take(4000), fontSize = 12.sp, color = Muted)
+            val full = logText.orEmpty()
+            if (full.length > 4000) {
+                Text(
+                    tr("فقط ۴۰۰۰ نویسه‌ی اول (جدیدترین‌ها) نشان داده می‌شود؛ لاگ کامل %s نویسه است.")
+                        .format(full.length.toString()),
+                    color = Color(0xFFFCA5A5), fontSize = 13.sp
+                )
+            }
+            Text(full.take(4000), fontSize = 12.sp, color = Muted)
         }
         if (section == 0) {
-            Spacer(Modifier.height(8.dp))
             Text(
                 tr("لاگ سیستم را اینجا ببین یا پاک کن؛ خروجی فایل و تنظیمات سطح و حجم در زیرتب‌های جدا هستند."),
                 color = Muted, fontSize = 13.sp
             )
         }
-        if (section == 2) Spacer(Modifier.height(10.dp))
         if (section == 2 && !gradeLoaded) {
             Text(tr("در حال خواندن تنظیمات لاگ…"), color = Muted)
         } else if (section == 2) {
@@ -2620,7 +2768,6 @@ internal fun LogsCard(client: ModemClient, section: Int = 0) {
             }
         }
         if (section == 2) {
-            Spacer(Modifier.height(8.dp))
             Text(
                 tr("سطح و حجم لاگ اینجا تنظیم می‌شود؛ مشاهده و پاک‌کردن لاگ در زیرتب لاگ سیستم است."),
                 color = Muted, fontSize = 13.sp
@@ -2712,6 +2859,7 @@ internal fun FotaCard(client: ModemClient) {
                         "password", "checkTime", "idleTime"
                     ).all { json.fwHasField(it) })
         },
+        lockOnUncertain = true,
         validator = { values ->
             fun validUrl(raw: String): Boolean {
                 // URLs are sent exactly as typed: no digit
@@ -2823,6 +2971,9 @@ private fun UpgradeNowCard(client: ModemClient) {
     var statusError by remember("upgradeNow") { mutableStateOf(false) }
     var busy by remember("upgradeNow") { mutableStateOf(false) }
     var confirm by remember("upgradeNow") { mutableStateOf(false) }
+    // A sent-but-unanswered start locks retry until the poll proves
+    // a definite failure; the upgrade may already be running.
+    var uncertainLocked by remember("upgradeNow") { mutableStateOf(false) }
 
     fun stateText(state: String): String = when (state) {
         "2" -> tr("در حال دانلود نسخه‌ی جدید است.")
@@ -2833,7 +2984,8 @@ private fun UpgradeNowCard(client: ModemClient) {
         else -> tr("به‌روزرسانی ناموفق بود؛ وضعیت را از پنل وب بررسی کن.")
     }
 
-    suspend fun poll() {
+    /** Returns "failed" (definite), "done" (rebooting) or "unknown". */
+    suspend fun poll(): String {
         var downloadPolls = 0
         var upgradePolls = 0
         var gracePolls = 0
@@ -2849,7 +3001,7 @@ private fun UpgradeNowCard(client: ModemClient) {
                     if (++downloadPolls > 900) {
                         status = tr("دانلود نسخه‌ی جدید بیش از حد طول کشید؛ وضعیت را از پنل وب بررسی کن.")
                         statusError = true
-                        return
+                        return "unknown"
                     }
                 }
                 "3" -> {
@@ -2858,31 +3010,31 @@ private fun UpgradeNowCard(client: ModemClient) {
                     if (++upgradePolls > 300) {
                         status = tr("نصب نسخه‌ی جدید بیش از حد طول کشید؛ وضعیت را از پنل وب بررسی کن.")
                         statusError = true
-                        return
+                        return "unknown"
                     }
                 }
                 "5" -> {
                     status = stateText(state)
                     statusError = false
-                    return
+                    return "done"
                 }
                 "4" -> {
                     status = stateText(state)
                     statusError = true
-                    return
+                    return "failed"
                 }
                 else -> {
                     if (result.unsupported) {
                         status = result.error
                         statusError = false
-                        return
+                        return "unknown"
                     }
                     // Brief grace period right after starting: the modem
                     // has not reported a state yet, which is not a failure.
                     if (++gracePolls > 5) {
                         status = stateText(state)
                         statusError = true
-                        return
+                        return "unknown"
                     }
                     status = tr("درخواست به‌روزرسانی فرستاده شد؛ منتظر شروع دانلود…")
                     statusError = false
@@ -2913,8 +3065,10 @@ private fun UpgradeNowCard(client: ModemClient) {
             tr("مودم نسخه‌ی جدید را دانلود و نصب می‌کند و ری‌استارت می‌شود؛ وسط کار برق مودم را قطع نکن."),
             color = Muted, fontSize = 13.sp
         )
-        Spacer(Modifier.height(6.dp))
-        Button(onClick = { confirm = true }, enabled = !busy) {
+        Button(
+            onClick = { confirm = true },
+            enabled = !busy && !uncertainLocked
+        ) {
             Text(tr("شروع به‌روزرسانی"))
         }
     }
@@ -2939,10 +3093,26 @@ private fun UpgradeNowCard(client: ModemClient) {
                         }
                         val startOk = start.ok && start.json != null &&
                             !ModemClient.hasErrorIndicators(start.json)
-                        if (!startOk) {
+                        if (!startOk && !start.uncertain) {
                             status = start.error
                                 ?: tr("شروع به‌روزرسانی ناموفق بود؛ وضعیت را از پنل وب بررسی کن.")
                             statusError = !start.unsupported
+                            return@launch
+                        }
+                        if (start.uncertain) {
+                            // Sent but unanswered: it may already be
+                            // downloading. Lock retry and poll the
+                            // real state instead of starting again.
+                            uncertainLocked = true
+                            status = tr("درخواست به‌روزرسانی فرستاده شد ولی پاسخ مودم نرسید؛ ممکن است دانلود شروع شده باشد. تلاش دوباره قفل شد و وضعیت واقعی بررسی می‌شود.")
+                            statusError = true
+                            val outcome = poll()
+                            if (outcome == "failed") {
+                                uncertainLocked = false
+                            } else if (outcome == "unknown") {
+                                status = tr("وضعیت به‌روزرسانی مشخص نشد و تلاش دوباره قفل است؛ وضعیت را از پنل وب بررسی کن و بعد از این بخش بیرون برو و برگرد.")
+                                statusError = true
+                            }
                             return@launch
                         }
                         status = tr("درخواست به‌روزرسانی فرستاده شد؛ منتظر شروع دانلود…")
@@ -2986,7 +3156,6 @@ internal fun AtCommandCard(client: ModemClient) {
             tr("خطرناک: دستور اشتباه می‌تواند اتصال یا تنظیمات مودم را به‌هم بزند. فقط دستوری را بفرست که دقیقاً می‌دانی چه می‌کند."),
             color = Color(0xFFFCA5A5), fontSize = 13.sp
         )
-        Spacer(Modifier.height(6.dp))
         Button(
             onClick = {
                 val problem = validate()
@@ -3002,7 +3171,6 @@ internal fun AtCommandCard(client: ModemClient) {
             Text(tr("فرستادن دستور"))
         }
         if (resultText != null) {
-            Spacer(Modifier.height(8.dp))
             Text(tr("پاسخ مودم:"), color = Muted, fontSize = 13.sp)
             Text(resultText.orEmpty(), fontSize = 13.sp)
         }
@@ -3105,8 +3273,7 @@ internal fun DiagnosisCard(client: ModemClient) {
 
     fun validateAction(action: String): String? = when (action) {
         "pingStart" -> {
-            val times = Validators.normalizeDigits(pingTimes).trim()
-                .toIntOrNull()
+            val times = Validators.parseUnsignedInt(pingTimes)
             if (pingUrl.isBlank() || times == null || times !in 1..3600) {
                 tr("نشانی و تعداد پینگ (۱ تا ۳۶۰۰) را درست وارد کن.")
             } else {
@@ -3115,7 +3282,7 @@ internal fun DiagnosisCard(client: ModemClient) {
         }
         "traceStart" -> {
             val portText = Validators.normalizeDigits(tracePort).trim()
-            val port = portText.toIntOrNull()
+            val port = Validators.parseUnsignedInt(tracePort)
             if (traceUrl.isBlank() ||
                 (portText.isNotEmpty() && (port == null || port !in 1..65535))
             ) {
@@ -3125,8 +3292,7 @@ internal fun DiagnosisCard(client: ModemClient) {
             }
         }
         "captureSave" -> {
-            val port = Validators.normalizeDigits(capturePort).trim()
-                .toIntOrNull()
+            val port = Validators.parseUnsignedInt(capturePort)
             if (captureOn && (port == null || port !in 1..65535)) {
                 tr("پورت ضبط از راه دور باید بین ۱ تا ۶۵۵۳۵ باشد.")
             } else {
@@ -3149,8 +3315,7 @@ internal fun DiagnosisCard(client: ModemClient) {
     suspend fun runAction(action: String): Pair<Boolean, String> {
         return when (action) {
             "pingStart" -> {
-                val times = Validators.normalizeDigits(pingTimes).trim()
-                    .toIntOrNull()
+                val times = Validators.parseUnsignedInt(pingTimes)
                 if (pingUrl.isBlank() || times == null || times !in 1..3600) {
                     false to tr("نشانی و تعداد پینگ (۱ تا ۳۶۰۰) را درست وارد کن.")
                 } else {
@@ -3180,7 +3345,7 @@ internal fun DiagnosisCard(client: ModemClient) {
             }
             "traceStart" -> {
                 val portText = Validators.normalizeDigits(tracePort).trim()
-                val port = portText.toIntOrNull() ?: -1
+                val port = Validators.parseUnsignedInt(tracePort) ?: -1
                 if (traceUrl.isBlank() ||
                     (portText.isNotEmpty() && port !in 1..65535)
                 ) {
@@ -3257,9 +3422,9 @@ internal fun DiagnosisCard(client: ModemClient) {
                                 )
                         )
                     }
-                    val saveFail = r.json?.optBoolean("saveFail", false) == true ||
-                        r.json?.optString("saveFail") == "1" ||
-                        r.json?.optString("saveFail") == "true"
+                    val saveFail = checkboxValueOrDefault(
+                        r.json?.opt("saveFail"), default = false
+                    )
                     val ok = !saveFail && r.ok && r.json != null &&
                         !ModemClient.hasErrorIndicators(r.json)
                     ok to if (ok) tr("تنظیم ضبط از راه دور ذخیره شد.")
@@ -3283,7 +3448,6 @@ internal fun DiagnosisCard(client: ModemClient) {
                 Text(tr("توقف پینگ"))
             }
         }
-        Spacer(Modifier.height(12.dp))
         Text(tr("ردیابی مسیر (Tracepath)"), fontSize = 15.sp)
         ExtraTextField(tr("نشانی مقصد ردیابی"), traceUrl) { traceUrl = it }
         ExtraTextField(tr("پورت (اختیاری)"), tracePort) { tracePort = it }
@@ -3295,7 +3459,6 @@ internal fun DiagnosisCard(client: ModemClient) {
                 Text(tr("توقف ردیابی"))
             }
         }
-        Spacer(Modifier.height(12.dp))
         Text(tr("ضبط ترافیک (tcpdump)"), fontSize = 15.sp)
         ExtraTextField(tr("نام رابط شبکه (اختیاری)"), tcpInterface) { tcpInterface = it }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -3306,7 +3469,6 @@ internal fun DiagnosisCard(client: ModemClient) {
                 Text(tr("توقف ضبط"))
             }
         }
-        Spacer(Modifier.height(12.dp))
         Text(tr("ضبط بسته از راه دور"), fontSize = 15.sp)
         if (!captureLoaded) {
             Text(tr("در حال خواندن از مودم…"), color = Muted)
@@ -3326,7 +3488,6 @@ internal fun DiagnosisCard(client: ModemClient) {
                 ) { Text(tr("خواندن دوباره")) }
             }
         }
-        Spacer(Modifier.height(8.dp))
         Text(
             tr("نتیجه‌ی پینگ، ردیابی و فایل ضبط در پنل وب مودم دیده و دانلود می‌شود؛ اینجا فقط شروع و توقف انجام می‌شود."),
             color = Muted, fontSize = 13.sp

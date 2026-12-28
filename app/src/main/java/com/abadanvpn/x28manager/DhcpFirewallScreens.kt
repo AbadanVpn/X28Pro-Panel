@@ -67,15 +67,8 @@ internal fun isLanNetworkOrBroadcast(
     return ipValue == network || ipValue == broadcast
 }
 
-private fun isBadMac(mac: String): Boolean {
-    val normalized = Validators.normalizeMac(mac)
-    if (normalized == "FF:FF:FF:FF:FF:FF" ||
-        normalized == "00:00:00:00:00:00"
-    ) return true
-    val firstOctet = normalized.substringBefore(":").toIntOrNull(16)
-        ?: return true
-    return firstOctet % 2 == 1 // multicast bit
-}
+private fun isBadMac(mac: String): Boolean =
+    !Validators.isValidUnicastMac(mac)
 
 /**
  * Raw value of [key] to resend unchanged, or null when the modem did
@@ -151,6 +144,98 @@ internal fun originalReservationBinding(
     return null
 }
 
+/**
+ * DHCPv6 pool bounds on this firmware are host suffixes, not full
+ * addresses (real capture 2026-12-28: ipv6_startIp "64",
+ * ipv6_endIp "ffaa" in cmd 3/289/290). A suffix is 1-4 hex digits;
+ * a full IPv6 literal is also accepted and preserved as sent.
+ * Returns the comparable numeric value, or null when neither.
+ */
+internal fun ipv6SuffixValue(value: String?): Long? {
+    val text = Validators.normalizeDigits(value.orEmpty()).trim()
+    if (text.isEmpty()) return null
+    if (text.matches(Regex("[0-9a-fA-F]{1,4}"))) {
+        return text.toLong(16)
+    }
+    if (!isValidIpv6(text)) return null
+    val bytes = ipv6ToBytes(text) ?: return null
+    if (bytes.all { it == 0.toByte() } ||
+        (bytes[0].toInt() and 0xFF) == 0xFF
+    ) return null
+    // Full literal: compare by its last 32 bits only when the peer
+    // is also full; mixed forms are ordered by the caller below.
+    return bytes.takeLast(4).fold(0L) { acc, b ->
+        (acc shl 8) or (b.toInt() and 0xFF).toLong()
+    }
+}
+
+internal fun isIpv6SuffixOrAddress(value: String?): Boolean =
+    ipv6SuffixValue(value) != null
+
+/**
+ * DHCP IPv6 fields: mode must be 0/1/2; stateful (1) needs a valid
+ * ordered start/end suffix range (see [ipv6SuffixValue]); DNS
+ * entries are optional but must be valid non-multicast full IPv6
+ * when present. Non-empty start/end are validated in every mode
+ * so a stale invalid range is never written back.
+ */
+internal fun dhcpIpv6Problem(
+    mode: String?,
+    start: String?,
+    end: String?,
+    mainDns: String?,
+    viceDns: String?
+): String? {
+    fun norm(value: String?): String =
+        Validators.normalizeDigits(value.orEmpty()).trim()
+    val m = norm(mode)
+    val startText = norm(start)
+    val endText = norm(end)
+    fun badAddress(text: String): Boolean {
+        if (!isValidIpv6(text)) return true
+        val bytes = ipv6ToBytes(text) ?: return true
+        return bytes.all { it == 0.toByte() } ||
+            (bytes[0].toInt() and 0xFF) == 0xFF
+    }
+    return when {
+        m !in listOf("0", "1", "2") ->
+            tr("حالت IPv6 از مودم خوانده نشد؛ اول «خواندن دوباره» را بزن.")
+        m == "1" && (startText.isEmpty() || endText.isEmpty()) ->
+            tr("در حالت Stateful شروع و پایان محدوده‌ی IPv6 لازم است.")
+        startText.isNotEmpty() && !isIpv6SuffixOrAddress(startText) ->
+            tr("شروع محدوده‌ی IPv6 درست نیست.")
+        endText.isNotEmpty() && !isIpv6SuffixOrAddress(endText) ->
+            tr("پایان محدوده‌ی IPv6 درست نیست.")
+        startText.isNotEmpty() && endText.isNotEmpty() &&
+            ipv6RangeReversed(startText, endText) ->
+            tr("شروع محدوده‌ی IPv6 نباید از پایانش بزرگ‌تر باشد.")
+        norm(mainDns).isNotEmpty() && badAddress(norm(mainDns)) ->
+            tr("DNS اصلی IPv6 درست نیست.")
+        norm(viceDns).isNotEmpty() && badAddress(norm(viceDns)) ->
+            tr("DNS دوم IPv6 درست نیست.")
+        else -> null
+    }
+}
+
+/** True when the pool start is after its end (suffix or full form). */
+internal fun ipv6RangeReversed(a: String, b: String): Boolean {
+    val aFull = a.contains(":")
+    val bFull = b.contains(":")
+    if (aFull && bFull) {
+        val left = ipv6ToBytes(a) ?: return false
+        val right = ipv6ToBytes(b) ?: return false
+        for (i in left.indices) {
+            val diff = (left[i].toInt() and 0xFF) -
+                (right[i].toInt() and 0xFF)
+            if (diff != 0) return diff > 0
+        }
+        return false
+    }
+    val left = ipv6SuffixValue(a) ?: return false
+    val right = ipv6SuffixValue(b) ?: return false
+    return left > right
+}
+
 @Composable
 internal fun DhcpCard(client: ModemClient) {
     val scope = rememberCoroutineScope()
@@ -162,11 +247,18 @@ internal fun DhcpCard(client: ModemClient) {
     var mainDns by remember { mutableStateOf("") }
     var viceDns by remember { mutableStateOf("") }
     var expireHours by remember { mutableStateOf("") }
+    var ipv6Mode by remember { mutableStateOf("") }
+    var ipv6Start by remember { mutableStateOf("") }
+    var ipv6End by remember { mutableStateOf("") }
+    var ipv6MainDns by remember { mutableStateOf("") }
+    var ipv6ViceDns by remember { mutableStateOf("") }
     var status by remember { mutableStateOf<String?>(null) }
     var statusError by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var confirmSave by remember { mutableStateOf(false) }
     var loadFailed by remember { mutableStateOf(false) }
+    // Stale form after a failed reload-after-save: visible, not saveable.
+    var stale by remember { mutableStateOf(false) }
 
     suspend fun load(keepFormOnFailure: Boolean = false): Boolean {
         val result = withContext(Dispatchers.IO) { client.getCmd(3, tr("تنظیمات DHCP")) }
@@ -181,6 +273,15 @@ internal fun DhcpCard(client: ModemClient) {
                 "ipBegin", "ipEnd", "main_dns", "vice_dns", "expireTime",
                 "lanIp", "netMask"
             ).all { json.has(it) } &&
+            listOf(
+                "dhcpServer", "ipBegin", "ipEnd", "main_dns", "vice_dns",
+                "expireTime", "lanIp", "netMask", "ipv6_mode",
+                "ipv6_startIp", "ipv6_endIp", "ipv6_main_dns",
+                "ipv6_vice_dns"
+            ).all { key ->
+                !ModemClient.present(json, key) ||
+                    isScalarFieldValue(json.opt(key))
+            } &&
             Validators.isValidIpv4(json.optString("lanIp")) &&
             // A 0.0.0.0 or non-contiguous mask would make every
             // subnet check below meaningless; never save with it.
@@ -193,13 +294,20 @@ internal fun DhcpCard(client: ModemClient) {
             mainDns = json.optString("main_dns")
             viceDns = json.optString("vice_dns")
             expireHours = json.optString("expireTime").removeSuffix("h")
+            ipv6Mode = json.optString("ipv6_mode")
+            ipv6Start = json.optString("ipv6_startIp")
+            ipv6End = json.optString("ipv6_endIp")
+            ipv6MainDns = json.optString("ipv6_main_dns")
+            ipv6ViceDns = json.optString("ipv6_vice_dns")
             loaded = true
             loadFailed = false
+            stale = false
             status = null
             statusError = false
             return true
         } else if (keepFormOnFailure && loaded) {
-            status = tr("ذخیره انجام شد ولی خواندن دوباره ناموفق بود؛ فرم با مقادیر فعلی نگه داشته شد.")
+            stale = true
+            status = tr("ذخیره انجام شد ولی خواندن دوباره ناموفق بود؛ فرم فعلی ممکن است قدیمی باشد و ذخیره تا خواندن موفق غیرفعال است.")
             statusError = true
             return false
         } else {
@@ -235,35 +343,69 @@ internal fun DhcpCard(client: ModemClient) {
             )
         }
         if (dhcpServer) {
-            Spacer(Modifier.height(8.dp))
             OutlinedTextField(
                 value = ipBegin, onValueChange = { ipBegin = it.trim() },
                 label = { Text(tr("شروع بازه IP")) },
                 singleLine = true, enabled = !busy,
                 modifier = Modifier.fillMaxWidth()
             )
-            Spacer(Modifier.height(8.dp))
             OutlinedTextField(
                 value = ipEnd, onValueChange = { ipEnd = it.trim() },
                 label = { Text(tr("پایان بازه IP")) },
                 singleLine = true, enabled = !busy,
                 modifier = Modifier.fillMaxWidth()
             )
-            Spacer(Modifier.height(8.dp))
             OutlinedTextField(
                 value = mainDns, onValueChange = { mainDns = it.trim() },
                 label = { Text(tr("DNS اصلی")) },
                 singleLine = true, enabled = !busy,
                 modifier = Modifier.fillMaxWidth()
             )
-            Spacer(Modifier.height(8.dp))
             OutlinedTextField(
                 value = viceDns, onValueChange = { viceDns = it.trim() },
                 label = { Text(tr("DNS دوم")) },
                 singleLine = true, enabled = !busy,
                 modifier = Modifier.fillMaxWidth()
             )
-            Spacer(Modifier.height(8.dp))
+            if (raw?.has("ipv6_mode") == true) {
+                AppDropdown(
+                    label = "حالت DHCPv6",
+                    value = ipv6Mode,
+                    options = listOf(
+                        "0" to "بدون حالت (Stateless)",
+                        "1" to "با حالت (Stateful)",
+                        "2" to "SLAAC"
+                    ),
+                    enabled = !busy,
+                    onChange = { ipv6Mode = it }
+                )
+                if (ipv6Mode == "1") {
+                    OutlinedTextField(
+                        value = ipv6Start, onValueChange = { ipv6Start = it.trim() },
+                        label = { Text(tr("شروع IPv6")) },
+                        singleLine = true, enabled = !busy,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = ipv6End, onValueChange = { ipv6End = it.trim() },
+                        label = { Text(tr("پایان IPv6")) },
+                        singleLine = true, enabled = !busy,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                OutlinedTextField(
+                    value = ipv6MainDns, onValueChange = { ipv6MainDns = it.trim() },
+                    label = { Text(tr("DNS اصلی IPv6")) },
+                    singleLine = true, enabled = !busy,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = ipv6ViceDns, onValueChange = { ipv6ViceDns = it.trim() },
+                    label = { Text(tr("DNS دوم IPv6")) },
+                    singleLine = true, enabled = !busy,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
             OutlinedTextField(
                 value = expireHours,
                 onValueChange = { expireHours = it.filter { c -> c.isDigit() } },
@@ -272,7 +414,6 @@ internal fun DhcpCard(client: ModemClient) {
                 modifier = Modifier.fillMaxWidth()
             )
         }
-        Spacer(Modifier.height(10.dp))
         Button(
             onClick = {
                 val error = when {
@@ -331,6 +472,11 @@ internal fun DhcpCard(client: ModemClient) {
                             )
                         ) ->
                         tr("بازه DHCP نباید شامل آدرس خود مودم یا آدرس شبکه/پخش باشد")
+                    dhcpServer && raw?.let { ModemClient.present(it, "ipv6_mode") } == true ->
+                        dhcpIpv6Problem(
+                            ipv6Mode, ipv6Start, ipv6End,
+                            ipv6MainDns, ipv6ViceDns
+                        )
                     else -> null
                 }
                 if (error != null) {
@@ -340,9 +486,16 @@ internal fun DhcpCard(client: ModemClient) {
                     confirmSave = true
                 }
             },
-            enabled = !busy,
+            enabled = !busy && !stale,
             modifier = Modifier.fillMaxWidth()
         ) { Text(tr("ذخیره‌ی تنظیمات DHCP")) }
+        if (stale) {
+            OutlinedButton(
+                onClick = { scope.launch { load() } },
+                enabled = !busy,
+                modifier = Modifier.fillMaxWidth()
+            ) { Text(tr("خواندن دوباره")) }
+        }
         Text(
             tr("آدرس خود مودم را در این نسخه عوض نمی‌کنیم تا دسترسی به پنل قطع نشود. ") +
                 tr("خاموش‌کردن DHCP یعنی دستگاه‌های خانه دیگر IP خودکار نمی‌گیرند."),
@@ -400,17 +553,51 @@ internal fun DhcpCard(client: ModemClient) {
                                 Validators.normalizeDigits(expireHours).trim() +
                                     "h"
                             )
-                        // Resent unchanged only when the modem sent
-                        // them; absent ipv6_* fields stay absent.
-                        listOf(
-                            "ipv6_mode", "ipv6_startIp", "ipv6_endIp",
-                            "ipv6_main_dns", "ipv6_vice_dns"
-                        ).forEach { key ->
-                            if (current.has(key)) {
-                                extra.put(key, current.optString(key))
-                            }
+                        // Only ipv6_* fields the modem actually sent
+                        // are written back; absent ones are preserved
+                        // by omission, never blanked.
+                        if (ModemClient.present(current, "ipv6_mode")) {
+                            extra.put("ipv6_mode", ipv6Mode)
+                        }
+                        if (ModemClient.present(current, "ipv6_startIp")) {
+                            extra.put(
+                                "ipv6_startIp",
+                                Validators.normalizeDigits(ipv6Start).trim()
+                            )
+                        }
+                        if (ModemClient.present(current, "ipv6_endIp")) {
+                            extra.put(
+                                "ipv6_endIp",
+                                Validators.normalizeDigits(ipv6End).trim()
+                            )
+                        }
+                        if (ModemClient.present(current, "ipv6_main_dns")) {
+                            extra.put(
+                                "ipv6_main_dns",
+                                Validators.normalizeDigits(ipv6MainDns).trim()
+                            )
+                        }
+                        if (ModemClient.present(current, "ipv6_vice_dns")) {
+                            extra.put(
+                                "ipv6_vice_dns",
+                                Validators.normalizeDigits(ipv6ViceDns).trim()
+                            )
                         }
                     }
+                    // Bridge mode (cmd80 network_mode=="7"): panel
+                    // requires isRebootFlag + reboot; block here
+                    // instead of saving half-way.
+                    val init = withContext(Dispatchers.IO) {
+                        client.getCmd(80, tr("تنظیمات DHCP"))
+                    }
+                    if (init.json?.optString("network_mode") == "7") {
+                        busy = false
+                        status = tr("مودم در حالت Bridge است؛ ذخیره‌ی DHCP در این حالت نیاز به ریبوت دارد و از پنل وب انجام می‌شود. چیزی ذخیره نشد.")
+                        statusError = true
+                        return@launch
+                    }
+                    // Relay/domain/MTU/bindPort1..15 etc. round-trip.
+                    mergePreserved(extra, current)
                     val result = withContext(Dispatchers.IO) {
                         client.postCmd(3, tr("تنظیمات DHCP"), extra)
                     }
@@ -611,7 +798,6 @@ internal fun ReservationCard(client: ModemClient) {
                 }
             }
         }
-        Spacer(Modifier.height(8.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(
                 onClick = { addingNew = true },
@@ -833,20 +1019,18 @@ private fun ReservationEditDialog(
         onDismissRequest = onDismiss,
         title = { Text(tr("رزرو IP")) },
         text = {
-            Column {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 OutlinedTextField(
                     value = ip, onValueChange = { ip = it.trim() },
                     label = { Text(tr("IP ثابت، مثل 192.168.70.50")) },
                     singleLine = true
                 )
-                Spacer(Modifier.height(8.dp))
                 OutlinedTextField(
                     value = mac, onValueChange = { mac = it.trim().uppercase() },
                     label = { Text(tr("مک‌آدرس، مثل AA:BB:CC:DD:EE:FF")) },
                     singleLine = true
                 )
                 error?.let {
-                    Spacer(Modifier.height(8.dp))
                     Text(trStatus(it), color = Color(0xFFFCA5A5), fontSize = 13.sp)
                 }
             }
@@ -945,19 +1129,13 @@ internal fun FirewallSwitchCard(client: ModemClient) {
                 enabled = !busy
             )
         }
-        Spacer(Modifier.height(8.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            listOf("low" to tr("کم"), "medium" to tr("متوسط"), "high" to tr("زیاد"))
-                .forEach { (value, label) ->
-                    FilterChip(
-                        selected = level == value,
-                        onClick = { level = value },
-                        enabled = !busy,
-                        label = { Text(tr("سطح %s").format(tr(label))) }
-                    )
-                }
-        }
-        Spacer(Modifier.height(10.dp))
+        AppDropdown(
+            label = "سطح فایروال",
+            value = level,
+            options = listOf("low" to "کم", "medium" to "متوسط", "high" to "زیاد"),
+            enabled = !busy,
+            onChange = { level = it }
+        )
         Button(
             onClick = { confirmSave = true },
             enabled = !busy,

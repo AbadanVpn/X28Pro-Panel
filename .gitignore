@@ -1,7 +1,15 @@
 *.keystore
+*.jks
+*.p12
+*.pfx
 keystore.properties
 signing/
+**/signing/
 local.properties
 .gradle/
+.kotlin/
 build/
 app/build/
+captures/
+*.apk
+*.aab

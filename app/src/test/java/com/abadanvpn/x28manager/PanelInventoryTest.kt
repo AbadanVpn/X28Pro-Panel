@@ -1,6 +1,7 @@
 package com.abadanvpn.x28manager
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Test
 
 class PanelInventoryTest {
@@ -22,5 +23,29 @@ class PanelInventoryTest {
         // VLAN high part (above low 4 hex digits) is preserved.
         assertEquals("20003", multiDhcpLanMark("20001", 1))
         assertEquals(2, multiDhcpCount(multiDhcpLanMark("20001", 2)))
+    }
+
+    @Test fun phyCellParsing() {
+        assertEquals(listOf(1450 to 63), parsePhyCell4g("1450:63"))
+        assertEquals(listOf(1450 to null), parsePhyCell4g("1450"))
+        assertNull(parsePhyCell4g("1450:999"))
+        assertNull(parsePhyCell4g("1450:63,1450:63"))
+        assertEquals(
+            listOf(Triple(78, 627264, 100)),
+            parsePhyCell5g("78:627264:100")
+        )
+        assertNull(parsePhyCell5g("78:627264:2000"))
+        assertNull(parsePhyCell5g("999:627264:100"))
+    }
+
+    @Test fun bridgeBindingRoundTrip() {
+        assertEquals("Bridge0", bridgeBindingOption("1"))
+        assertEquals("Bridge1", bridgeBindingOption("2"))
+        assertEquals("Bridge2", bridgeBindingOption("4"))
+        assertEquals("none", bridgeBindingOption("0"))
+        assertEquals("none", bridgeBindingOption(""))
+        assertEquals("1", bridgeBindingValue("Bridge0"))
+        assertEquals("4", bridgeBindingValue("Bridge2"))
+        assertEquals("0", bridgeBindingValue("none"))
     }
 }

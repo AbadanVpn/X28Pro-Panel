@@ -39,6 +39,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 
 internal enum class FType { SWITCH, TEXT, NUMBER, PASSWORD, CHOICE, READONLY }
@@ -55,8 +56,15 @@ internal data class FField(
      * panel fields that use v-model.number. Default keeps strings, which
      * is what most panel pages send.
      */
-    val numeric: Boolean = false
+    val numeric: Boolean = false,
+    /** Optional %s argument for a templated label (e.g. panel cap). */
+    val labelArg: String? = null
 )
+
+/** Label translated first, then its %s argument substituted. */
+internal fun fieldLabel(field: FField): String =
+    if (field.labelArg == null) tr(field.label)
+    else tr(field.label).format(field.labelArg)
 
 internal data class FormSpec(
     val title: String,
@@ -80,7 +88,10 @@ internal data class FormSpec(
      */
     val validator: ((Map<String, String>) -> String?)? = null,
     /** Save may disconnect internet/Wi-Fi: warn in the confirm dialog. */
-    val disconnectRisk: Boolean = false
+    val disconnectRisk: Boolean = false,
+    /** Last payload adjustment with the loaded response (e.g. SMS
+     * dmCsca only sent when smscSw=="1", exactly like the panel). */
+    val payloadTransform: ((JSONObject, JSONObject?) -> JSONObject)? = null
 )
 
 /**
@@ -88,6 +99,25 @@ internal data class FormSpec(
  * fields; an ok-but-empty/error-shaped payload must not enable saving
  * defaults over the modem's real configuration.
  */
+/**
+ * Panel off-state: sections with an omit-when-off switch (VPN tunnels,
+ * TR069, portal, ...) answer with the switch absent/"0" and dependent
+ * fields omitted entirely when never configured (real modem
+ * 2026-12-27: IPSec/VXLAN). That is a normal empty form with panel
+ * defaults, not a failed read. A present-but-unknown switch value is
+ * still malformed, and while ON every field must be present.
+ */
+internal fun formOffState(spec: FormSpec, json: JSONObject?): Boolean {
+    val key = spec.omitWhenSwitchOff ?: return false
+    if (json == null) return false
+    if (!ModemClient.present(json, key)) return true
+    // Real modem 2026-12-28 (cmd 332 VXLAN): a never-configured
+    // tunnel answers vxlanSwitch:"" — empty is its off state.
+    val raw = json.opt(key)
+    if (raw is String && raw.isBlank()) return true
+    return knownSwitchOn(raw) == false
+}
+
 internal fun formPayloadOk(spec: FormSpec, json: JSONObject?): Boolean =
     json != null && !ModemClient.hasErrorIndicators(json) &&
         // Every writable field must be present: a partial payload would
@@ -102,12 +132,132 @@ internal fun formPayloadOk(spec: FormSpec, json: JSONObject?): Boolean =
             when {
                 field.type == FType.READONLY ->
                     !present || isScalarFieldValue(json.opt(field.key))
+                // Off-state forms may omit dependents (see above);
+                // present values must still be scalar.
+                formOffState(spec, json) ->
+                    !present || isScalarFieldValue(json.opt(field.key))
                 else -> present && isScalarFieldValue(json.opt(field.key))
             }
-        }
+        } && formSwitchFieldsOk(spec, json)
 
-private fun isScalarFieldValue(value: Any?): Boolean =
+internal fun isScalarFieldValue(value: Any?): Boolean =
     value is String || value is Number || value is Boolean
+
+/**
+ * Scalar fields the modem sent that this form does not model (e.g.
+ * wifiPMF/apIsolateSw on Wi-Fi Advance, mppe/default_route on VPN,
+ * real capture 2026-12-28). They must round-trip on save: dropping
+ * them can reset settings the panel page preserves. Protocol/status
+ * keys and non-scalar payloads are never echoed back.
+ */
+internal fun preservedUnknownFields(
+    spec: FormSpec,
+    json: JSONObject?
+): Map<String, Any> =
+    preservedUnknownFields(spec.fields.map { it.key }.toSet(), json)
+
+internal fun preservedUnknownFields(
+    known: Set<String>,
+    json: JSONObject?
+): Map<String, Any> {
+    if (json == null) return emptyMap()
+    val excluded = setOf(
+        "success", "cmd", "message", "token", "sessionId", "language",
+        "method", "methods", "datas", "data", "flag", "errorCode",
+        "sendInfo", "isSuccess", "saveFail", "login_fail", "login_fail2",
+        // Read-only status/capability/counter fields: echoing them
+        // back could reset counters or be rejected (capture audit).
+        "FREQ", "PCI", "FREQ_5G", "PCI_5G", "current_band_5g",
+        "vpn_local_ip", "vpn_peer_ip", "usedFlow", "statisticsReset",
+        "connectNum", "eliminateNum", "multiPassNum", "multiWanNum"
+    )
+    fun excludedKey(key: String): Boolean {
+        val k = key.lowercase()
+        return key in excluded || k.contains("status") ||
+            k.startsWith("all_band_") || k.startsWith("current_") ||
+            (k.contains("flow") && k != "flow_limit_unit") ||
+            k.endsWith("_speed") || k.contains("statistics")
+    }
+    val out = linkedMapOf<String, Any>()
+    val keys = json.keys()
+    while (keys.hasNext()) {
+        val key = keys.next()
+        if (key in known || excludedKey(key)) continue
+        val value = json.opt(key)
+        if (isScalarFieldValue(value)) out[key] = value
+    }
+    return out
+}
+
+/**
+ * A switch value the panel actually uses: "0"/"1", "true"/"false",
+ * a JSON boolean, or the numbers 0/1. Anything else ("2", "", "yes",
+ * an object) is unknown state — a save must be blocked, never
+ * silently treated as off.
+ */
+internal fun isKnownSwitchValue(value: Any?): Boolean = when (value) {
+    is Boolean -> true
+    is Number -> value.toDouble() == 0.0 || value.toDouble() == 1.0
+    is String -> value.trim().lowercase() in setOf("0", "1", "true", "false")
+    else -> false
+}
+
+/** On/off of a known switch value; null when unknown/absent. */
+internal fun knownSwitchOn(value: Any?): Boolean? = when {
+    !isKnownSwitchValue(value) -> null
+    value is Boolean -> value
+    value is Number -> value.toDouble() == 1.0
+    else -> (value as String).trim().lowercase() in setOf("1", "true")
+}
+
+/**
+ * Rule checkbox (`enableRule`/`valid`) as a Boolean. The modem sends
+ * bool, "true"/"false" and 0/1 (number or string) forms depending on
+ * firmware; JSONObject.optBoolean only honours bool/"true", so a rule
+ * stored as 1/"1" would display disabled and save back disabled.
+ * Absent/unknown keeps [default] (panel creates rules enabled).
+ */
+internal fun checkboxValueOrDefault(value: Any?, default: Boolean = true): Boolean =
+    knownSwitchOn(value) ?: default
+
+/**
+ * Rule list checkbox gate: a present-but-unknown enableRule/valid
+ * value blocks saving instead of being read as on or off.
+ */
+internal fun rulesCheckboxOk(datas: JSONArray?, checkboxKey: String): Boolean =
+    datas != null && (0 until datas.length()).all { i ->
+        val rule = datas.optJSONObject(i)
+        rule != null &&
+            (!ModemClient.present(rule, checkboxKey) ||
+                isKnownSwitchValue(rule.opt(checkboxKey)))
+    }
+
+/** Every field the modem actually sent must be scalar (see above). */
+internal fun formScalarFieldsOk(spec: FormSpec, json: JSONObject?): Boolean =
+    json != null && spec.fields.all { field ->
+        !ModemClient.present(json, field.key) ||
+            isScalarFieldValue(json.opt(field.key))
+    }
+
+/**
+ * Every switch (or binary 0/1 choice) the modem actually sent must
+ * carry a known value; an unknown value blocks saving instead of
+ * being normalized to off.
+ */
+internal fun formSwitchFieldsOk(spec: FormSpec, json: JSONObject?): Boolean =
+    json != null && spec.fields.all { field ->
+        val isSwitch = field.type == FType.SWITCH ||
+            (field.type == FType.CHOICE &&
+                field.options.map { it.first }.toSet() == setOf("0", "1"))
+        !isSwitch || !ModemClient.present(json, field.key) ||
+            isKnownSwitchValue(json.opt(field.key)) ||
+            // Empty-string switch = off/unconfigured on this firmware
+            // (cmd 332 vxlanSwitch:"", cmd 281 ikeDpdSwitch:"" while
+            // IPSec off, real capture 2026-12-28). Only inside an
+            // omit-when-off form; elsewhere "" stays unknown.
+            (spec.omitWhenSwitchOff != null &&
+                (json.opt(field.key) as? String)?.isBlank() == true)
+    }
 
 @Composable
 internal fun GenericFormCard(client: ModemClient, spec: FormSpec) {
@@ -129,6 +279,10 @@ internal fun GenericFormCard(client: ModemClient, spec: FormSpec) {
     var visiblePasswords by remember(formKey) {
         mutableStateOf<Set<String>>(emptySet())
     }
+    var unknownFields by remember(formKey) {
+        mutableStateOf<Map<String, Any>>(emptyMap())
+    }
+    var loadedJson by remember(formKey) { mutableStateOf<JSONObject?>(null) }
 
     suspend fun load(keepStatus: Boolean = false) {
         busy = true
@@ -142,8 +296,19 @@ internal fun GenericFormCard(client: ModemClient, spec: FormSpec) {
                     var v = json?.optString(field.key).orEmpty()
                     if (v == "null") v = ""
                     if (v.isEmpty()) v = field.defaultValue
+                    if (field.type == FType.SWITCH) {
+                        // Known values only (gate above): normalize
+                        // "true"/"false" to the panel's "1"/"0".
+                        v = if (knownSwitchOn(json?.opt(field.key)) == true) {
+                            "1"
+                        } else {
+                            "0"
+                        }
+                    }
                     values[field.key] = v
                 }
+                unknownFields = preservedUnknownFields(spec, json)
+                loadedJson = json
                 loadedOk = true
                 if (!keepStatus) {
                     status = null
@@ -181,7 +346,7 @@ internal fun GenericFormCard(client: ModemClient, spec: FormSpec) {
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text(tr(field.label), modifier = Modifier.weight(1f))
+                        Text(fieldLabel(field), modifier = Modifier.weight(1f))
                         Switch(
                             checked = on,
                             enabled = fieldsEnabled,
@@ -192,32 +357,18 @@ internal fun GenericFormCard(client: ModemClient, spec: FormSpec) {
                         )
                     }
                 }
-                FType.CHOICE -> {
-                    Text(tr(field.label), color = Muted, fontSize = 13.sp)
-                    Row(
-                        modifier = Modifier.horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        field.options.forEach { (optValue, optLabel) ->
-                            FilterChip(
-                                selected = value == optValue,
-                                enabled = fieldsEnabled,
-                                onClick = { values[field.key] = optValue },
-                                label = { Text(tr(optLabel)) },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = Color(0xFF2563EB),
-                                    selectedLabelColor = Color.White,
-                                    containerColor = Color(0x99131E3A)
-                                )
-                            )
-                        }
-                    }
-                }
-                FType.READONLY -> KeyValueRow(tr(field.label), value.ifEmpty { "-" })
+                FType.CHOICE -> AppDropdown(
+                        label = fieldLabel(field),
+                        value = value,
+                        options = field.options,
+                        enabled = fieldsEnabled,
+                        onChange = { values[field.key] = it }
+                    )
+                FType.READONLY -> KeyValueRow(fieldLabel(field), value.ifEmpty { "-" })
                 else -> OutlinedTextField(
                     value = value,
                     onValueChange = { values[field.key] = it },
-                    label = { Text(tr(field.label)) },
+                    label = { Text(fieldLabel(field)) },
                     singleLine = true,
                     enabled = fieldsEnabled,
                     keyboardOptions = KeyboardOptions(
@@ -252,11 +403,9 @@ internal fun GenericFormCard(client: ModemClient, spec: FormSpec) {
                     modifier = Modifier.fillMaxWidth()
                 )
             }
-            Spacer(Modifier.height(6.dp))
         }
         if (spec.note != null) {
             Text(tr(spec.note), color = Muted, fontSize = 13.sp)
-            Spacer(Modifier.height(6.dp))
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
@@ -315,6 +464,11 @@ internal fun GenericFormCard(client: ModemClient, spec: FormSpec) {
                                 (switchField?.invert ?: false)
                             !on
                         }
+                        if (!omitOthers) {
+                            unknownFields.forEach { (k, v) ->
+                                if (!payload.has(k)) payload.put(k, v)
+                            }
+                        }
                         spec.fields.forEach { field ->
                             if (field.type == FType.READONLY) return@forEach
                             if (omitOthers && field.key != omitKey) return@forEach
@@ -345,8 +499,10 @@ internal fun GenericFormCard(client: ModemClient, spec: FormSpec) {
                                 payload.put(field.key, effectiveText)
                             }
                         }
+                        val finalPayload = spec.payloadTransform
+                            ?.invoke(payload, loadedJson) ?: payload
                         val result = withContext(Dispatchers.IO) {
-                            client.postCmd(spec.cmd, spec.title, payload)
+                            client.postCmd(spec.cmd, spec.title, finalPayload)
                         }
                         status = when {
                             result.ok -> result.notice ?: tr("ذخیره شد.")
@@ -376,7 +532,7 @@ internal fun InfoCard(
     getExtra: JSONObject? = null,
     note: String? = null
 ) {
-    val infoKey = listOf(cmd, title, getExtra?.toString())
+    val infoKey = listOf(cmd, getExtra?.toString())
     var result by remember(infoKey) { mutableStateOf<CmdResult?>(null) }
     var reloadTick by remember(infoKey) { mutableStateOf(0) }
     LaunchedEffect(infoKey, reloadTick) {
@@ -415,7 +571,6 @@ internal fun InfoCard(
         }
         if (note != null) Text(tr(note), color = Muted, fontSize = 13.sp)
         if (result?.ok == false) {
-            Spacer(Modifier.height(6.dp))
             OutlinedButton(onClick = {
                 result = null
                 reloadTick++
@@ -433,14 +588,13 @@ internal fun ActionCard(
     action: suspend () -> Pair<Boolean, String>
 ) {
     val scope = rememberCoroutineScope()
-    var status by remember(title) { mutableStateOf<String?>(null) }
-    var statusError by remember(title) { mutableStateOf(false) }
-    var busy by remember(title) { mutableStateOf(false) }
-    var confirm by remember(title) { mutableStateOf(false) }
+    var status by remember() { mutableStateOf<String?>(null) }
+    var statusError by remember() { mutableStateOf(false) }
+    var busy by remember() { mutableStateOf(false) }
+    var confirm by remember() { mutableStateOf(false) }
     SectionCard(title) {
         StatusLine(status, statusError)
         if (note != null) Text(tr(note), color = Muted, fontSize = 13.sp)
-        Spacer(Modifier.height(6.dp))
         Button(onClick = { confirm = true }, enabled = !busy) { Text(tr(buttonLabel)) }
     }
     if (confirm) {
@@ -470,4 +624,43 @@ internal fun ActionCard(
             }
         )
     }
+}
+
+/** ssidList shapes seen: object of base64 values, array of base64
+ * strings, array/object of objects with ssid-like keys. Returns
+ * decoded SSID strings for duplicate checks. */
+internal fun parseSsidList(raw: Any?): List<String> {
+    fun one(v: Any?): String? = when (v) {
+        is String -> b64Decode(v)
+        is JSONObject -> listOf("ssid", "name", "SSID")
+            .firstNotNullOfOrNull { k ->
+                v.optString(k).takeIf { it.isNotEmpty() }
+            }?.let { b64Decode(it) }
+        else -> null
+    }
+    return when (raw) {
+        is JSONArray -> (0 until raw.length()).mapNotNull { one(raw.opt(it)) }
+        is JSONObject -> raw.keys().asSequence()
+            .mapNotNull { one(raw.opt(it)) }.toList()
+        else -> emptyList()
+    }
+}
+
+/** acceptAll strict parse: null = unknown value, caller must block. */
+internal fun parseAcceptAll(v: Any?): Boolean? = when (v) {
+    is Boolean -> v
+    is Number -> when (v.toInt()) { 1 -> true; 0 -> false; else -> null }
+    is String -> when (v.trim().lowercase()) {
+        "true", "1" -> true; "false", "0" -> false; else -> null
+    }
+    else -> null
+}
+
+/** Merge captured scalar fields not already in [payload] (manual
+ * cards): values the form does not model round-trip unchanged. */
+internal fun mergePreserved(payload: JSONObject, json: JSONObject?): JSONObject {
+    val known = payload.keys().asSequence().toSet()
+    val preserved = preservedUnknownFields(known, json)
+    preserved.forEach { (k, v) -> payload.put(k, v) }
+    return payload
 }

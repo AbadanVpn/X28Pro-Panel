@@ -7,8 +7,10 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -387,11 +389,36 @@ private fun AppContent(store: SecureStore) {
     var ip by remember { mutableStateOf(store.ip) }
     var username by remember { mutableStateOf(store.username) }
     var password by remember { mutableStateOf("") }
+    // The pair the prefilled saved password belongs to; editing ip
+    // or username away from it clears the prefill so the saved
+    // password can never be sent to another panel/account.
+    var savedPasswordFor by remember {
+        mutableStateOf<Pair<String, String>?>(null)
+    }
+    var savedPasswordValue by remember { mutableStateOf("") }
     // Keystore decryption must not run on the main thread.
     LaunchedEffect(Unit) {
         if (store.rememberPassword) {
-            val saved = withContext(Dispatchers.IO) { store.loadPassword() }
-            if (password.isEmpty()) password = saved
+            val boundIp = store.ip
+            val boundUsername = store.username
+            val saved = withContext(Dispatchers.IO) {
+                store.loadPassword(boundIp, boundUsername)
+            }
+            if (saved.isNotEmpty() && password.isEmpty() &&
+                ip == boundIp && username == boundUsername
+            ) {
+                password = saved
+                savedPasswordValue = saved
+                savedPasswordFor = boundIp to boundUsername
+            }
+        }
+    }
+    fun clearPrefillIfPairChanged(newIp: String, newUsername: String) {
+        val bound = savedPasswordFor ?: return
+        if ((newIp != bound.first || newUsername != bound.second) &&
+            password == savedPasswordValue
+        ) {
+            password = ""
         }
     }
     var rememberPassword by remember { mutableStateOf(store.rememberPassword) }
@@ -561,7 +588,11 @@ private fun AppContent(store: SecureStore) {
             Spacer(Modifier.height(28.dp))
 
             OutlinedTextField(
-                value = ip, onValueChange = { ip = it.trim() },
+                value = ip,
+                onValueChange = {
+                    ip = it.trim()
+                    clearPrefillIfPairChanged(ip, username)
+                },
                 label = { Text(tr("آدرس پنل مودم")) },
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
@@ -569,7 +600,11 @@ private fun AppContent(store: SecureStore) {
             )
             Spacer(Modifier.height(12.dp))
             OutlinedTextField(
-                value = username, onValueChange = { username = it.trim() },
+                value = username,
+                onValueChange = {
+                    username = it.trim()
+                    clearPrefillIfPairChanged(ip, username)
+                },
                 label = { Text(tr("نام کاربری")) },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth()
@@ -598,7 +633,6 @@ private fun AppContent(store: SecureStore) {
             }
 
             error?.let {
-                Spacer(Modifier.height(8.dp))
                 // Stored login error re-localizes on a FA/EN switch.
                 Text(trStatus(it), color = Color(0xFFFCA5A5), fontSize = 14.sp)
             }
@@ -655,7 +689,9 @@ private fun AppContent(store: SecureStore) {
                                 store.ip = panelIp
                                 store.username = username
                                 if (rememberPassword) {
-                                    val saved = store.savePassword(password)
+                                    val saved = store.savePassword(
+                                        password, panelIp, username
+                                    )
                                     store.rememberPassword = saved
                                     saved
                                 } else {
@@ -714,9 +750,8 @@ private fun AppContent(store: SecureStore) {
                     tr("رمز فقط به خود مودم فرستاده می‌شود و از گوشی خارج نمی‌شود."),
                 color = Muted, fontSize = 13.sp
             )
-            Spacer(Modifier.height(8.dp))
             Text(
-                tr("نسخه %s — پوشش کامل پنل").format(
+                tr("نسخه %s — بیشتر بخش‌های پنل؛ آپلود فریمور، Restore و دانلود فایل لاگ/تشخیص فقط در پنل وب").format(
                     if (Lang.en) BuildConfig.VERSION_NAME
                     else faDigits(BuildConfig.VERSION_NAME)
                 ),
@@ -756,6 +791,8 @@ private fun AppContent(store: SecureStore) {
     }
 
     val activeClient = client!!
+    // Back closes the drawer first instead of leaving the app.
+    BackHandler(enabled = drawerOpen) { drawerOpen = false }
     val groups = listOf(
         tr("داشبورد") to listOf(tr("داشبورد")),
         tr("وضعیت سیستم") to listOf(tr("اطلاعات WAN"), tr("اطلاعات DHCP"), tr("اطلاعات وای‌فای ۲٫۴"), tr("اطلاعات وای‌فای ۵"), tr("اطلاعات دستگاه"), tr("اطلاعات تشخیص")),
@@ -867,7 +904,6 @@ private fun AppContent(store: SecureStore) {
                 Text(tr("به‌روزرسانی خودکار"), color = Muted, fontSize = 10.sp)
             }
         }
-        Spacer(Modifier.height(8.dp))
 
         if (loading && results.isEmpty()) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -876,17 +912,24 @@ private fun AppContent(store: SecureStore) {
             return@Column
         }
 
+        // Keyed by tab/subtab so the scroll position resets to the
+        // top on every section change instead of carrying over.
+        val contentScrollState = remember(tab, subTab) { ScrollState(0) }
         Column(
             modifier = Modifier
                 .weight(1f)
-                .verticalScroll(rememberScrollState())
+                .verticalScroll(contentScrollState)
                 .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             when (tab to subTab) {
                 0 to 0 -> { DashboardTab(results); StatusExtrasCard(activeClient, results) }
                 1 to 0 -> { InfoTab(results, listOf(133, 205)); NeighborCard(activeClient) }
-                1 to 1 -> DevicesTab(results, 223)
+                1 to 1 -> {
+                    DevicesTab(results, 223)
+                    InfoCard(activeClient, 208, tr("اطلاعات LAN"))
+                    InfoCard(activeClient, 291, tr("اطلاعات WAN چندگانه"))
+                }
                 1 to 2 -> DevicesTab(results, 224)
                 1 to 3 -> DevicesTab(results, 225)
                 1 to 4 -> InfoTab(results, listOf(207, 43))
@@ -929,7 +972,7 @@ private fun AppContent(store: SecureStore) {
                 4 to 10 -> SnmpCard(activeClient)
                 4 to 11 -> ExchangeCard(activeClient)
                 4 to 12 -> IpPassthroughCard(activeClient)
-                4 to 13 -> { DdnsCard(activeClient); BandLockCard(activeClient); PciLockCard(activeClient); AlgCard(activeClient); MultiWanCard(activeClient); NetChangeCard(activeClient); WanLinkDetectCard(activeClient) }
+                4 to 13 -> { DdnsCard(activeClient); BandLockCard(activeClient); PciLockCard(activeClient); PhyCellLockCard(activeClient); AlgCard(activeClient); MultiWanCard(activeClient); NetChangeCard(activeClient); WanLinkDetectCard(activeClient) }
                 4 to 14 -> SimUnlockCard(activeClient)
                 4 to 15 -> MeshCard(activeClient)
                 4 to 16 -> AntennaCard(activeClient)
@@ -1167,7 +1210,6 @@ private fun DashboardTab(results: Map<Int, CmdResult>) {
             it.lowercase().contains("ip") && !it.lowercase().contains("skip")
         }
         if (ipFields.isNotEmpty()) {
-            Spacer(Modifier.height(6.dp))
             ipFields.forEach { (key, value) -> KeyValueRow(labelFor(key), value) }
         }
     }
@@ -1336,7 +1378,6 @@ private fun DiagnosticsTab(
                 tr("رمز و شناسه نشست داخلش پنهان شده‌اند."),
             color = Muted, fontSize = 13.sp
         )
-        Spacer(Modifier.height(10.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(onClick = {
                 val clipboard = context.getSystemService(
@@ -1369,7 +1410,6 @@ private fun DiagnosticsTab(
                 }
             }) { Text(tr("اشتراک‌گذاری")) }
         }
-        Spacer(Modifier.height(10.dp))
         SelectionContainer {
             Text(report, fontSize = 11.sp, color = Muted)
         }
@@ -1399,7 +1439,9 @@ internal fun SectionCard(title: String, content: @Composable () -> Unit) {
             )
             .padding(18.dp)
     ) {
-        Column {
+        // Consistent 6dp gap between every field/row in the card;
+        // manual spacers made dropdowns and password fields touch.
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(
                     Modifier
@@ -1412,7 +1454,6 @@ internal fun SectionCard(title: String, content: @Composable () -> Unit) {
                 Spacer(Modifier.width(8.dp))
                 Text(tr(title), fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Color.White)
             }
-            Spacer(Modifier.height(12.dp))
             content()
         }
     }
@@ -1506,8 +1547,10 @@ internal fun GenericJson(json: JSONObject?, hideSensitive: Boolean = false) {
         return
     }
     val keys = json.keys().asSequence().toList()
-    if (keys.isEmpty()) {
-        Text(tr("پاسخ خالی است."), color = Muted)
+    if (keys.isEmpty() || !hasVisibleJsonValue(json)) {
+        // e.g. cmd 291 on this firmware: success with every WAN field
+        // empty. Say so instead of rendering a blank card.
+        Text(tr("اطلاعاتی نیست."), color = Muted)
         return
     }
     keys.forEach { key ->
@@ -1553,7 +1596,7 @@ internal fun GenericJson(json: JSONObject?, hideSensitive: Boolean = false) {
             else -> {
                 val text = value?.toString()?.trim().orEmpty()
                 if (text.isNotEmpty() && text != "NULL" && text != "null") {
-                    KeyValueRow(labelFor(key), text)
+                    KeyValueRow(labelFor(key), formatInfoValue(key, text))
                 }
             }
         }
@@ -1586,7 +1629,91 @@ private val LABELS = mapOf(
     "module" to "ماژول",
     "modversion" to "نسخه ماژول",
     "imei" to "IMEI",
-    "message" to "پیام مودم"
+    "message" to "پیام مودم",
+    "rsrp" to "قدرت سیگنال (RSRP)", "rsrq" to "کیفیت سیگنال (RSRQ)",
+    "sinr" to "نسبت سیگنال به نویز (SINR)", "rssi" to "قدرت دریافتی (RSSI)",
+    "pci" to "PCI", "earfcn" to "EARFCN", "arfcn" to "ARFCN",
+    "band" to "باند", "cell_id" to "شناسه‌ی سلول", "eci" to "ECI",
+    "nci" to "NCI", "plmn" to "PLMN", "lac" to "LAC", "tac" to "TAC",
+    "wan_status" to "وضعیت اینترنت", "connectStatus" to "وضعیت اتصال",
+    "wanIP" to "IP اینترنت (WAN)", "wanGateway" to "دروازه‌ی اینترنت",
+    "wanDNS" to "DNS اینترنت", "lanIP" to "IP شبکه‌ی خانه",
+    "lanMaskIp" to "ماسک شبکه‌ی خانه", "dhcpServer" to "سرور DHCP",
+    "gateway" to "دروازه", "dns" to "DNS", "netmask" to "ماسک شبکه",
+    "channel" to "کانال", "txPower" to "قدرت ارسال",
+    "wifiOpen" to "وای‌فای روشن", "broadcast" to "دیده‌شدن نام شبکه",
+    "authenticationType" to "نوع امنیت وای‌فای",
+    "cipherSuite" to "رمزنگاری وای‌فای", "maxNum" to "حداکثر دستگاه",
+    "connectNum" to "تعداد متصل", "rssi_dbm" to "قدرت سیگنال دستگاه",
+    "txrate" to "سرعت ارسال دستگاه", "rxrate" to "سرعت دریافت دستگاه",
+    "expires" to "پایان اجاره‌ی IP", "flow" to "حجم مصرف",
+    "version" to "نسخه", "fwversion" to "نسخه فریمور",
+    "hardware_version" to "نسخه‌ی سخت‌افزار",
+    "software_version" to "نسخه‌ی نرم‌افزار",
+    "serial_number" to "شماره سریال", "imsi" to "IMSI", "iccid" to "ICCID",
+    "msisdn" to "شماره‌ی سیم‌کارت", "temperature" to "دما",
+    "cpu_usage" to "مصرف پردازنده", "memory_usage" to "مصرف حافظه",
+    "total" to "مجموع", "used" to "استفاده‌شده", "free" to "آزاد",
+    "status" to "وضعیت", "state" to "وضعیت", "type" to "نوع",
+    "enable" to "فعال", "switch" to "کلید", "mode" to "حالت",
+    "apn" to "APN", "username" to "نام کاربری", "mtu" to "MTU",
+    "upnpStatus" to "نگاشت‌های UPnP", "mount_info" to "حافظه‌ی متصل",
+    "device_name" to "نام دستگاه", "vendor" to "سازنده",
+    "esim_status" to "وضعیت eSIM", "battery" to "باتری",
+    "signal" to "سیگنال", "operator" to "اپراتور",
+    "network_mode" to "حالت شبکه", "dialMode" to "حالت اتصال",
+    "roaming" to "رومینگ", "volte" to "VoLTE",
+    "lan_mac" to "مک‌آدرس شبکه‌ی خانه", "lan_ip" to "IP شبکه‌ی خانه",
+    "lan_netmask" to "ماسک شبکه‌ی خانه",
+    "lan_real_iface" to "رابط واقعی شبکه‌ی خانه",
+    "lan_dhcp_enable" to "DHCP شبکه‌ی خانه فعال",
+    "dhcp_start_ip" to "IP شروع DHCP", "dhcp_end_ip" to "IP پایان DHCP",
+    "lanRxBytes" to "داده‌ی دریافتی LAN", "lanTxBytes" to "داده‌ی ارسالی LAN",
+    "lanRxRate" to "سرعت دریافت LAN", "lanTxRate" to "سرعت ارسال LAN"
 )
 
-internal fun labelFor(key: String): String = LABELS[key]?.let { tr(it) } ?: key
+internal fun labelFor(key: String): String {
+    LABELS[key]?.let { return tr(it) }
+    // Numbered multi-WAN keys (cmd 291): wanIp1, apnName2, ...
+    val m = Regex("^([A-Za-z]+)([1-9])$").matchEntire(key)
+    if (m != null) {
+        val base = mapOf(
+            "interfaceName" to "نام رابط WAN %s", "wanMac" to "مک‌آدرس WAN %s",
+            "wanIp" to "IP اینترنت WAN %s", "wanNetmask" to "ماسک WAN %s",
+            "wanGateway" to "دروازه‌ی WAN %s", "wanDns" to "DNS اصلی WAN %s",
+            "wanDnsSecond" to "DNS دوم WAN %s", "wanIpv6" to "IPv6 WAN %s",
+            "wanIpv6Gateway" to "دروازه‌ی IPv6 WAN %s",
+            "wanIpv6Dns" to "DNS IPv6 WAN %s",
+            "wanIpv6DnsSecond" to "DNS دوم IPv6 WAN %s",
+            "wanRxPackets" to "بسته‌های دریافتی WAN %s",
+            "wanTxPackets" to "بسته‌های ارسالی WAN %s",
+            "wanRxBytes" to "داده‌ی دریافتی WAN %s",
+            "wanTxBytes" to "داده‌ی ارسالی WAN %s",
+            "wanType" to "نوع WAN %s", "apnName" to "نام APN WAN %s"
+        )[m.groupValues[1]]
+        if (base != null) return tr(base).format(m.groupValues[2])
+    }
+    return key
+}
+
+internal fun formatInfoValue(key: String, text: String): String =
+    if (key == "lan_dhcp_enable") {
+        when (text) { "1" -> tr("بله"); "0" -> tr("خیر"); else -> text }
+    } else text
+
+internal fun hasVisibleJsonValue(json: JSONObject): Boolean {
+    val keys = json.keys()
+    while (keys.hasNext()) {
+        val key = keys.next()
+        if (key in listOf("cmd", "success", "language", "sessionId", "token")) continue
+        when (val v = json.opt(key)) {
+            is JSONObject -> if (hasVisibleJsonValue(v)) return true
+            is JSONArray -> if (v.length() > 0) return true
+            else -> {
+                val s = v?.toString()?.trim().orEmpty()
+                if (s.isNotEmpty() && s != "NULL" && s != "null") return true
+            }
+        }
+    }
+    return false
+}

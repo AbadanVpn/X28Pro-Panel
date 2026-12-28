@@ -1,113 +1,62 @@
-# X28Pro Panel
+# X28Pro Panel — Android app for the ZLT X28 Pro
 
-[فارسی](README-fa.md)
+Current version: 0.8.2.
+Persian README: [README-fa.md](README-fa.md)
 
-A complete Android app for the **ZLT X28 Pro** 4G/5G modem, bringing the
-modem's web control panel to your phone in Persian and English.
+An Android app for managing a ZLT X28 Pro modem on the home
+network. It covers most of the modem's web panel: dashboard,
+internet and APN, Wi-Fi (including a scannable QR code), devices,
+USSD, SMS, phonebook, firewall, parental controls and management.
+Persian/English UI with the Vazirmatn font. Some actions are
+deliberately web-panel only (below), and some advanced sections
+are not tested on every firmware.
 
-The app talks directly to the modem on your home network (default panel
-address `192.168.70.1`) using the panel's own protocol: a one-time login
-challenge plus a salted SHA-256 password hash. Your password is never sent
-in plain text, never leaves your phone except to the modem itself, and is
-only stored on the phone (encrypted with the Android Keystore) if you ask
-for it. There is no server, no account and no tracking.
+- Login works exactly like the panel itself: a one-time challenge
+  plus a SHA-256 hash of the password; the raw password is never
+  sent. Optional password storage on the phone uses the Android
+  Keystore.
+- The phone must be on the modem's own Wi-Fi with any VPN off.
+- On the tested firmware the modem's own web panel has no config
+  backup/restore section either — only log export (Export
+  Log/COMMLOG). So config backup/restore exists neither in this
+  app nor in this modem's web panel. Firmware file upload is not
+  in the app and is done from the web panel only; the log file
+  also downloads from the web panel.
+- Online update and FOTA are in the app, with a warning: a
+  firmware update may remove the modem's unlock. Do not touch
+  them unless completely sure, and keep auto-update off.
+- AT commands are in the app, with a warning: a wrong command can
+  break the connection or the modem's settings. Only send a
+  command whose effect you know exactly.
+- SIM unlock (NCK) is in the app, with a warning: if the modem is
+  already unlocked, do not touch it. A wrong code can lose the
+  unlock or permanently lock the modem, and attempts are limited.
+- Network diagnostics (ping/traceroute/packet capture) can only be
+  started and stopped in the app; results and capture downloads,
+  like log export, are in the web panel. There is no diagnostic
+  file download inside the app.
+- Some advanced payloads come from the panel API map and are not
+  tested on every firmware; take care with the first save there.
+- The panel's industrial sections (DIDO, serial, Modbus,
+  industrial traffic statistics) and a few hidden firmware pages
+  (separate advanced SIP, SMS status report) are not in the app;
+  on the tested firmware they do not appear in the panel menu
+  either.
 
-## Screenshots
+## Building
+JDK 17 and Android SDK 34 are required (`sdk.dir` in
+`local.properties` or the `ANDROID_HOME` variable). On networks
+where IPv6 does not work properly,
+`GRADLE_OPTS=-Djava.net.preferIPv4Stack=true` is needed; the same
+option is in `org.gradle.jvmargs` in `gradle.properties` so the
+Gradle daemon starts with the same setting.
 
-| Login | Dashboard | APN | Band lock | Firewall |
-|---|---|---|---|---|
-| <img src="docs/screenshots/en-login.jpg" width="170"> | <img src="docs/screenshots/en-dashboard.jpg" width="170"> | <img src="docs/screenshots/en-apn.jpg" width="170"> | <img src="docs/screenshots/en-advanced.jpg" width="170"> | <img src="docs/screenshots/en-firewall.jpg" width="170"> |
+Tests: `./gradlew testDebugUnitTest`
+Signed release build: `./gradlew assembleRelease` (the signing
+key lives outside the repo in `../signing/` and the build stops
+without it; without the key only debug/test builds are possible).
+Details: `com.abadanvpn.x28manager`, minSdk 26, targetSdk 34,
+Kotlin + Jetpack Compose Material3.
 
-## Features
-
-The menu follows the modem panel's own order — Dashboard, System Status,
-Internet, Wi-Fi, Device, USSD, SMS, Phonebook, Firewall, Parental
-Control, Management — in a hamburger drawer, in Persian (RTL) and
-English (LTR). Essentially every panel section is included:
-
-- **Dashboard & System Status** — live signal ring, RSRP/RSSI/RSRQ/SINR,
-  PCI/frequency, operator, SIM, uptime, firmware, connected devices,
-  neighbor cells, calibration and diagnostics (masked report)
-- **Internet** — network mode (3G/4G/5G, TDD/FDD, Auto), roaming/flight/CA,
-  APN list and settings, SIM PIN/PUK, SIM switch, eSIM, traffic limit and
-  usage, PLMN scan/select, mobile data on/off
-- **Wi-Fi** — 2.4/5 GHz primary and extra SSIDs (the security type is
-  selectable on the extra SSIDs; the main SSID's security type is shown
-  but not changeable and its current value is resent unchanged),
-  advanced radio settings, power control, WPS, MAC blacklist/whitelist,
-  scannable Wi-Fi QR code image, NFC
-- **Device** — DHCP and IP reservation, VLAN, static routing,
-  temperature, auto sleep, VPN and tunnels (L2TP/PPTP, GRE, L2TPv3,
-  VXLAN, 5G slice), voice, TR-069/TR-369, portal, SNMP, IP passthrough,
-  multi-WAN, DDNS, band lock, PCI lock, SIM unlock, MESH, antenna status (read-only),
-  DM/MQTT platform, SIP ALG, ARP aging, WAN link detection,
-  5G signal thresholds
-- **USSD, SMS, Phonebook** — USSD with replies, SMS inbox/outbox/send,
-  phonebook entries
-- **Firewall** — switch and level, DMZ, UPnP, port forwarding, IP/port,
-  URL and MAC filters, IP-MAC binding, DDoS, speed limit, game
-  acceleration, remote web access, ACL, static ARP, default policies
-- **Parental Control** — master switch, time limits, blocked sites,
-  per-device speed limits
-- **Management** — username and password, system
-  switches (ADB/SSH/telnet/logs/lights), time and DST, scheduled
-  reboot, Wi-Fi on/off schedule, logs, FOTA/auto-upgrade, AT commands,
-  diagnosis tools,
-  self-check, SFP/IPA mode, factory reset, reboot
-
-Every setting change asks for confirmation first. After applying, the
-app re-reads the value from the modem where the connection stays up;
-changes that reboot the modem or drop the connection (such as
-network-mode or MESH changes) can only be verified once it is back,
-with the read-again button. Dangerous sections show explicit warnings.
-
-## Requirements and limits
-
-- Android 8.0 (API 26) or newer
-- The phone must be on the modem's own Wi-Fi/LAN, with VPN off; the app
-  cannot reach the modem over the internet
-- Built and tested against one X28 Pro firmware at admin level; other
-  firmware versions may return different fields, and missing values are
-  simply not shown
-- Firmware upload stays in the web panel on purpose:
-  interrupting it can brick the modem
-- Access control: only the first IP of each row is editable in the app;
-  the other stored IPs are preserved unchanged
-- New ACL rules are created as accept; there is no accept/reject choice
-  in the app, and existing rules keep their current state
-- Diagnosis results (ping/tracepath), the traffic-capture file and log
-  export are viewed/downloaded in the web panel; the app starts and
-  stops the tools and can view/clear the system log and change its
-  settings
-- If your operator puts you behind CGNAT (common on TD-LTE SIMs), port
-  forwarding, DMZ and UPnP alone will not change your NAT type
-
-## Install
-
-Download `X28Pro Panel.apk` from the
-[Releases](https://github.com/AbadanVpn/X28Pro-Panel/releases) page and
-install it. The APK is signed with the project's release key; the
-SHA-256 checksum is published with each release.
-
-> **Play Protect note:** because this app is distributed outside Google
-> Play and is still new, Android may show an "App scan recommended"
-> prompt. That means Google has not seen the app before, not that it is
-> harmful. Both **Scan app** and **Install without scanning** are fine.
-
-## Build
-
-JDK 17 and Android SDK 34:
-
-```bash
-./gradlew assembleRelease
-```
-
-Release signing reads `../signing/keystore.properties` (not in this
-repository). Without it, build the debug variant instead:
-
-```bash
-./gradlew assembleDebug
-```
-
-Package `com.abadanvpn.x28manager`, minSdk 26, targetSdk 34,
-Kotlin + Jetpack Compose Material 3.
+Published releases:
+https://github.com/AbadanVpn/X28Pro-Panel/releases

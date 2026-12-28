@@ -39,13 +39,21 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
-internal fun b64Encode(text: String): String =
+internal fun b64Encode(text: String): String = try {
     Base64.encodeToString(text.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+} catch (e: Exception) {
+    java.util.Base64.getEncoder()
+        .encodeToString(text.toByteArray(Charsets.UTF_8))
+}
 
 internal fun b64Decode(text: String): String = try {
     String(Base64.decode(text, Base64.DEFAULT), Charsets.UTF_8)
 } catch (e: Exception) {
-    text
+    try {
+        String(java.util.Base64.getDecoder().decode(text), Charsets.UTF_8)
+    } catch (e2: Exception) {
+        text
+    }
 }
 
 @Composable
@@ -79,7 +87,6 @@ internal fun StatusLine(message: String?, isError: Boolean = false) {
             color = if (isError) Color(0xFFFCA5A5) else Color(0xFF6EE7B7),
             fontSize = 14.sp
         )
-        Spacer(Modifier.height(8.dp))
     }
 }
 
@@ -145,11 +152,6 @@ internal fun WifiSettingsTab(
         onSamesKnown = { sharedSames = it },
         onSaved = onSaved
     )
-    Text(
-        tr("نوع امنیت (WPA2/WPA3 و…) در این نسخه دست نمی‌خورد و همان مقدار فعلی ") +
-            tr("مودم دوباره فرستاده می‌شود؛ تغییرش در فاز بعدی اضافه می‌شود."),
-        color = Muted, fontSize = 13.sp
-    )
 }
 
 @Composable
@@ -168,6 +170,8 @@ private fun WifiBandCard(
     var ssid by remember(cmd) { mutableStateOf("") }
     var key by remember(cmd) { mutableStateOf("") }
     var authType by remember(cmd) { mutableStateOf("") }
+    var cipher by remember(cmd) { mutableStateOf("") }
+    var loadedCipher by remember(cmd) { mutableStateOf("") }
     var wifiSames by remember(cmd) { mutableStateOf(false) }
     // wifiSames as last read from the modem (wifiSames itself is the
     // toggle value on the preferred band and may be edited unsaved).
@@ -223,6 +227,8 @@ private fun WifiBandCard(
             loadedKey = key
             authType = json.optString("authenticationType")
             loadedAuthType = authType
+            cipher = json.optString("cipherSuite")
+            loadedCipher = cipher
             loadedBroadcast = broadcast
             wifiSames = json.optString("wifiSames") == "1"
             loadedSames = wifiSames
@@ -230,14 +236,7 @@ private fun WifiBandCard(
             onSamesKnown(wifiSames)
             // ssidList is an object (values) on the panel, array on some
             // firmware; accept both for the duplicate-SSID check.
-            val rawList = json.opt("ssidList")
-            ssidList = when (rawList) {
-                is JSONArray -> (0 until rawList.length())
-                    .map { rawList.optString(it) }
-                is JSONObject -> rawList.keys().asSequence()
-                    .map { rawList.optString(it) }.toList()
-                else -> emptyList()
-            }
+            ssidList = parseSsidList(json.opt("ssidList"))
             loaded = true
             status = null
             statusError = false
@@ -337,21 +336,41 @@ private fun WifiBandCard(
                 color = Muted, fontSize = 13.sp
             )
         }
-        Spacer(Modifier.height(8.dp))
         OutlinedTextField(
             value = ssid, onValueChange = { ssid = it },
             label = { Text(tr("نام شبکه (SSID)")) },
             singleLine = true, enabled = !busy && !readOnly,
             modifier = Modifier.fillMaxWidth()
         )
-        Spacer(Modifier.height(8.dp))
         EyePasswordField(
             value = key, onValueChange = { key = it },
             label = tr("رمز وای‌فای"), enabled = !busy && !readOnly
         )
-        Spacer(Modifier.height(6.dp))
-        KeyValueRow(tr("کد نوع امنیت فعلی"), authType.ifEmpty { "-" })
-        Spacer(Modifier.height(10.dp))
+        AppDropdown(
+            label = "نوع امنیت",
+            value = authType,
+            options = listOf(
+                "0" to "بدون رمز (Open)",
+                "2" to "WPA2-PSK", "3" to "WPA/WPA2-PSK", "4" to "WPA3-PSK",
+                "5" to "WPA2/WPA3-PSK"
+            ),
+            enabled = !busy && !readOnly,
+            onChange = { authType = it }
+        )
+        if (cipher.isNotEmpty()) {
+            AppDropdown(
+                label = "رمزنگاری (Cipher)",
+                value = cipher,
+                options = listOf(
+                    "0" to "TKIP", "1" to "AES", "2" to "TKIP+AES"
+                ).let { base ->
+                    if (base.any { it.first == cipher }) base
+                    else base + (cipher to cipher)
+                },
+                enabled = !busy && !readOnly,
+                onChange = { cipher = it }
+            )
+        }
         Button(
             onClick = {
                 when {
@@ -363,9 +382,7 @@ private fun WifiBandCard(
                         status = tr("نام شبکه نباید خالی باشد، نباید ; داشته باشد و حداکثر ۳۲ بایت است")
                         statusError = true
                     }
-                    wifiOpen && ssid != loadedSsid && ssidList.any {
-                        it == ssid || b64Decode(it) == ssid
-                    } -> {
+                    wifiOpen && ssid != loadedSsid && ssidList.contains(ssid) -> {
                         status = tr("این نام شبکه روی مودم از قبل هست؛ نام دیگری انتخاب کن")
                         statusError = true
                     }
@@ -434,6 +451,12 @@ private fun WifiBandCard(
                             "authenticationType",
                             if (wifiOpen) authType else loadedAuthType
                         )
+                    if (loadedCipher.isNotEmpty()) {
+                        extra.put(
+                            "cipherSuite",
+                            if (wifiOpen) cipher else loadedCipher
+                        )
+                    }
                     // Panel send rules (map B3): cmd 211 always sends
                     // wifiSames, cmd 2 only when wlan5g_preferred=="1";
                     // otherwise the field is omitted entirely.
@@ -502,8 +525,92 @@ private data class ApnItem(
     var editable: Boolean,
     var isDefault: Boolean,
     /** Original modem object, so unknown fields survive the round-trip. */
-    var raw: JSONObject? = null
+    var raw: JSONObject? = null,
+    /** Auth/default as loaded, so untouched missing fields stay absent. */
+    var loadedAuth: String = auth,
+    var loadedIsDefault: Boolean = isDefault,
+    var ipVersion: String = "",
+    var loadedIpVersion: String = ipVersion
 )
+
+/**
+ * APN list item as posted. Fields the modem did not send are
+ * preserved by omission, never overwritten with invented defaults:
+ * auth/user/password/edit_flag are only written when they were
+ * present in the loaded object (or the item is new / auth was
+ * actually changed), and default_flag only when present, new, or
+ * the default selection actually changed.
+ */
+internal fun apnItemPayload(
+    name: String,
+    apnName: String,
+    auth: String,
+    loadedAuth: String,
+    user: String,
+    password: String,
+    editable: Boolean,
+    isDefault: Boolean,
+    loadedIsDefault: Boolean,
+    raw: JSONObject?,
+    ipVersion: String = "",
+    loadedIpVersion: String = ipVersion
+): JSONObject {
+    val edits = JSONObject()
+        .put("name", name.trim())
+        .put("apnName", apnName.trim())
+    fun present(key: String): Boolean =
+        raw != null && ModemClient.present(raw, key)
+    if (raw == null || present("selectAuthtication") || auth != loadedAuth) {
+        edits.put("selectAuthtication", auth)
+    }
+    if (raw == null || present("apnUserName")) {
+        edits.put("apnUserName", user)
+    }
+    if (raw == null || present("apnUserPassword")) {
+        edits.put("apnUserPassword", password)
+    }
+    if (raw == null || present("edit_flag")) {
+        edits.put("edit_flag", if (editable) "1" else "0")
+    }
+    if (ipVersion.isNotEmpty() &&
+        (raw == null || present("ipVersion") || ipVersion != loadedIpVersion)
+    ) {
+        edits.put("ipVersion", ipVersion)
+    }
+    if (raw == null || present("default_flag") ||
+        isDefault != loadedIsDefault
+    ) {
+        edits.put("default_flag", if (isDefault) "1" else "0")
+    }
+    return Validators.mergedJson(raw, edits)
+}
+
+/**
+ * APN list save gate. A non-editable row the modem itself sent
+ * blank (real capture 2026-12-28: the "Auto" profile with
+ * edit_flag "0" and empty apnName) is preserved as-is and must
+ * not block saving the rest of the list; editable/new rows must
+ * be complete. Returns a Persian problem or null.
+ */
+internal fun apnListProblem(
+    rows: List<Triple<String, String, Boolean>>,
+    defaultCount: Int,
+    cap: Int
+): String? = when {
+    rows.any { (name, apnName, editable) ->
+        editable && (name.isBlank() || apnName.isBlank())
+    } -> tr("نام و APN همه‌ی ردیف‌ها باید کامل باشد")
+    defaultCount != 1 -> tr("دقیقاً یک APN باید پیش‌فرض باشد")
+    rows.size > cap -> tr("تعداد APNها از سقف مودم (%s) بیشتر است")
+        .format(cap.toString())
+    // Only the display name must be unique; the same APN value
+    // may repeat (different auth/user). Blank names of preserved
+    // non-editable rows do not count as duplicates.
+    rows.map { it.first.trim().lowercase() }.filter { it.isNotEmpty() }
+        .let { it.distinct().size != it.size } ->
+        tr("نام نمایشی تکراری در لیست هست")
+    else -> null
+}
 
 @Composable
 internal fun ApnTab(client: ModemClient) {
@@ -527,6 +634,7 @@ internal fun ApnTab(client: ModemClient) {
     var addingNew by remember { mutableStateOf(false) }
     // Saving is blocked until the matching load has actually succeeded.
     var listLoadedOk by remember { mutableStateOf(false) }
+    var apnCap by remember { mutableStateOf(32) }
     var settingsLoadedOk by remember { mutableStateOf(false) }
 
     /** Reloads only the APN list; settings edits are untouched. */
@@ -536,11 +644,30 @@ internal fun ApnTab(client: ModemClient) {
         }
         val array = listResult.json?.optJSONArray("apn_list")
         // A non-object entry must block saving, never be silently
-        // dropped from the list that gets written back.
+        // dropped from the list that gets written back. Known fields
+        // must be scalar, and edit/default flags (when present) must
+        // carry a known value instead of being read as "0".
         val hasNonObject = array != null &&
             (0 until array.length()).any { array.optJSONObject(it) == null }
-        val newListOk = listResult.ok && array != null && !hasNonObject
-        if (array != null && (newListOk || hasNonObject)) {
+        val fieldsOk = array != null && (0 until array.length()).all { i ->
+            val obj = array.optJSONObject(i) ?: return@all false
+            listOf(
+                "name", "apnName", "selectAuthtication", "apnUserName",
+                "apnUserPassword", "edit_flag", "default_flag"
+            ).all { key ->
+                !ModemClient.present(obj, key) ||
+                    isScalarFieldValue(obj.opt(key))
+            } && listOf("edit_flag", "default_flag").all { key ->
+                !ModemClient.present(obj, key) ||
+                    isKnownSwitchValue(obj.opt(key))
+            }
+        }
+        val newListOk = listResult.ok && array != null &&
+            !hasNonObject && fieldsOk
+        if (array != null && newListOk) {
+            apnCap = listResult.json?.optString("apnNumber")
+                ?.let { Validators.normalizeDigits(it).trim().toIntOrNull() }
+                ?.takeIf { it in 1..64 } ?: 32
             items.clear()
             for (i in 0 until array.length()) {
                 val obj = array.optJSONObject(i) ?: continue
@@ -551,28 +678,26 @@ internal fun ApnTab(client: ModemClient) {
                         auth = obj.optString("selectAuthtication", "0"),
                         user = obj.optString("apnUserName"),
                         password = obj.optString("apnUserPassword"),
-                        editable = obj.optString("edit_flag") == "1",
-                        isDefault = obj.optString("default_flag") == "1",
+                        ipVersion = obj.optString("ipVersion"),
+                        editable = knownSwitchOn(obj.opt("edit_flag")) == true,
+                        isDefault = knownSwitchOn(obj.opt("default_flag")) == true,
                         raw = JSONObject(obj.toString())
                     )
                 )
             }
         }
-        // Reload-after-save failure keeps the visible list/edits; only
-        // a non-object list entry still hard-blocks saving.
-        listLoadedOk = when {
-            hasNonObject -> false
-            keepFormOnFailure && listLoadedOk && !newListOk -> true
-            else -> newListOk
-        }
+        // A failed reload leaves a stale form: it stays visible for
+        // reference, but saving is blocked until a reload succeeds
+        // (the modem state may have moved on since the save).
+        listLoadedOk = newListOk
         listReady = true
         when {
             hasNonObject -> {
                 statusList = tr("لیست APN مودم مورد نامعتبر دارد؛ برای جلوگیری از حذف اشتباهی، ذخیره‌ی لیست غیرفعال است")
                 statusListError = true
             }
-            !newListOk && listLoadedOk -> {
-                statusList = tr("ذخیره انجام شد ولی خواندن دوباره ناموفق بود؛ فرم با مقادیر فعلی نگه داشته شد.")
+            !newListOk && keepFormOnFailure -> {
+                statusList = tr("ذخیره انجام شد ولی خواندن دوباره ناموفق بود؛ فرم فعلی ممکن است قدیمی باشد و ذخیره تا خواندن موفق غیرفعال است.")
                 statusListError = true
             }
             !listLoadedOk -> {
@@ -608,16 +733,12 @@ internal fun ApnTab(client: ModemClient) {
                 .let { if (it == "IPV4") "IP" else it }
             nat = settingsJson.optString("apnNatName") == "1"
         }
-        settingsLoadedOk =
-            if (keepFormOnFailure && settingsLoadedOk && !newSettingsOk) {
-                true
-            } else {
-                newSettingsOk
-            }
+        // Stale form after a failed reload: visible, not saveable.
+        settingsLoadedOk = newSettingsOk
         settingsReady = true
         when {
-            !newSettingsOk && settingsLoadedOk -> {
-                statusSettings = tr("ذخیره انجام شد ولی خواندن دوباره ناموفق بود؛ فرم با مقادیر فعلی نگه داشته شد.")
+            !newSettingsOk && keepFormOnFailure -> {
+                statusSettings = tr("ذخیره انجام شد ولی خواندن دوباره ناموفق بود؛ فرم فعلی ممکن است قدیمی باشد و ذخیره تا خواندن موفق غیرفعال است.")
                 statusSettingsError = true
             }
             !settingsLoadedOk -> {
@@ -702,35 +823,25 @@ internal fun ApnTab(client: ModemClient) {
                 }
             }
         }
-        Spacer(Modifier.height(8.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(
                 onClick = { addingNew = true },
-                enabled = listLoadedOk && !busy && items.size < 32
+                enabled = listLoadedOk && !busy && items.size < apnCap
             ) { Text(tr("افزودن APN")) }
             Button(
                 onClick = {
-                    when {
-                        items.any { it.name.isBlank() || it.apnName.isBlank() } -> {
-                            statusList = tr("نام و APN همه‌ی ردیف‌ها باید کامل باشد")
-                            statusListError = true
-                        }
-                        items.count { it.isDefault } != 1 -> {
-                            statusList = tr("دقیقاً یک APN باید پیش‌فرض باشد")
-                            statusListError = true
-                        }
-                        items.size > 32 -> {
-                            statusList = tr("تعداد APNها از سقف ۳۲ بیشتر است")
-                            statusListError = true
-                        }
-                        // Only the display name must be unique; the
-                        // same APN value may repeat (different auth/user).
-                        items.map { it.name.trim().lowercase() }
-                            .distinct().size != items.size -> {
-                            statusList = tr("نام نمایشی تکراری در لیست هست")
-                            statusListError = true
-                        }
-                        else -> confirmSaveList = true
+                    val problem = apnListProblem(
+                        items.map {
+                            Triple(it.name, it.apnName, it.editable)
+                        },
+                        items.count { it.isDefault },
+                        apnCap
+                    )
+                    if (problem != null) {
+                        statusList = problem
+                        statusListError = true
+                    } else {
+                        confirmSaveList = true
                     }
                 },
                 enabled = !busy && listLoadedOk && items.isNotEmpty()
@@ -768,18 +879,13 @@ internal fun ApnTab(client: ModemClient) {
                 singleLine = true, enabled = !busy,
                 modifier = Modifier.fillMaxWidth()
             )
-            Spacer(Modifier.height(8.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf("IP" to "IPv4", "IPV6" to "IPv6", "IPV4V6" to "IPv4+IPv6")
-                    .forEach { (value, label) ->
-                        FilterChip(
-                            selected = ipType == value,
-                            onClick = { ipType = value },
-                            enabled = !busy,
-                            label = { Text(tr(label)) }
-                        )
-                    }
-            }
+            AppDropdown(
+                label = "نوع IP",
+                value = ipType,
+                options = listOf("IP" to "IPv4", "IPV6" to "IPv6", "IPV4V6" to "IPv4+IPv6"),
+                enabled = !busy,
+                onChange = { ipType = it }
+            )
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(tr("NAT روی APN"), modifier = Modifier.weight(1f))
                 Switch(
@@ -844,16 +950,12 @@ internal fun ApnTab(client: ModemClient) {
                     val array = JSONArray()
                     items.forEach { item ->
                         array.put(
-                            Validators.mergedJson(
-                                item.raw,
-                                JSONObject()
-                                    .put("name", item.name.trim())
-                                    .put("apnName", item.apnName.trim())
-                                    .put("selectAuthtication", item.auth)
-                                    .put("apnUserName", item.user)
-                                    .put("apnUserPassword", item.password)
-                                    .put("edit_flag", if (item.editable) "1" else "0")
-                                    .put("default_flag", if (item.isDefault) "1" else "0")
+                            apnItemPayload(
+                                item.name, item.apnName, item.auth,
+                                item.loadedAuth, item.user, item.password,
+                                item.editable, item.isDefault,
+                                item.loadedIsDefault, item.raw,
+                                item.ipVersion, item.loadedIpVersion
                             )
                         )
                     }
@@ -939,6 +1041,7 @@ private fun ApnEditDialog(
     var name by remember { mutableStateOf(item.name) }
     var apnName by remember { mutableStateOf(item.apnName) }
     var auth by remember { mutableStateOf(item.auth) }
+    var ipVersion by remember { mutableStateOf(item.ipVersion) }
     // Panel APN dialog has only Name/APN/Auth; existing credential
     // values returned by the modem are preserved untouched on save.
     var error by remember { mutableStateOf<String?>(null) }
@@ -947,28 +1050,34 @@ private fun ApnEditDialog(
         onDismissRequest = onDismiss,
         title = { Text(tr("ویرایش APN")) },
         text = {
-            Column {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 OutlinedTextField(
                     value = name, onValueChange = { name = it },
                     label = { Text(tr("نام نمایشی")) }, singleLine = true
                 )
-                Spacer(Modifier.height(8.dp))
                 OutlinedTextField(
                     value = apnName, onValueChange = { apnName = it.trim() },
                     label = { Text("APN") }, singleLine = true
                 )
-                Spacer(Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf("0", "1", "2", "3").forEach { code ->
-                        FilterChip(
-                            selected = auth == code,
-                            onClick = { auth = code },
-                            label = { Text(apnAuthName(code), fontSize = 12.sp) }
-                        )
-                    }
-                }
+                AppDropdown(
+                    label = "نسخه‌ی IP",
+                    value = ipVersion,
+                    options = listOf(
+                        "" to "پیش‌فرض مودم", "IPV4" to "IPv4",
+                        "IPV6" to "IPv6", "IPV4V6" to "IPv4+IPv6"
+                    ).let { base ->
+                        if (base.any { it.first == ipVersion }) base
+                        else base + (ipVersion to ipVersion)
+                    },
+                    onChange = { ipVersion = it }
+                )
+                AppDropdown(
+                    label = "احراز هویت",
+                    value = auth,
+                    options = listOf("0", "1", "2", "3").map { it to apnAuthName(it) },
+                    onChange = { auth = it }
+                )
                 error?.let {
-                    Spacer(Modifier.height(8.dp))
                     Text(trStatus(it), color = Color(0xFFFCA5A5), fontSize = 13.sp)
                 }
             }
@@ -985,7 +1094,8 @@ private fun ApnEditDialog(
                 } else {
                     onSave(
                         item.copy(
-                            name = name.trim(), apnName = apnName, auth = auth
+                            name = name.trim(), apnName = apnName, auth = auth,
+                            ipVersion = ipVersion
                         )
                     )
                 }
@@ -1041,6 +1151,7 @@ internal fun SmsUssdTab(client: ModemClient, showUssd: Boolean = true) {
     // Generation guard: a stale load/delete for a previous box is dropped.
     var generation by remember { mutableStateOf(0) }
     var messagesBox by remember { mutableStateOf(-1) }
+    var smsMeta by remember { mutableStateOf("") }
 
     suspend fun load() {
         val myGeneration = ++generation
@@ -1080,6 +1191,20 @@ internal fun SmsUssdTab(client: ModemClient, showUssd: Boolean = true) {
                     totalCount = result.json?.optString("sms_total")
                         ?.toIntOrNull() ?: items.size
                     newTotal = result.json?.optString("sms_total").orEmpty()
+                    val unread = result.json?.optString("sms_unread").orEmpty()
+                    val full = listOf(
+                        "receive_full" to "ورودی پر است",
+                        "send_full" to "خروجی پر است",
+                        "draft_full" to "پیش‌نویس پر است"
+                    ).filter {
+                        result.json?.optString(it.first) == "1"
+                    }.map { tr(it.second) }
+                    smsMeta = listOfNotNull(
+                        unread.takeIf { it.isNotBlank() && it != "0" }
+                            ?.let { tr("خوانده‌نشده: %s").format(it) },
+                        full.takeIf { it.isNotEmpty() }
+                            ?.joinToString("، ")
+                    ).joinToString(" • ")
                 }
                 val known = collected.map { it.index }.toSet()
                 val fresh = items.filter { it.index !in known }
@@ -1176,8 +1301,10 @@ internal fun SmsUssdTab(client: ModemClient, showUssd: Boolean = true) {
         }
         if (total.isNotEmpty()) {
             Text(tr("تعداد کل: %s").format(total), color = Muted, fontSize = 13.sp)
+            if (smsMeta.isNotEmpty()) {
+                Text(smsMeta, color = Color(0xFFFCA5A5), fontSize = 13.sp)
+            }
         }
-        Spacer(Modifier.height(8.dp))
         if (messages.isEmpty()) {
             Text(tr("پیامکی نیست."), color = Muted)
         }
@@ -1256,13 +1383,11 @@ internal fun SmsUssdTab(client: ModemClient, showUssd: Boolean = true) {
             singleLine = true, enabled = !busy,
             modifier = Modifier.fillMaxWidth()
         )
-        Spacer(Modifier.height(8.dp))
         OutlinedTextField(
             value = smsText, onValueChange = { smsText = it },
             label = { Text(tr("متن پیامک")) },
             enabled = !busy, modifier = Modifier.fillMaxWidth()
         )
-        Spacer(Modifier.height(10.dp))
         Button(
             onClick = {
                 val normalizedPhone = Validators.normalizeDigits(phone)
@@ -1321,6 +1446,53 @@ internal fun SmsUssdTab(client: ModemClient, showUssd: Boolean = true) {
             }
         )
     }
+
+    // SMS settings (panel SMS > SMS Setting, cmd 16; capture JS:
+    // smsSw/dmCsca/maxSize 50..1000, success = truthy success).
+    GenericFormCard(
+        client,
+        FormSpec(
+            title = "تنظیمات پیامک",
+            cmd = 16,
+            fields = listOf(
+                FField("smsSw", "قابلیت پیامک فعال باشد", FType.SWITCH),
+                FField("dmCsca", "شماره‌ی مرکز پیامک (SMSC)"),
+                FField("maxSize", "حداکثر تعداد پیامک ذخیره‌شده (۵۰ تا ۱۰۰۰)", FType.NUMBER),
+                FField("maxLen", "حداکثر طول پیامک", FType.READONLY),
+                FField("redirect_sw", "هدایت پیامک فعال باشد", FType.SWITCH),
+                FField("redirect_phone", "شماره‌ی هدایت پیامک"),
+                FField("smscSw", "وضعیت مرکز پیامک (خواندنی)", FType.READONLY)
+            ),
+            validator = { values ->
+                val size = Validators.normalizeDigits(values["maxSize"].orEmpty())
+                    .trim().toIntOrNull()
+                when {
+                    size == null || size !in 50..1000 ->
+                        tr("حداکثر تعداد پیامک باید بین ۵۰ تا ۱۰۰۰ باشد.")
+                    values["dmCsca"].orEmpty().isNotBlank() &&
+                        !Validators.normalizeDigits(values["dmCsca"].orEmpty())
+                            .replace(" ", "").replace("-", "")
+                            .matches(Regex("\\+?\\d{5,15}")) ->
+                        tr("شماره‌ی مرکز پیامک معتبر نیست.")
+                    values["redirect_sw"] == "1" &&
+                        !Validators.normalizeDigits(
+                            values["redirect_phone"].orEmpty()
+                        ).replace(" ", "").replace("-", "")
+                            .matches(Regex("\\+?\\d{5,15}")) ->
+                        tr("شماره‌ی هدایت پیامک معتبر نیست.")
+                    else -> null
+                }
+            },
+            // Panel: dmCsca sent only when smscSw=="1" (editable);
+            // otherwise the modem keeps its automatic SMSC.
+            payloadTransform = { payload, loaded ->
+                if (loaded?.optString("smscSw") != "1") {
+                    payload.remove("dmCsca")
+                }
+                payload
+            }
+        )
+    )
 
     if (showUssd) UssdCard(client)
 
@@ -1400,6 +1572,17 @@ internal fun decodeUssdMessage(raw: String): String {
     return decoded.ifEmpty { raw }
 }
 
+/** USSD poll status from cmd 350's message field. */
+internal enum class UssdPoll { WAITING, TIMEOUT, OPERATOR_ERROR, REPLY }
+
+internal fun ussdPollOutcome(message: String?): UssdPoll =
+    when (message?.trim().orEmpty()) {
+        "" -> UssdPoll.WAITING
+        "507" -> UssdPoll.TIMEOUT
+        "506" -> UssdPoll.OPERATOR_ERROR
+        else -> UssdPoll.REPLY
+    }
+
 @Composable
 internal fun UssdCard(client: ModemClient) {
     val scope = rememberCoroutineScope()
@@ -1423,32 +1606,45 @@ internal fun UssdCard(client: ModemClient) {
             val result = withContext(Dispatchers.IO) {
                 client.getCmd(350, tr("پاسخ USSD"))
             }
-            // An error response is never shown as an operator reply.
-            if (!result.ok) {
-                response = ""
-                needReply = false
-                status = result.error ?: tr("خواندن پاسخ USSD ناموفق بود")
-                statusError = true
-                return
-            }
             val message = result.json?.optString("message").orEmpty()
-            when {
-                message.isEmpty() -> Unit // not ready yet, keep polling
-                message == "507" -> {
+            // 506/507 are specific operator statuses, reachable
+            // even if the transport layer judged the reply an
+            // error; check them before the generic failure.
+            when (ussdPollOutcome(message)) {
+                UssdPoll.WAITING -> {
+                    if (!result.ok) {
+                        response = ""
+                        needReply = false
+                        status = result.error
+                            ?: tr("خواندن پاسخ USSD ناموفق بود")
+                        statusError = true
+                        return
+                    }
+                    Unit // not ready yet, keep polling
+                }
+                UssdPoll.TIMEOUT -> {
                     response = ""
                     needReply = false
                     status = tr("مهلت پاسخ USSD تمام شد.")
                     statusError = true
                     return
                 }
-                message == "506" -> {
+                UssdPoll.OPERATOR_ERROR -> {
                     response = ""
                     needReply = false
                     status = tr("خطای USSD از طرف اپراتور.")
                     statusError = true
                     return
                 }
-                else -> {
+                UssdPoll.REPLY -> {
+                    if (!result.ok) {
+                        response = ""
+                        needReply = false
+                        status = result.error
+                            ?: tr("خواندن پاسخ USSD ناموفق بود")
+                        statusError = true
+                        return
+                    }
                     response = decodeUssdMessage(message)
                     needReply = result.json?.optString("need_reply") == "1"
                     status = null
@@ -1497,7 +1693,6 @@ internal fun UssdCard(client: ModemClient) {
             singleLine = true, enabled = !busy,
             modifier = Modifier.fillMaxWidth()
         )
-        Spacer(Modifier.height(10.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
                 onClick = {
@@ -1542,19 +1737,16 @@ internal fun UssdCard(client: ModemClient) {
             ) { Text(tr("لغو جلسه")) }
         }
         if (response.isNotEmpty()) {
-            Spacer(Modifier.height(12.dp))
             Text(tr("پاسخ اپراتور:"), fontWeight = FontWeight.Bold)
             Text(response, fontSize = 15.sp)
         }
         if (needReply) {
-            Spacer(Modifier.height(10.dp))
             OutlinedTextField(
                 value = reply, onValueChange = { reply = it.trim() },
                 label = { Text(tr("پاسخ تو")) },
                 singleLine = true, enabled = !busy,
                 modifier = Modifier.fillMaxWidth()
             )
-            Spacer(Modifier.height(8.dp))
             Button(
                 onClick = { confirmUssd = reply },
                 enabled = !busy && reply.isNotEmpty()
@@ -1684,7 +1876,6 @@ internal fun NetworkSystemTab(
             tr("ری‌استارت مودم حدود دو دقیقه طول می‌کشد و اینترنت خانه در این مدت قطع است."),
             color = Muted, fontSize = 13.sp
         )
-        Spacer(Modifier.height(10.dp))
         Button(
             onClick = { confirmReboot = true },
             enabled = !busy,

@@ -348,7 +348,7 @@ class LogicTest {
         )
         assertTrue(
             wifiAdvancedProblem(
-                base + ("maxNum" to "33"), loaded, false, null
+                base + ("maxNum" to "65"), loaded, false, null
             ) != null
         )
     }
@@ -359,5 +359,37 @@ class LogicTest {
         assertFalse(ModemClient.successCheck(27, JSONObject("{}"), true))
         assertTrue(ModemClient.successCheck(332, JSONObject("{}"), true))
         assertTrue(ModemClient.successCheck(17, JSONObject("{}"), true))
+    }
+}
+
+class WifiAdvanceDropdownTest {
+    @org.junit.Test fun countryAndChannelOptions() {
+        val countries = wifiCountryOptions()
+        org.junit.Assert.assertTrue(countries.contains("IR" to "IRAN"))
+        org.junit.Assert.assertTrue(countries.size == 114)
+        org.junit.Assert.assertEquals(
+            listOf("auto", "1", "13"),
+            listOf(wifiChannelOptions(false).first().first,
+                wifiChannelOptions(false)[1].first,
+                wifiChannelOptions(false).last().first)
+        )
+        org.junit.Assert.assertEquals(
+            listOf("auto","36","40","44","48","52","56","60","64","100","104","108","112","116","120","124","128","132","136","140"),
+            wifiChannelOptions(true).map { it.first }
+        )
+    }
+
+    @org.junit.Test fun workModeOptions() {
+        // Exact tmp_wlan_para.json tables captured 2026-12-27.
+        org.junit.Assert.assertEquals(
+            listOf("0" to "11b only","1" to "11g only","2" to "11n only","3" to "11b/g","4" to "11g/n","5" to "11b/n","6" to "11b/g/n","16" to "11g/n/ax"),
+            wifiWorkModeOptions(false)
+        )
+        org.junit.Assert.assertEquals(
+            listOf("7" to "11a only","8" to "11n only","9" to "11ac only","10" to "11a/n","11" to "11n/ac","12" to "11a/ac","13" to "11a/n/ac","17" to "11n/ac/ax","14" to "11n/ac/ax"),
+            wifiWorkModeOptions(true)
+        )
+        org.junit.Assert.assertEquals(114, wifiCountryOptions().size)
+        org.junit.Assert.assertTrue(wifiCountryOptions().contains("IR" to "IRAN"))
     }
 }

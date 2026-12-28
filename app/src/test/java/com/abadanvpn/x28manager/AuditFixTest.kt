@@ -195,7 +195,7 @@ class AuditFixTest {
         assertEquals(10, pciMaxNum("0"))
         assertEquals(10, pciMaxNum("junk"))
         assertEquals(5, pciMaxNum("5"))
-        assertEquals(listOf(1, 2), parsePciList("1,2", 503))
+        assertEquals(listOf(1L, 2L), parsePciList("1,2", 503))
         assertNull(parsePciList("1,1", 503))
     }
 

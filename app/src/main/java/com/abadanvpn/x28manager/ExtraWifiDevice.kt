@@ -68,9 +68,20 @@ private fun ro(key: String, label: String) = FField(key, label, FType.READONLY)
 private fun ch(key: String, label: String, vararg options: Pair<String, String>) =
     FField(key, label, FType.CHOICE, options = options.toList())
 
+/** Choice seeded with its first option when the modem sends ""
+ * (off-state forms: TR-369/SNMP/DDNS, capture 2026-12-28). */
+private fun chd(key: String, label: String, vararg options: Pair<String, String>) =
+    FField(
+        key, label, FType.CHOICE, options = options.toList(),
+        defaultValue = options.firstOrNull()?.first.orEmpty()
+    )
+
+// Selectable auth from tmp_wlan_para.json authentication[]
+// (captured 2026-12-27): OPEN/WPA2/WPA-WPA2/WPA3/WPA2-WPA3 only.
 private val authOptions = listOf(
-    "0" to "بدون رمز (Open)", "1" to "WPA-PSK", "2" to "WPA2-PSK",
-    "3" to "WPA/WPA2-PSK", "4" to "WPA3-PSK", "5" to "WPA2/WPA3-PSK", "6" to "WEP"
+    "0" to "بدون رمز (Open)",
+    "2" to "WPA2-PSK", "3" to "WPA/WPA2-PSK", "4" to "WPA3-PSK",
+    "5" to "WPA2/WPA3-PSK"
 )
 
 private val ipVersionOptions = arrayOf(
@@ -82,6 +93,10 @@ private fun norm(value: String?): String =
     Validators.normalizeDigits(value.orEmpty()).trim()
 
 private fun normInt(value: String?): Int? = norm(value).toIntOrNull()
+
+/** Unsigned user-input number: "+80" is invalid, never parsed into range. */
+private fun normUnsignedInt(value: String?): Int? =
+    Validators.parseUnsignedInt(value.orEmpty())
 
 /**
  * Text fields whose value is a credential, a name or a URL must never be
@@ -162,11 +177,8 @@ internal fun isValidIpv6Loose(value: String?): Boolean {
     return if (compressed) effective <= 7 else effective == 8
 }
 
-private fun isMulticastOrBroadcastMac(value: String?): Boolean {
-    if (!Validators.isValidMac(norm(value))) return true
-    val first = Validators.normalizeMac(norm(value)).substring(0, 2).toInt(16)
-    return first and 1 == 1 || Validators.normalizeMac(norm(value)) == "00:00:00:00:00:00"
-}
+private fun isMulticastOrBroadcastMac(value: String?): Boolean =
+    !Validators.isValidUnicastMac(norm(value))
 
 /**
  * Strict panel success: transport ok, no error indicators, the exact
@@ -193,11 +205,14 @@ private fun wifiSuccessOne(result: CmdResult): Boolean {
     return v == 1 || v == true || v?.toString() == "1"
 }
 
-private fun wifiSuccessTruthy(result: CmdResult): Boolean {
+internal fun wifiSuccessTruthy(result: CmdResult): Boolean {
     val json = wifiStrictBase(result) ?: return false
     if (!json.has("success")) return false
     val v = json.opt("success")
-    return v == true || (v is Number && v.toInt() != 0) || v?.toString() == "1"
+    // Panel truthy `success`: bool true, any non-zero number, and
+    // the string forms "1"/"true" (never "0"/"false").
+    return v == true || (v is Number && v.toDouble() != 0.0) ||
+        v?.toString()?.trim()?.lowercase() in setOf("1", "true")
 }
 
 private fun wifiMessageZero(result: CmdResult): Boolean {
@@ -267,7 +282,7 @@ internal fun esimNeutralNotice(result: CmdResult): Boolean {
 
 /**
  * Wi-Fi advanced validation. Changed values keep the panel ranges
- * (maxNum 1-32, thresholds -99..0 with connect >= eliminate);
+ * (maxNum 1..panel cap, thresholds -99..0 with connect >= eliminate);
  * a value still exactly as loaded never blocks saving just for
  * sitting outside an assumed range (txPower/channel/work-mode
  * shapes included) — it is resent unchanged. Absent thresholds
@@ -280,7 +295,9 @@ internal fun wifiAdvancedProblem(
     maxNumCap: Int?
 ): String? {
     fun unchanged(key: String): Boolean {
-        val loadedValue = loaded[key] ?: return false
+        // A field the panel did not send and the form left blank is
+        // unchanged too (e.g. absent bandWidth in older payloads).
+        val loadedValue = loaded[key] ?: return norm(values[key]).isEmpty()
         return norm(values[key]) == norm(loadedValue)
     }
     fun rangeProblem(
@@ -292,14 +309,21 @@ internal fun wifiAdvancedProblem(
         if (unchanged(key)) null
         else wifiRangeError(values, key, label, range, required)
 
+    if (values.values.any { it.startsWith("panel:") }) {
+        return tr("کد این گزینه در فایل‌های پنل نیست؛ برای جلوگیری از ارسال کد حدسی، ذخیره با این گزینه انجام نمی‌شود. گزینه‌ی دیگری انتخاب کن.")
+    }
     val channel = norm(values["channel"])
-    val channelNum = channel.toIntOrNull()
-    val maxNum = normInt(values["maxNum"])
-    return rangeProblem("maxNum", "حداکثر تعداد دستگاه متصل", 1..32, true)
-        ?: if (!unchanged("maxNum") && maxNumCap != null &&
-            maxNumCap in 1..32 && maxNum != null && maxNum > maxNumCap
-        ) tr("حداکثر تعداد دستگاه روی این فریمور %s است.").format(maxNumCap)
-        else rangeProblem("connectNum", "آستانه‌ی اتصال", -99..0, false)
+    val country = norm(values["countryCode"])
+    // dfsSwitch is stored inverted: "1" = DFS UI off.
+    val dfsAllowed = !is5g || norm(values["dfsSwitch"]) != "1"
+    val bandWidth = norm(values["bandWidth"])
+    val channelOptions = wifiChannelOptions(is5g, country, dfsAllowed, bandWidth)
+    val channelTouched = !(unchanged("channel") && unchanged("countryCode") &&
+        unchanged("dfsSwitch") && unchanged("bandWidth"))
+    return rangeProblem(
+        "maxNum", "حداکثر تعداد دستگاه متصل", 1..wifiMaxNumCap(maxNumCap), true
+    )
+        ?: rangeProblem("connectNum", "آستانه‌ی اتصال", -99..0, false)
         ?: rangeProblem(
             "eliminateNum", "آستانه‌ی حذف دستگاه ضعیف", -99..0, false
         )
@@ -317,19 +341,30 @@ internal fun wifiAdvancedProblem(
             !values["countryCode"].orEmpty().trim()
                 .matches(Regex("[A-Za-z]{2}|[A-Za-z0-9_/-]{1,16}"))
         ) tr("کد کشور معتبر نیست؛ همان مقدار فعلی پنل را نگه دار.")
-        else if (!unchanged("channel") && channel != "auto" &&
-            (channelNum == null ||
-                channelNum !in if (is5g) 32..177 else 1..14)
-        ) tr("کانال باید auto یا شماره‌ی کانال معتبر این باند باشد.")
+        // Channel must come from the selected country's list
+        // (tmp_wlan_para.json), with DFS/FR filtering applied.
+        else if (channelTouched &&
+            channelOptions.none { it.first == channel }
+        ) if (is5g && !dfsAllowed && wifiChannelOptions(
+                true, country, dfsAllowed = true, bandWidth = bandWidth
+            ).any { it.first == channel && it.second.contains("DFS") }
+        ) tr("کانال انتخابی DFS است ولی DFS خاموش است؛ کانال را auto یا غیر DFS کن.")
+        else tr("کانال انتخابی در لیست کانال‌های کشور انتخاب‌شده نیست؛ کانال را auto یا یکی از کانال‌های همان کشور کن.")
         else if (!unchanged("wifiWorkMode") &&
             (normInt(values["wifiWorkMode"]) == null ||
                 normInt(values["wifiWorkMode"])!! !in 0..99)
         ) tr("حالت کاری وای‌فای باید کد عددی فریمور باشد؛ همان مقدار فعلی را نگه دار.")
-        else if (is5g && values["dfsSwitch"] == "1" &&
-            !(unchanged("channel") && unchanged("dfsSwitch")) &&
-            channelNum != null &&
-            (channelNum in 52..64 || channelNum in 100..144)
-        ) tr("کانال انتخابی DFS است ولی DFS خاموش است؛ کانال را auto یا غیر DFS کن.")
+        // Bandwidth must be one the panel offers for this mode /
+        // channel / DFS state (160MHz only kept when already loaded,
+        // since tmp_wlan_para.json does not offer it on this firmware).
+        else if (bandWidth.isNotEmpty() &&
+            !(unchanged("bandWidth") && unchanged("wifiWorkMode") &&
+                unchanged("channel") && unchanged("dfsSwitch")) &&
+            wifiBandWidthOptions(
+                is5g, norm(values["wifiWorkMode"]), channel, dfsAllowed,
+                currentBandWidth = if (unchanged("bandWidth")) bandWidth else ""
+            ).none { it.first == bandWidth }
+        ) tr("پهنای باند انتخابی با حالت وای‌فای/کانال/DFS سازگار نیست؛ گزینه‌ی مجاز را انتخاب کن.")
         else null
 }
 
@@ -344,7 +379,8 @@ private suspend fun wifiInitError(client: ModemClient): String? {
 private fun WifiFieldRow(
     field: FField,
     values: MutableMap<String, String>,
-    enabled: Boolean = true
+    enabled: Boolean = true,
+    onChanged: (String, String) -> Unit = { _, _ -> }
 ) {
     val value = values[field.key].orEmpty()
     var showPassword by remember(field.key) { mutableStateOf(false) }
@@ -355,38 +391,32 @@ private fun WifiFieldRow(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Text(tr(field.label), modifier = Modifier.weight(1f))
+                Text(fieldLabel(field), modifier = Modifier.weight(1f))
                 Switch(checked = on, enabled = enabled, onCheckedChange = { checked ->
-                    values[field.key] = if (checked != field.invert) "1" else "0"
+                    val newValue = if (checked != field.invert) "1" else "0"
+                    values[field.key] = newValue
+                    onChanged(field.key, newValue)
                 })
             }
         }
-        FType.CHOICE -> {
-            Text(tr(field.label), color = Muted, fontSize = 13.sp)
-            Row(
-                modifier = Modifier.horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                field.options.forEach { (optValue, optLabel) ->
-                    FilterChip(
-                        selected = value == optValue,
-                        enabled = enabled,
-                        onClick = { values[field.key] = optValue },
-                        label = { Text(tr(optLabel)) },
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = Color(0xFF2563EB),
-                            selectedLabelColor = Color.White,
-                            containerColor = Color(0x99131E3A)
-                        )
-                    )
+        FType.CHOICE -> AppDropdown(
+                label = fieldLabel(field),
+                value = value,
+                options = field.options,
+                enabled = enabled,
+                onChange = {
+                    values[field.key] = it
+                    onChanged(field.key, it)
                 }
-            }
-        }
-        FType.READONLY -> KeyValueRow(field.label, value.ifEmpty { "-" })
+            )
+        FType.READONLY -> KeyValueRow(fieldLabel(field), value.ifEmpty { "-" })
         else -> OutlinedTextField(
             value = value,
-            onValueChange = { values[field.key] = it },
-            label = { Text(tr(field.label)) },
+            onValueChange = {
+                values[field.key] = it
+                onChanged(field.key, it)
+            },
+            label = { Text(fieldLabel(field)) },
             singleLine = true,
             enabled = enabled,
             visualTransformation = if (field.type == FType.PASSWORD && !showPassword)
@@ -400,7 +430,6 @@ private fun WifiFieldRow(
             modifier = Modifier.fillMaxWidth()
         )
     }
-    Spacer(Modifier.height(6.dp))
 }
 
 /** Default payload: postExtra + fields; passwords untrimmed, numericKeys as numbers. */
@@ -452,6 +481,28 @@ private fun wifiDefaultPayload(
 }
 
 /**
+ * True when saving ON would overwrite dependent fields the modem did
+ * not send. Saving OFF (only the switch is posted) is never blocked.
+ */
+internal fun switchOnMissingFields(
+    values: Map<String, String>,
+    loaded: JSONObject?,
+    switchKey: String?,
+    requiredKeys: Set<String>
+): Boolean {
+    if (switchKey == null || requiredKeys.isEmpty()) return false
+    if (sw01(values[switchKey]) != "1") return false
+    return requiredKeys.any { key ->
+        // Absent from the GET and still blank here: saving ON
+        // would write an invented blank/default over the stored
+        // value. A value the user actually entered is fine.
+        (loaded == null || !ModemClient.present(loaded, key) ||
+            !isScalarFieldValue(loaded.opt(key))) &&
+            values[key].orEmpty().isBlank()
+    }
+}
+
+/**
  * Local form card: save disabled until a successful load carrying the key
  * fields, strict success check, validator, conditional payload via
  * [buildPayload], numeric fields, reload delay (Wi-Fi 6s, Mesh-disable 60s)
@@ -485,7 +536,30 @@ private fun WifiFormCard(
     /** Skip the post-save reload (e.g. modem is rebooting). */
     skipReload: ((CmdResult, Map<String, String>) -> Boolean)? = null,
     /** Validator that also sees the loaded GET (caps, stored formats). */
-    validatorWithLoaded: ((Map<String, String>, JSONObject?) -> String?)? = null
+    validatorWithLoaded: ((Map<String, String>, JSONObject?) -> String?)? = null,
+    /**
+     * Extra keys that must be present (non-null, scalar) when the
+     * loaded GET says their section is enabled (Voice proxy/alternate/
+     * PDP, IPSec tunnel fields, digit rules). Without this a partial
+     * load would save defaults/"" over the stored conditional fields.
+     */
+    conditionalRequiredKeys: ((JSONObject) -> Set<String>)? = null,
+    /**
+     * Rebuild the rendered fields from current values + loaded GET
+     * (Wi-Fi advanced: channel list per country/DFS, bandwidth per
+     * mode, maxNum label with the panel cap). Load/required/payload
+     * still use [FormSpec.fields] keys.
+     */
+    dynamicFields: ((Map<String, String>, JSONObject?) -> List<FField>)? = null,
+    /** Panel side effects after a user edit (reset channel, force bw). */
+    onValueChange: ((String, String, MutableMap<String, String>) -> Unit)? = null,
+    /**
+     * Dependent keys that must have been loaded before the switch may
+     * be saved ON. When the modem omits them, turning OFF stays
+     * allowed (only the switch is posted), but saving ON is blocked
+     * instead of overwriting the stored fields with blanks/defaults.
+     */
+    onRequiredKeys: Set<String> = emptySet()
 ) {
     val scope = rememberCoroutineScope()
     val formKey = listOf(
@@ -515,10 +589,28 @@ private fun WifiFormCard(
         val required = requiredKeys ?: spec.fields
             .filter { it.type != FType.READONLY }
             .map { it.key }.toSet()
+        // Off-state (switch absent/"0", dependents omitted by the
+        // firmware) is a normal empty form, not a failed read;
+        // while ON every required field must be present.
+        val offState = formOffState(spec, json)
         loadedOk = result.ok && json != null &&
             !ModemClient.hasErrorIndicators(json) &&
-            // JSON null counts as absent, not as a loaded value.
-            required.all { ModemClient.present(json, it) }
+            // JSON null counts as absent, not as a loaded value, and
+            // a non-scalar (object/array) field value is malformed:
+            // optString() would turn it into JSON text a save writes back.
+            (offState || required.all {
+                ModemClient.present(json, it) &&
+                    isScalarFieldValue(json.opt(it))
+            }) &&
+            spec.fields.all { field ->
+                !ModemClient.present(json, field.key) ||
+                    isScalarFieldValue(json.opt(field.key))
+            } &&
+            formSwitchFieldsOk(spec, json) &&
+            (offState || conditionalRequiredKeys?.invoke(json)?.all {
+                ModemClient.present(json, it) &&
+                    isScalarFieldValue(json.opt(it))
+            } ?: true)
         locked = json != null && (
             sw01(json.optString("meshDisabled")) == "1" ||
                 json.optString("meshDisabled") == "true" ||
@@ -575,14 +667,19 @@ private fun WifiFormCard(
                 tr("این بخش الان قفل است (MESH روشن یا ویرایش توسط فریمور بسته است)؛ ذخیره غیرفعال است."),
                 color = Color(0xFFFCA5A5), fontSize = 13.sp
             )
-            Spacer(Modifier.height(6.dp))
         }
-        spec.fields.forEach {
-            WifiFieldRow(it, values, enabled = loadedOk && !busy && !locked)
-        }
+        (dynamicFields?.invoke(values.toMap(), loadedJson) ?: spec.fields)
+            .forEach { field ->
+                WifiFieldRow(
+                    field, values,
+                    enabled = loadedOk && !busy && !locked,
+                    onChanged = { key, newValue ->
+                        onValueChange?.invoke(key, newValue, values)
+                    }
+                )
+            }
         if (spec.note != null) {
             Text(tr(spec.note), color = Muted, fontSize = 13.sp)
-            Spacer(Modifier.height(6.dp))
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
@@ -591,6 +688,15 @@ private fun WifiFormCard(
                     val snapshot = values.toMap()
                     val problem = validator?.invoke(snapshot)
                         ?: validatorWithLoaded?.invoke(snapshot, loadedJson)
+                        ?: if (switchOnMissingFields(
+                                snapshot, loadedJson,
+                                spec.omitWhenSwitchOff, onRequiredKeys
+                            )
+                        ) {
+                            tr("بعضی فیلدهای این بخش از مودم خوانده نشد؛ روشن ذخیره‌کردنش ممکن است تنظیمات ذخیره‌شده را پاک کند. فقط خاموش‌کردن مجاز است؛ اول «خواندن دوباره» را بزن.")
+                        } else {
+                            null
+                        }
                     if (problem != null) {
                         status = problem
                         statusError = true
@@ -622,6 +728,15 @@ private fun WifiFormCard(
                 val snapshot = values.toMap()
                 val problem = validator?.invoke(snapshot)
                     ?: validatorWithLoaded?.invoke(snapshot, loadedJson)
+                    ?: if (switchOnMissingFields(
+                            snapshot, loadedJson,
+                            spec.omitWhenSwitchOff, onRequiredKeys
+                        )
+                    ) {
+                        tr("بعضی فیلدهای این بخش از مودم خوانده نشد؛ روشن ذخیره‌کردنش ممکن است تنظیمات ذخیره‌شده را پاک کند. فقط خاموش‌کردن مجاز است؛ اول «خواندن دوباره» را بزن.")
+                    } else {
+                        null
+                    }
                 if (problem != null) {
                     status = problem
                     statusError = true
@@ -638,6 +753,20 @@ private fun WifiFormCard(
                     }
                     val payload = buildPayload?.invoke(snapshot, loadedJson)
                         ?: wifiDefaultPayload(spec, snapshot, numericKeys)
+                    // Preserve scalar fields the modem sent that this
+                    // form does not model (real capture 2026-12-28:
+                    // wifiPMF, mppe, callWaitSw, mqtt topics, ...),
+                    // unless turning the feature off (panel posts
+                    // only the switch then).
+                    val omitKey = spec.omitWhenSwitchOff
+                    val turningOff = omitKey != null &&
+                        sw01(snapshot[omitKey]) != "1"
+                    if (!turningOff) {
+                        preservedUnknownFields(spec, loadedJson)
+                            .forEach { (k, v) ->
+                                if (!payload.has(k)) payload.put(k, v)
+                            }
+                    }
                     val result = withContext(Dispatchers.IO) {
                         client.postCmd(spec.cmd, spec.title, payload)
                     }
@@ -670,7 +799,7 @@ private fun wifiRangeError(
 ): String? {
     val raw = Validators.normalizeDigits(values[key].orEmpty()).trim()
     if (raw.isEmpty()) return if (required) tr("%s لازم است.").format(tr(label)) else null
-    val n = raw.toIntOrNull()
+    val n = Validators.parseUnsignedInt(raw)
     return if (n == null || n !in range)
         tr("%s باید عددی بین %s تا %s باشد.").format(tr(label), range.first, range.last)
     else null
@@ -711,16 +840,19 @@ private fun DynamicIndexedCard(
     extraSaveBlock: String? = null
 ) {
     val scope = rememberCoroutineScope()
-    val values = remember(title) { mutableStateMapOf<String, String>() }
-    var loadedJson by remember(title) { mutableStateOf<JSONObject?>(null) }
-    var loaded by remember(title) { mutableStateOf(false) }
-    var loadedOk by remember(title) { mutableStateOf(false) }
-    var count by remember(title) { mutableStateOf(0) }
-    var status by remember(title) { mutableStateOf<String?>(null) }
-    var statusError by remember(title) { mutableStateOf(false) }
-    var busy by remember(title) { mutableStateOf(false) }
-    var confirm by remember(title) { mutableStateOf(false) }
-    var loadGeneration by remember(title) { mutableStateOf(0) }
+    // Stable identity (cmd/index), never the translated title:
+    // a FA/EN switch must not reset the form or reload it.
+    val cardKey = listOf(cmd, indexBase, getExtra?.toString(), counterKey)
+    val values = remember(cardKey) { mutableStateMapOf<String, String>() }
+    var loadedJson by remember(cardKey) { mutableStateOf<JSONObject?>(null) }
+    var loaded by remember(cardKey) { mutableStateOf(false) }
+    var loadedOk by remember(cardKey) { mutableStateOf(false) }
+    var count by remember(cardKey) { mutableStateOf(0) }
+    var status by remember(cardKey) { mutableStateOf<String?>(null) }
+    var statusError by remember(cardKey) { mutableStateOf(false) }
+    var busy by remember(cardKey) { mutableStateOf(false) }
+    var confirm by remember(cardKey) { mutableStateOf(false) }
+    var loadGeneration by remember(cardKey) { mutableStateOf(0) }
 
     fun initIndex(i: Int, fromLoaded: Boolean) {
         fieldsFor(i).forEach { field ->
@@ -754,13 +886,41 @@ private fun DynamicIndexedCard(
         val fieldsOk = json != null && rawCount in 0..16 &&
             (indexBase until indexBase + rawCount).all { i ->
                 fieldsFor(i).all { field ->
-                    field.type == FType.READONLY ||
-                        ModemClient.present(json, field.key)
+                    // Present, non-null and scalar: an object/array
+                    // value would load as JSON text and save back.
+                    // Switches must also carry a known value: an
+                    // unknown one blocks saving, never reads as off.
+                    val scalarOk = if (field.type == FType.READONLY) {
+                        !ModemClient.present(json, field.key) ||
+                            isScalarFieldValue(json.opt(field.key))
+                    } else {
+                        ModemClient.present(json, field.key) &&
+                            isScalarFieldValue(json.opt(field.key))
+                    }
+                    val switchOk = field.type != FType.SWITCH ||
+                        !ModemClient.present(json, field.key) ||
+                        isKnownSwitchValue(json.opt(field.key)) ||
+                        // Empty-string switch = off on this firmware
+                        // (cmd 290 unconfigured slots, 2026-12-28).
+                        (json.opt(field.key) as? String)?.isBlank() == true
+                    scalarOk && switchOk
                 }
+            }
+        // Empty list (count 0, no indexed fields) is a normal state:
+        // firmware may omit the extra keys entirely (VLAN lanMark/
+        // supprtList on a modem with no VLAN, 2026-12-27). Present
+        // values must still be scalar; a non-empty list needs them all.
+        val emptyState = json != null && rawCount == 0 &&
+            requiredExtraKeys.all {
+                !ModemClient.present(json, it) ||
+                    isScalarFieldValue(json.opt(it))
             }
         loadedOk = result.ok && json != null &&
             !ModemClient.hasErrorIndicators(json) && counterOk &&
-            requiredExtraKeys.all { ModemClient.present(json, it) } &&
+            (emptyState || requiredExtraKeys.all {
+                ModemClient.present(json, it) &&
+                    isScalarFieldValue(json.opt(it))
+            }) &&
             fieldsOk &&
             !(requireNonEmptyCount && rawCount == 0)
         if (loadedOk) {
@@ -789,7 +949,7 @@ private fun DynamicIndexedCard(
         }
     }
 
-    LaunchedEffect(title) { load() }
+    LaunchedEffect(cardKey) { load() }
 
     if (!loaded) {
         SectionCard(title) { Text(tr("در حال خواندن از مودم…"), color = Muted) }
@@ -837,7 +997,6 @@ private fun DynamicIndexedCard(
         if (!allowAddRemove) StatusLine(status, statusError)
         if (extraSaveBlock != null) {
             Text(extraSaveBlock, color = Color(0xFFFCA5A5), fontSize = 13.sp)
-            Spacer(Modifier.height(6.dp))
         }
         (indexBase until indexBase + count).forEach { i ->
             val fields = fieldsFor(i)
@@ -850,7 +1009,6 @@ private fun DynamicIndexedCard(
         }
         if (note != null) {
             Text(tr(note), color = Muted, fontSize = 13.sp)
-            Spacer(Modifier.height(6.dp))
         }
         if (count == 0 && loadedOk) {
             // Empty list is a normal state (e.g. no extra LAN yet),
@@ -859,7 +1017,6 @@ private fun DynamicIndexedCard(
                 tr("موردی ثبت نشده است؛ با دکمه‌ی افزودن می‌توانی اضافه کنی."),
                 color = Muted, fontSize = 13.sp
             )
-            Spacer(Modifier.height(6.dp))
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
@@ -923,6 +1080,21 @@ private fun DynamicIndexedCard(
                     )
                     val payload = buildPayloadFor?.invoke(snapshot, count, loadedJson)
                         ?: wifiDefaultPayload(spec, snapshot, numericKeysFor(count))
+                    // Preserve captured fields the form does not model
+                    // (e.g. multi-APN CLAT), except indexed keys beyond
+                    // the current count (removed entries stay removed).
+                    val preserved = preservedUnknownFields(
+                        fields.map { it.key }.toSet(), loadedJson
+                    )
+                    preserved.forEach { (k, v) ->
+                        val suffix = k.takeLastWhile { it.isDigit() }
+                        val idx = suffix.toIntOrNull()
+                        if (!payload.has(k) &&
+                            (idx == null || idx < indexBase + count)
+                        ) {
+                            payload.put(k, v)
+                        }
+                    }
                     val result = withContext(Dispatchers.IO) {
                         client.postCmd(cmd, title, payload)
                     }
@@ -961,15 +1133,15 @@ private fun WifiRulesCard(
     validateAll: ((List<JSONObject>) -> String?)? = null
 ) {
     val scope = rememberCoroutineScope()
-    val rules = remember(cmd, title) { mutableStateListOf<JSONObject>() }
-    var loaded by remember(cmd, title) { mutableStateOf(false) }
-    var loadedOk by remember(cmd, title) { mutableStateOf(false) }
-    var status by remember(cmd, title) { mutableStateOf<String?>(null) }
-    var statusError by remember(cmd, title) { mutableStateOf(false) }
-    var busy by remember(cmd, title) { mutableStateOf(false) }
-    var confirmSave by remember(cmd, title) { mutableStateOf(false) }
-    var editingIndex by remember(cmd, title) { mutableStateOf<Int?>(null) }
-    var adding by remember(cmd, title) { mutableStateOf(false) }
+    val rules = remember(cmd, checkboxKey) { mutableStateListOf<JSONObject>() }
+    var loaded by remember(cmd, checkboxKey) { mutableStateOf(false) }
+    var loadedOk by remember(cmd, checkboxKey) { mutableStateOf(false) }
+    var status by remember(cmd, checkboxKey) { mutableStateOf<String?>(null) }
+    var statusError by remember(cmd, checkboxKey) { mutableStateOf(false) }
+    var busy by remember(cmd, checkboxKey) { mutableStateOf(false) }
+    var confirmSave by remember(cmd, checkboxKey) { mutableStateOf(false) }
+    var editingIndex by remember(cmd, checkboxKey) { mutableStateOf<Int?>(null) }
+    var adding by remember(cmd, checkboxKey) { mutableStateOf(false) }
 
     suspend fun load() {
         busy = true
@@ -981,7 +1153,7 @@ private fun WifiRulesCard(
         val hasNonObject = result.ok && datasArray == null
         loadedOk = result.ok && result.json != null &&
             !ModemClient.hasErrorIndicators(result.json) &&
-            datasArray != null
+            rulesCheckboxOk(datasArray, checkboxKey)
         if (loadedOk) {
             if (statusError) {
                 status = null
@@ -1007,7 +1179,7 @@ private fun WifiRulesCard(
         }
     }
 
-    LaunchedEffect(cmd, title) { load() }
+    LaunchedEffect(cmd, checkboxKey) { load() }
 
     SectionCard(title) {
         StatusLine(status, statusError)
@@ -1022,7 +1194,7 @@ private fun WifiRulesCard(
                 modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
             ) {
                 Checkbox(
-                    checked = rule.optBoolean(checkboxKey, true),
+                    checked = checkboxValueOrDefault(rule.opt(checkboxKey)),
                     onCheckedChange = { checked ->
                         rules[index] = JSONObject(rule.toString())
                             .put(checkboxKey, checked)
@@ -1040,7 +1212,6 @@ private fun WifiRulesCard(
                 ) { Text(tr("حذف"), color = Color(0xFFFCA5A5)) }
             }
         }
-        Spacer(Modifier.height(8.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(
                 onClick = { adding = true },
@@ -1156,17 +1327,25 @@ private fun WifiRuleEditDialog(
         onDismissRequest = onDismiss,
         title = { Text(tr(title)) },
         text = {
-            Column {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 StatusLine(error, true)
                 fields.forEachIndexed { index, field ->
-                    OutlinedTextField(
-                        value = values[index],
-                        onValueChange = { values[index] = it },
-                        label = { Text(tr(field.label)) },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Spacer(Modifier.height(8.dp))
+                    if (field.options.isNotEmpty()) {
+                        AppDropdown(
+                            label = field.label,
+                            value = values[index],
+                            options = field.options,
+                            onChange = { values[index] = it }
+                        )
+                    } else {
+                        OutlinedTextField(
+                            value = values[index],
+                            onValueChange = { values[index] = it },
+                            label = { Text(tr(field.label)) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
                 }
             }
         },
@@ -1192,24 +1371,27 @@ private fun WifiRuleEditDialog(
 @Composable
 internal fun AuxSsidCard(client: ModemClient, cmd: Int, subcmd: Int, title: String) {
     val scope = rememberCoroutineScope()
-    var loaded by remember(title) { mutableStateOf(false) }
-    var loadedOk by remember(title) { mutableStateOf(false) }
-    var mainOpen by remember(title) { mutableStateOf(false) }
-    var meshLocked by remember(title) { mutableStateOf(false) }
-    var ssidList by remember(title) { mutableStateOf<List<String>>(emptyList()) }
-    var wifiOpen by remember(title) { mutableStateOf(false) }
-    var broadcast by remember(title) { mutableStateOf(true) }
-    var ssid by remember(title) { mutableStateOf("") }
-    var loadedSsid by remember(title) { mutableStateOf("") }
-    var key by remember(title) { mutableStateOf("") }
-    var loadedKey by remember(title) { mutableStateOf("") }
-    var auth by remember(title) { mutableStateOf("5") }
-    var loadedAuth by remember(title) { mutableStateOf("5") }
-    var loadedBroadcast by remember(title) { mutableStateOf(true) }
-    var status by remember(title) { mutableStateOf<String?>(null) }
-    var statusError by remember(title) { mutableStateOf(false) }
-    var busy by remember(title) { mutableStateOf(false) }
-    var confirm by remember(title) { mutableStateOf(false) }
+    val cardKey = listOf("auxSsid", cmd, subcmd)
+    var loaded by remember(cardKey) { mutableStateOf(false) }
+    var loadedOk by remember(cardKey) { mutableStateOf(false) }
+    var mainOpen by remember(cardKey) { mutableStateOf(false) }
+    var meshLocked by remember(cardKey) { mutableStateOf(false) }
+    var ssidList by remember(cardKey) { mutableStateOf<List<String>>(emptyList()) }
+    var wifiOpen by remember(cardKey) { mutableStateOf(false) }
+    var broadcast by remember(cardKey) { mutableStateOf(true) }
+    var ssid by remember(cardKey) { mutableStateOf("") }
+    var loadedSsid by remember(cardKey) { mutableStateOf("") }
+    var key by remember(cardKey) { mutableStateOf("") }
+    var loadedKey by remember(cardKey) { mutableStateOf("") }
+    var auth by remember(cardKey) { mutableStateOf("5") }
+    var loadedAuth by remember(cardKey) { mutableStateOf("5") }
+    var cipher by remember(cardKey) { mutableStateOf("") }
+    var loadedCipher by remember(cardKey) { mutableStateOf("") }
+    var loadedBroadcast by remember(cardKey) { mutableStateOf(true) }
+    var status by remember(cardKey) { mutableStateOf<String?>(null) }
+    var statusError by remember(cardKey) { mutableStateOf(false) }
+    var busy by remember(cardKey) { mutableStateOf(false) }
+    var confirm by remember(cardKey) { mutableStateOf(false) }
 
     suspend fun load() {
         busy = true
@@ -1221,7 +1403,7 @@ internal fun AuxSsidCard(client: ModemClient, cmd: Int, subcmd: Int, title: Stri
         val result = withContext(Dispatchers.IO) {
             client.getCmd(
                 cmd, title,
-                JSONObject().put("subcmd", subcmd).put("methods", "GET")
+                JSONObject().put("subcmd", subcmd).put("methods", "GET").put("wifi_advance", 1)
             )
         }
         val json = result.json
@@ -1247,15 +1429,13 @@ internal fun AuxSsidCard(client: ModemClient, cmd: Int, subcmd: Int, title: Stri
             loadedKey = key
             auth = json.optString("authenticationType")
             loadedAuth = auth
+            cipher = json.optString("cipherSuite")
+            loadedCipher = cipher
             if (statusError) {
                 status = null
                 statusError = false
             }
-            val listObj = json.optJSONObject("ssidList")
-            ssidList = if (listObj == null) emptyList()
-            else listObj.keys().asSequence()
-                .filter { ModemClient.present(listObj, it) }
-                .map { b64Decode(listObj.optString(it)) }.toList()
+            ssidList = parseSsidList(json.opt("ssidList"))
         }
         busy = false
         loaded = true
@@ -1270,7 +1450,7 @@ internal fun AuxSsidCard(client: ModemClient, cmd: Int, subcmd: Int, title: Stri
         }
     }
 
-    LaunchedEffect(title) { load() }
+    LaunchedEffect(cardKey) { load() }
 
     SectionCard(title) {
         StatusLine(status, statusError)
@@ -1298,24 +1478,26 @@ internal fun AuxSsidCard(client: ModemClient, cmd: Int, subcmd: Int, title: Stri
             enabled = loadedOk && !busy && !meshLocked,
             modifier = Modifier.fillMaxWidth()
         )
-        Spacer(Modifier.height(6.dp))
-        Text(tr("نوع امنیت"), color = Muted, fontSize = 13.sp)
-        Row(
-            modifier = Modifier.horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            authOptions.forEach { (value, label) ->
-                FilterChip(
-                    selected = auth == value, onClick = { auth = value },
-                    enabled = loadedOk && !busy && !meshLocked,
-                    label = { Text(tr(label)) },
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = Color(0xFF2563EB),
-                        selectedLabelColor = Color.White,
-                        containerColor = Color(0x99131E3A)
-                    )
-                )
-            }
+        AppDropdown(
+            label = "نوع امنیت",
+            value = auth,
+            options = authOptions,
+            enabled = loadedOk && !busy && !meshLocked,
+            onChange = { auth = it }
+        )
+        if (cipher.isNotEmpty()) {
+            AppDropdown(
+                label = "رمزنگاری (Cipher)",
+                value = cipher,
+                options = listOf(
+                    "0" to "TKIP", "1" to "AES", "2" to "TKIP+AES"
+                ).let { base ->
+                    if (base.any { it.first == cipher }) base
+                    else base + (cipher to cipher)
+                },
+                enabled = loadedOk && !busy && !meshLocked,
+                onChange = { cipher = it }
+            )
         }
         if (auth != "0") {
             EyePasswordField(
@@ -1324,7 +1506,6 @@ internal fun AuxSsidCard(client: ModemClient, cmd: Int, subcmd: Int, title: Stri
                 enabled = loadedOk && !busy && !meshLocked
             )
         }
-        Spacer(Modifier.height(6.dp))
         Text(
             tr("شبکه‌ی دوم فقط وقتی کار می‌کند که رادیوی اصلی همان باند روشن باشد؛ ") + tr("ممکن است فریمور تو این SSID اضافه را فعال نکرده باشد."),
             color = Muted, fontSize = 13.sp
@@ -1334,7 +1515,6 @@ internal fun AuxSsidCard(client: ModemClient, cmd: Int, subcmd: Int, title: Stri
                 tr("رادیوی اصلی این باند خاموش است؛ شبکه‌ی دوم تا روشن شدن آن کار نمی‌کند."),
                 color = Color(0xFFFCA5A5), fontSize = 13.sp
             )
-            Spacer(Modifier.height(6.dp))
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
@@ -1415,6 +1595,12 @@ internal fun AuxSsidCard(client: ModemClient, cmd: Int, subcmd: Int, title: Stri
                             "authenticationType",
                             if (wifiOpen) auth else loadedAuth
                         )
+                    if (loadedCipher.isNotEmpty()) {
+                        payload.put(
+                            "cipherSuite",
+                            if (wifiOpen) cipher else loadedCipher
+                        )
+                    }
                     val result = withContext(Dispatchers.IO) {
                         client.postCmd(cmd, title, payload)
                     }
@@ -1432,36 +1618,327 @@ internal fun AuxSsidCard(client: ModemClient, cmd: Int, subcmd: Int, title: Stri
     }
 }
 
+/**
+ * Exact WlanPara.countryCode list from tmp_wlan_para.json
+ * captured from the user's modem 2026-12-27 (114 entries,
+ * IRAN -> "IR"). Unknown current value stays via fallback.
+ */
+internal fun wifiCountryOptions(): List<Pair<String, String>> = listOf(
+        "NONE" to "NONE", "CN" to "CHINA", "AL" to "ALBANIA", "AR" to "ARGENTINA",
+        "AM" to "ARMENIAN", "AT" to "AUSTRIA", "AZ" to "AZERBAIJAN", "BD" to "BANGLADESH",
+        "BH" to "BAHRAIN", "BY" to "BELARUS", "BE" to "BELGIUM", "BA" to "BOSNIA AND HERZEGOVINA",
+        "BR" to "BRAZIL", "BN" to "BRUNEI DARUSSALAM", "BG" to "BULGARIA", "CL" to "CHILE",
+        "CR" to "COSTA RICA", "HR" to "CROATIA", "CY" to "CYPRUS", "CZ" to "CZECH REPUBLIC",
+        "DK" to "DENMARK", "EC" to "ECUADOR", "EG" to "EGYPT", "SV" to "EL SALVADOR",
+        "EE" to "ESTONIA", "FI" to "FINLAND", "FR" to "FRANCE", "F2" to "FRENCH RESERVES",
+        "GE" to "GEORGIA", "DE" to "GERMANY", "GR" to "HELLAS", "HN" to "HONDURAS",
+        "HK" to "HONG KONG", "HU" to "HUNGARY", "IS" to "ICELAND", "IN" to "INDIA",
+        "ID" to "INDONESIA", "IR" to "IRAN", "IE" to "IRELAND", "IL" to "ISRAEL",
+        "IT" to "ITALY", "JM" to "JAMAICA", "JO" to "JORDAN", "KZ" to "KAZAKHSTAN",
+        "KE" to "KENYA", "KP" to "NORTH KOREA", "KR" to "SOUTH KOREA ROK", "K3" to "SOUTH KOREA ROC3",
+        "KW" to "KUWAIT", "LV" to "LATVIAN", "LB" to "LEBANON", "LI" to "LIECHTENSTEIN",
+        "LT" to "LITHUANIA", "LU" to "LUXEMBOURG", "MO" to "MACAO", "MK" to "MACEDONIA",
+        "MY" to "MALAYSIA", "MT" to "MALTA", "MC" to "MONACO", "MA" to "MOROCCO",
+        "NL" to "NETHERLANDS", "AN" to "NETHERLANDS ANTILLES", "NO" to "NORWAY", "OM" to "SULTANATE",
+        "PK" to "PAKISTAN", "PE" to "PERU", "PH" to "PHILIPPINES", "PL" to "POLAND",
+        "PT" to "PORTUGAL", "QA" to "QATAR", "RO" to "ROMANIA", "RU" to "RUSSIA",
+        "SA" to "SAUDI ARABIA", "CS" to "THE REPUBLIC OF MONTENEGRO", "SG" to "SINGAPORE", "SK" to "SLOVAKIA",
+        "SI" to "SLOVENIA", "ZA" to "SOUTH AFRICA", "ES" to "SPAIN", "LK" to "SRI LANKA",
+        "SE" to "SWEDEN", "CH" to "SWITZERLAND", "SY" to "SYRIA", "TH" to "THAILAND",
+        "TT" to "TRINIDAD AND TOBAGO", "TN" to "TUNISIA", "TR" to "TURKEY", "UA" to "UKRAINE",
+        "AE" to "THE UNITED ARAB EMIRATES", "A2" to "THE UNITED ARAB EMIRATES SPE", "GB" to "UNITED KINGDOM", "UY" to "URUGUAY",
+        "VN" to "VIETNAM", "YE" to "YEMEN", "ZW" to "ZIMBABWE", "JP" to "JAPAN",
+        "K2" to "SOUTH KOREA ROC2", "BZ" to "BELIZE", "BO" to "BOLIVIA", "NZ" to "NEW ZEALAND",
+        "VE" to "VENEZUELA, BOLIVIA", "CA" to "CANADA", "CO" to "COLUMBIA", "DO" to "DOMINICA",
+        "GT" to "GUATEMALA", "MX" to "MEXICO", "PA" to "PANAMA", "PR" to "PUERTO RICO",
+        "TW" to "TAIWAN", "US" to "U.S.A", "UZ" to "UZBEKISTAN", "DZ" to "ALGERIA",
+        "NG" to "NIGERIA", "AU" to "AUSTRALIA",
+    )
+
+/**
+ * Wi-Fi Mode dropdown: exact tmp_wlan_para.json wifiWorkMode
+ * tables captured 2026-12-27 (2.4G 11g/n/ax=16, 11b/g/n=6;
+ * 5G 11n/ac/ax=17 plus panel-JS-pushed 14, 11a/n/ac=13).
+ * No 11b/g/n/ax or 11ax option exists in the panel table.
+ */
+internal fun wifiWorkModeOptions(is5g: Boolean): List<Pair<String, String>> =
+    if (is5g) listOf(
+        "7" to "11a only", "8" to "11n only", "9" to "11ac only",
+        "10" to "11a/n", "11" to "11n/ac", "12" to "11a/ac",
+        "13" to "11a/n/ac", "17" to "11n/ac/ax",
+        // Panel JS pushes this duplicate label with value 14.
+        "14" to "11n/ac/ax"
+    ) else listOf(
+        "0" to "11b only", "1" to "11g only", "2" to "11n only",
+        "3" to "11b/g", "4" to "11g/n", "5" to "11b/n",
+        "6" to "11b/g/n", "16" to "11g/n/ax"
+    )
+
+/**
+ * Exact channel lists from tmp_wlan_para.json captured from the
+ * user's modem (2026-12-27): value to panel name; DFS channels
+ * carry "(DFS)" in the name, which is how the panel JS decides
+ * what to hide when DFS is off (name check, not number range —
+ * e.g. the NCC list shows 56/60/64 without a DFS tag).
+ */
+private val wifiChannelLists: Map<String, List<Pair<String, String>>> = mapOf(
+    "channel_2g_default" to listOf("auto" to "Auto", "1" to "1", "2" to "2", "3" to "3", "4" to "4", "5" to "5", "6" to "6", "7" to "7", "8" to "8", "9" to "9", "10" to "10", "11" to "11", "12" to "12", "13" to "13"),
+    "channel_2g_FCC_IC" to listOf("auto" to "Auto", "1" to "1", "2" to "2", "3" to "3", "4" to "4", "5" to "5", "6" to "6", "7" to "7", "8" to "8", "9" to "9", "10" to "10", "11" to "11"),
+    "channel_5g_default" to listOf("auto" to "Auto", "36" to "36", "40" to "40", "44" to "44", "48" to "48", "52" to "52(DFS)", "56" to "56(DFS)", "60" to "60(DFS)", "64" to "64(DFS)", "149" to "149", "153" to "153", "157" to "157", "161" to "161", "165" to "165"),
+    "channel_5g_fcc_global_world-wide" to listOf("auto" to "Auto", "36" to "36", "40" to "40", "44" to "44", "48" to "48", "52" to "52(DFS)", "56" to "56(DFS)", "60" to "60(DFS)", "64" to "64(DFS)", "100" to "100(DFS)", "104" to "104(DFS)", "108" to "108(DFS)", "112" to "112(DFS)", "116" to "116(DFS)", "136" to "136(DFS)", "140" to "140(DFS)", "149" to "149", "153" to "153", "157" to "157", "161" to "161", "165" to "165"),
+    "channel_5g_etsi_mkk_isreal" to listOf("auto" to "Auto", "36" to "36", "40" to "40", "44" to "44", "48" to "48", "52" to "52(DFS)", "56" to "56(DFS)", "60" to "60(DFS)", "64" to "64(DFS)", "100" to "100(DFS)", "104" to "104(DFS)", "108" to "108(DFS)", "112" to "112(DFS)", "116" to "116(DFS)", "120" to "120(DFS)", "124" to "124(DFS)", "128" to "128(DFS)", "132" to "132(DFS)", "136" to "136(DFS)", "140" to "140(DFS)"),
+    "channel_5g_ic" to listOf("auto" to "Auto", "36" to "36", "40" to "40", "44" to "44", "48" to "48", "52" to "52(DFS)", "56" to "56(DFS)", "60" to "60(DFS)", "64" to "64(DFS)", "149" to "149", "153" to "153", "157" to "157", "161" to "161"),
+    "channel_5g_ncc" to listOf("auto" to "Auto", "56" to "56", "60" to "60", "64" to "64", "100" to "100(DFS)", "104" to "104(DFS)", "108" to "108(DFS)", "112" to "112(DFS)", "116" to "116(DFS)", "136" to "136(DFS)", "140" to "140(DFS)", "149" to "149", "153" to "153", "157" to "157", "161" to "161", "165" to "165"),
+    "channel_5g_ng" to listOf("auto" to "Auto", "149" to "149", "153" to "153", "157" to "157", "161" to "161", "165" to "165"),
+    "channel_5g_russian" to listOf("auto" to "Auto", "36" to "36", "40" to "40", "44" to "44", "48" to "48", "52" to "52(DFS)", "56" to "56(DFS)", "60" to "60(DFS)", "64" to "64(DFS)", "132" to "132(DFS)", "136" to "136(DFS)", "140" to "140(DFS)", "149" to "149", "153" to "153", "157" to "157", "161" to "161", "165" to "165"),
+    "channel_5g_sa0476" to listOf("auto" to "Auto", "36" to "36", "40" to "40", "44" to "44", "48" to "48", "52" to "52(DFS)", "56" to "56(DFS)", "60" to "60(DFS)", "64" to "64(DFS)"),
+    "channel_5g_Malaysia" to listOf("auto" to "Auto", "36" to "36", "40" to "40", "44" to "44", "48" to "48", "52" to "52(DFS)", "56" to "56(DFS)", "60" to "60(DFS)", "64" to "64(DFS)", "100" to "100(DFS)", "104" to "104(DFS)", "108" to "108(DFS)", "112" to "112(DFS)", "116" to "116(DFS)", "120" to "120(DFS)", "124" to "124(DFS)", "128" to "128(DFS)", "149" to "149", "153" to "153", "157" to "157", "161" to "161"),
+    "channel_5g_PHILIPPINES" to listOf("auto" to "Auto", "36" to "36", "40" to "40", "44" to "44", "48" to "48", "52" to "52(DFS)", "56" to "56(DFS)", "60" to "60(DFS)", "64" to "64(DFS)", "100" to "100(DFS)", "104" to "104(DFS)", "108" to "108(DFS)", "112" to "112(DFS)", "116" to "116(DFS)", "120" to "120(DFS)", "124" to "124(DFS)", "128" to "128(DFS)", "132" to "132(DFS)", "136" to "136(DFS)", "140" to "140(DFS)", "144" to "144(DFS)", "149" to "149", "153" to "153", "157" to "157", "161" to "161", "165" to "165"),
+)
+
+/** Country code -> (channel_2g list, channel_5g list), tmp_wlan_para.json. */
+private val wifiCountryChannels: Map<String, Pair<String, String>> = mapOf(
+    "NONE" to ("channel_2g_default" to "channel_5g_default"), "CN" to ("channel_2g_default" to "channel_5g_default"), "AL" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"),
+    "AR" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "AM" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "AT" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"),
+    "AZ" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "BD" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "BH" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"),
+    "BY" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "BE" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "BA" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"),
+    "BR" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "BN" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "BG" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"),
+    "CL" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "CR" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "HR" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"),
+    "CY" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "CZ" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "DK" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"),
+    "EC" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "EG" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "SV" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"),
+    "EE" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "FI" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "FR" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"),
+    "F2" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "GE" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "DE" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"),
+    "GR" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "HN" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "HK" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"),
+    "HU" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "IS" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "IN" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"),
+    "ID" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "IR" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "IE" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"),
+    "IL" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "IT" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "JM" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"),
+    "JO" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "KZ" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "KE" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"),
+    "KP" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "KR" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "K3" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"),
+    "KW" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "LV" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "LB" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"),
+    "LI" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "LT" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "LU" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"),
+    "MO" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "MK" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "MY" to ("channel_2g_FCC_IC" to "channel_5g_Malaysia"),
+    "MT" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "MC" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "MA" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"),
+    "NL" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "AN" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "NO" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"),
+    "OM" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "PK" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "PE" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"),
+    "PH" to ("channel_2g_default" to "channel_5g_PHILIPPINES"), "PL" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "PT" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"),
+    "QA" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "RO" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "RU" to ("channel_2g_default" to "channel_5g_russian"),
+    "SA" to ("channel_2g_default" to "channel_5g_default"), "CS" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "SG" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"),
+    "SK" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "SI" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "ZA" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"),
+    "ES" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "LK" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "SE" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"),
+    "CH" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "SY" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "TH" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"),
+    "TT" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "TN" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "TR" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"),
+    "UA" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "AE" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "A2" to ("channel_2g_default" to "channel_5g_sa0476"),
+    "GB" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "UY" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "VN" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"),
+    "YE" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "ZW" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "JP" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"),
+    "K2" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "BZ" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "BO" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"),
+    "NZ" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "VE" to ("channel_2g_default" to "channel_5g_ng"), "CA" to ("channel_2g_default" to "channel_5g_fcc_global_world-wide"),
+    "CO" to ("channel_2g_default" to "channel_5g_fcc_global_world-wide"), "DO" to ("channel_2g_default" to "channel_5g_fcc_global_world-wide"), "GT" to ("channel_2g_default" to "channel_5g_fcc_global_world-wide"),
+    "MX" to ("channel_2g_FCC_IC" to "channel_5g_default"), "PA" to ("channel_2g_default" to "channel_5g_fcc_global_world-wide"), "PR" to ("channel_2g_default" to "channel_5g_fcc_global_world-wide"),
+    "TW" to ("channel_2g_default" to "channel_5g_ncc"), "US" to ("channel_2g_FCC_IC" to "channel_5g_fcc_global_world-wide"), "UZ" to ("channel_2g_default" to "channel_5g_fcc_global_world-wide"),
+    "DZ" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"), "NG" to ("channel_2g_default" to "channel_5g_ng"), "AU" to ("channel_2g_default" to "channel_5g_etsi_mkk_isreal"),
+)
+
+/**
+ * Channel options for the selected country, mirroring the panel JS
+ * (wlan24gAdvance/wlan5gAdvance channelChange + dfsChange):
+ * country -> its tmp_wlan_para.json list, unknown/blank country ->
+ * the band default list; FR additionally filters by bandwidth
+ * (40MHz drops 140, 80MHz drops 132-140, 160MHz drops 100-140);
+ * DFS off hides channels whose panel name contains "DFS".
+ */
+internal fun wifiChannelOptions(
+    is5g: Boolean,
+    countryCode: String,
+    dfsAllowed: Boolean = true,
+    bandWidth: String = ""
+): List<Pair<String, String>> {
+    val lists = wifiCountryChannels[countryCode.trim()]
+    val key = if (is5g) lists?.second else lists?.first
+    var options = wifiChannelLists[key]
+        ?: wifiChannelLists.getValue(
+            if (is5g) "channel_5g_default" else "channel_2g_default"
+        )
+    if (is5g && countryCode.trim() == "FR") {
+        options = when (bandWidth) {
+            "1" -> options.filter { it.first != "140" }
+            "3" -> options.filter {
+                it.first == "auto" ||
+                    (it.first.toIntOrNull() ?: 0).let { n -> n > 140 || n < 132 }
+            }
+            "4" -> options.filter {
+                it.first == "auto" ||
+                    (it.first.toIntOrNull() ?: 0).let { n -> n > 140 || n < 100 }
+            }
+            else -> options
+        }
+    }
+    if (is5g && !dfsAllowed) {
+        options = options.filter { !it.second.contains("DFS") }
+    }
+    return options
+}
+
+/** IRAN lists (the modem's country): 2.4G default 1-13, 5G ETSI 36-140. */
+internal fun wifiChannelOptions(is5g: Boolean): List<Pair<String, String>> =
+    wifiChannelOptions(is5g, "IR")
+
+/**
+ * Bandwidth options mirroring the panel JS bandWidthOption:
+ * 2.4G modes 11b/11g/11b-g (0/1/3) force 20MHz only, otherwise the
+ * tmp_wlan_para.json list (20=0, 20/40=2, 40=1). 5G modes 2/7 or
+ * channel 165 force 20MHz only; modes 11n/11a-n (8/10) allow
+ * 20/40MHz; DFS off allows 20/40/80MHz; otherwise the tmp list
+ * (20=0, 40=1, 80=3). tmp_wlan_para.json on this firmware has no
+ * 160MHz (4), so it is never offered as a new choice — it only
+ * stays listed when it is already the loaded value, so it displays
+ * as 160MHz and can be kept instead of showing a bare "4".
+ */
+internal fun wifiBandWidthOptions(
+    is5g: Boolean,
+    wifiWorkMode: String,
+    channel: String,
+    dfsAllowed: Boolean,
+    currentBandWidth: String = ""
+): List<Pair<String, String>> {
+    if (!is5g) {
+        return if (wifiWorkMode in setOf("0", "1", "3")) {
+            listOf("0" to "20MHz")
+        } else {
+            listOf("0" to "20MHz", "2" to "20/40MHz", "1" to "40MHz")
+        }
+    }
+    val base = when {
+        wifiWorkMode in setOf("2", "7") || channel == "165" ->
+            listOf("0" to "20MHz")
+        wifiWorkMode in setOf("8", "10") ->
+            listOf("0" to "20MHz", "1" to "40MHz")
+        else -> listOf("0" to "20MHz", "1" to "40MHz", "3" to "80MHz")
+    }
+    return if (currentBandWidth == "4" && base.size == 3) {
+        base + ("4" to "160MHz")
+    } else {
+        base
+    }
+}
+
+/** Panel maxNum cap: maxNumLimit/maxNum24Limit, else the JS default 32. */
+internal fun wifiMaxNumCap(panelCap: Int?): Int =
+    panelCap?.takeIf { it > 0 } ?: 32
+
+/**
+ * Panel side effects of a user edit on the Wi-Fi advanced form
+ * (bandWidthOption computed + channelChange/dfsChange): forcing
+ * bandwidth for the mode/channel/DFS state, and resetting a channel
+ * that fell out of the selected country's (DFS/FR-filtered) list
+ * back to auto. Loaded values are never adjusted here — this only
+ * runs on an actual user change.
+ */
+internal fun wifiAdjustAdvanced(
+    values: MutableMap<String, String>,
+    is5g: Boolean,
+    changedKey: String
+) {
+    if (changedKey !in setOf(
+            "countryCode", "dfsSwitch", "bandWidth", "wifiWorkMode", "channel"
+        )
+    ) return
+    val mode = norm(values["wifiWorkMode"])
+    val dfsAllowed = !is5g || norm(values["dfsSwitch"]) != "1"
+    if (!is5g) {
+        if (mode in setOf("0", "1", "3")) values["bandWidth"] = "0"
+    } else {
+        when {
+            mode in setOf("2", "7") || norm(values["channel"]) == "165" ->
+                values["bandWidth"] = "0"
+            mode in setOf("8", "10") &&
+                norm(values["bandWidth"]) in setOf("3", "4") ->
+                values["bandWidth"] = "0"
+            !dfsAllowed && norm(values["bandWidth"]) == "4" ->
+                values["bandWidth"] = "3"
+        }
+    }
+    val options = wifiChannelOptions(
+        is5g, norm(values["countryCode"]), dfsAllowed, norm(values["bandWidth"])
+    )
+    if (options.none { it.first == norm(values["channel"]) }) {
+        values["channel"] = "auto"
+    }
+}
+
 /** Wi-Fi advanced page: cmd 230 (2.4G) / 231 (5G). */
 @Composable
 internal fun WifiAdvancedCard(client: ModemClient, cmd: Int, title: String, is5g: Boolean) {
-    val bandWidthOptions = if (is5g) arrayOf(
-        "0" to "20MHz", "1" to "40MHz", "3" to "80MHz", "4" to "160MHz"
-    ) else arrayOf(
-        "0" to "20MHz", "1" to "40MHz", "2" to "20/40MHz"
-    )
-    val fields = mutableListOf(
-        // Panel resends wifiOpen but has no switch for it on this page.
-        ro("wifiOpen", "رادیوی این باند (۱=روشن؛ اینجا قابل تغییر نیست)"),
-        sw("performance", "حالت کارایی بالا (Performance)"),
-        sw("wifiwmm", "WMM"),
-        tx("txPower", "قدرت ارسال (همان مقدار فعلی پنل)"),
-        tx("countryCode", "کد کشور (همان مقدار فعلی پنل)"),
-        tx("channel", "کانال (auto یا شماره کانال)"),
-        tx("wifiWorkMode", "حالت کاری وای‌فای (کد فریمور)"),
-        ch("bandWidth", "پهنای باند کانال", *bandWidthOptions),
-        nm("maxNum", "حداکثر تعداد دستگاه متصل (۱ تا ۳۲)"),
-        nm("connectNum", "آستانه‌ی اتصال ( ‎-۹۹ تا ۰)"),
-        nm("eliminateNum", "آستانه‌ی حذف دستگاه ضعیف ( ‎-۹۹ تا ۰)")
-    )
-    if (is5g) {
-        // Panel inverts dfsSwitch: UI on <=> stored "0".
-        fields.add(sw("dfsSwitch", "کانال‌های DFS مجاز باشند", invert = true))
+    // Fields depend on current values, like the panel page: channel
+    // list per selected country (+DFS/FR filtering), bandwidth per
+    // Wi-Fi mode/channel/DFS, maxNum label with the panel cap
+    // (maxNumLimit/maxNum24Limit from the GET, else 32).
+    fun fieldsFor(values: Map<String, String>, json: JSONObject?): List<FField> {
+        val dfsAllowed = !is5g || norm(values["dfsSwitch"]) != "1"
+        val cap = wifiMaxNumCap(
+            normInt(json?.optString(if (is5g) "maxNumLimit" else "maxNum24Limit"))
+        )
+        val capLabel = if (Lang.en) cap.toString()
+        else cap.toString().map { ch -> if (ch in '0'..'9') '۰' + (ch - '0') else ch }
+            .joinToString("")
+        val fields = mutableListOf(
+            sw("performance", "حالت کارایی بالا (Performance)"),
+            sw("wifiwmm", "WMM"),
+            ch(
+                "txPower", "قدرت ارسال (همان مقدار فعلی پنل)",
+                "100" to "100%", "70" to "70%", "50" to "50%", "35" to "35%", "15" to "15%"
+            ),
+            FField(
+                "countryCode", "کد کشور (همان مقدار فعلی پنل)",
+                FType.CHOICE, options = wifiCountryOptions()
+            )
+        )
+        if (is5g) {
+            // Panel inverts dfsSwitch: UI on <=> stored "0".
+            fields.add(sw("dfsSwitch", "کانال‌های DFS مجاز باشند", invert = true))
+        }
+        fields += listOf(
+            FField(
+                "channel", "کانال (auto یا شماره کانال)",
+                FType.CHOICE,
+                options = wifiChannelOptions(
+                    is5g, norm(values["countryCode"]), dfsAllowed,
+                    norm(values["bandWidth"])
+                )
+            ),
+            FField(
+                "wifiWorkMode", "حالت وای‌فای (Wi-Fi Mode)",
+                FType.CHOICE, options = wifiWorkModeOptions(is5g)
+            ),
+            FField(
+                "bandWidth", "پهنای باند کانال", FType.CHOICE,
+                options = wifiBandWidthOptions(
+                    is5g, norm(values["wifiWorkMode"]),
+                    norm(values["channel"]), dfsAllowed,
+                    currentBandWidth = norm(values["bandWidth"])
+                )
+            ),
+            FField(
+                "maxNum", "حداکثر تعداد دستگاه متصل (۱ تا %s)",
+                FType.NUMBER, labelArg = capLabel
+            ),
+            nm("connectNum", "آستانه‌ی اتصال ( ‎-۹۹ تا ۰)"),
+            nm("eliminateNum", "آستانه‌ی حذف دستگاه ضعیف ( ‎-۹۹ تا ۰)"),
+            sw("wifiPMF", "PMF (حفاظت فریم مدیریتی)"),
+            tx("apIsolateSw", "جداسازی دستگاه‌ها (AP Isolation)"),
+            tx("domainEdit", "دامنه‌ی وای‌فای (domainEdit)")
+        )
+        return fields
     }
+    val fields = fieldsFor(emptyMap(), null)
+    // wifiOpen is resent on save but never edited here. It is a
+    // required hidden switch field: a missing/unknown value blocks
+    // saving instead of being sent as "0" (radio off). The dynamic
+    // field list below does not render it.
+    val specFields = fields + sw("wifiOpen", "وضعیت رادیو")
     WifiFormCard(
         client,
         FormSpec(
-            title = title, cmd = cmd, fields = fields,
+            title = title, cmd = cmd, fields = specFields,
             getExtra = JSONObject().put("methods", "GET"),
             note = tr("تغییر کانال یا پهنای باند دستگاه‌های متصل را لحظه‌ای قطع می‌کند. ") + tr("آستانه‌ی اتصال باید بزرگ‌تر یا مساوی آستانه‌ی حذف باشد.")
         ),
@@ -1480,13 +1957,18 @@ internal fun WifiAdvancedCard(client: ModemClient, cmd: Int, title: String, is5g
                 )
             )
         },
+        dynamicFields = { values, json -> fieldsFor(values, json) },
+        onValueChange = { key, _, values ->
+            wifiAdjustAdvanced(values, is5g, key)
+        },
         // performance/wifiwmm/countryCode and the connect/eliminate
         // thresholds are optional: some firmware omits them, and
         // saving must not invent values for them.
-        requiredKeys = fields.map { it.key }.toSet() -
+        requiredKeys = specFields.map { it.key }.toSet() -
             setOf(
                 "performance", "wifiwmm", "countryCode",
-                "connectNum", "eliminateNum"
+                "connectNum", "eliminateNum",
+                "wifiPMF", "apIsolateSw", "domainEdit"
             ),
         successCheck = { wifiMessageZero(it) },
         reloadDelayMs = 6000,
@@ -1504,7 +1986,11 @@ internal fun WifiAdvancedCard(client: ModemClient, cmd: Int, title: String, is5g
             val payload = wifiDefaultPayload(
                 FormSpec(title = title, cmd = cmd, fields = fields),
                 adjusted, emptySet()
-            ).put("wifiOpen", sw01(json?.optString("wifiOpen")))
+            ).put(
+                // Loaded, known value only (required gate above);
+                // never an invented "0".
+                "wifiOpen", sw01(values["wifiOpen"])
+            )
             // Omit optional fields the panel did not send, unless the
             // user explicitly set them here.
             listOf("performance", "wifiwmm", "countryCode").forEach { key ->
@@ -1532,6 +2018,7 @@ internal fun WifiPowerCard(client: ModemClient) {
     var loaded by remember { mutableStateOf(false) }
     var loadedOk by remember { mutableStateOf(false) }
     var power by remember { mutableStateOf("15") }
+    var power5 by remember { mutableStateOf("15") }
     var meshLocked by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf<String?>(null) }
     var statusError by remember { mutableStateOf(false) }
@@ -1553,6 +2040,7 @@ internal fun WifiPowerCard(client: ModemClient) {
         if (loadedOk) {
             // Current value is loaded first, so txPower5g is never sent empty.
             power = norm(result.json?.optString("txPower"))
+            power5 = norm(result.json?.optString("txPower5g")).ifEmpty { power }
             if (statusError) {
                 status = null
                 statusError = false
@@ -1574,32 +2062,32 @@ internal fun WifiPowerCard(client: ModemClient) {
             Text(tr("در حال خواندن از مودم…"), color = Muted)
             return@SectionCard
         }
-        Text(tr("محدوده‌ی پوشش هر دو باند"), color = Muted, fontSize = 13.sp)
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            val options = listOf("15" to "کم", "50" to "متوسط", "100" to "زیاد")
+        AppDropdown(
+            label = "محدوده‌ی پوشش ۲٫۴ گیگاهرتز",
+            value = power,
+            options = listOf("15" to "کم", "50" to "متوسط", "100" to "زیاد")
                 .let { base ->
                     if (base.any { it.first == power }) base
                     else base + (power to power)
-                }
-            options.forEach { (value, label) ->
-                FilterChip(
-                    selected = power == value,
-                    enabled = loadedOk && !busy && !meshLocked,
-                    onClick = { power = value },
-                    label = { Text(tr(label)) },
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = Color(0xFF2563EB),
-                        selectedLabelColor = Color.White,
-                        containerColor = Color(0x99131E3A)
-                    )
-                )
-            }
-        }
+                },
+            enabled = loadedOk && !busy && !meshLocked,
+            onChange = { power = it }
+        )
+        AppDropdown(
+            label = "محدوده‌ی پوشش ۵ گیگاهرتز",
+            value = power5,
+            options = listOf("15" to "کم", "50" to "متوسط", "100" to "زیاد")
+                .let { base ->
+                    if (base.any { it.first == power5 }) base
+                    else base + (power5 to power5)
+                },
+            enabled = loadedOk && !busy && !meshLocked,
+            onChange = { power5 = it }
+        )
         Text(
-            tr("پنل هر دو باند را با یک مقدار تنظیم می‌کند."),
+            tr("پنل هر دو باند را با یک مقدار تنظیم می‌کند؛ اینجا هر باند جدا قابل تنظیم است و مقدار فعلی هر دو از مودم خوانده می‌شود."),
             color = Muted, fontSize = 13.sp
         )
-        Spacer(Modifier.height(6.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
                 onClick = { confirm = true },
@@ -1631,7 +2119,7 @@ internal fun WifiPowerCard(client: ModemClient) {
                         client.postCmd(
                             411, tr("پوشش وای‌فای (قدرت آنتن)"),
                             JSONObject().put("txPower", power)
-                                .put("txPower5g", power)
+                                .put("txPower5g", power5)
                         )
                     }
                     busy = false
@@ -1665,21 +2153,22 @@ internal fun TpcCard(client: ModemClient) {
 @Composable
 internal fun WpsCard(client: ModemClient, subcmd: Int, title: String) {
     val scope = rememberCoroutineScope()
+    val cardKey = listOf("wps", subcmd)
     val switchKey = if (subcmd == 0) "wlan2g_wps_switch" else "wlan5g_wps_switch"
-    var loaded by remember(title) { mutableStateOf(false) }
-    var loadedOk by remember(title) { mutableStateOf(false) }
-    var wifiOpen by remember(title) { mutableStateOf(false) }
-    var wpsBlocked by remember(title) { mutableStateOf(false) }
-    var wpsOn by remember(title) { mutableStateOf(false) }
-    var savedWpsOn by remember(title) { mutableStateOf(false) }
-    var meshLocked by remember(title) { mutableStateOf(false) }
-    var pollJob by remember(title) { mutableStateOf<Job?>(null) }
-    var pin by remember(title) { mutableStateOf("") }
-    var randomPin by remember(title) { mutableStateOf("") }
-    var status by remember(title) { mutableStateOf<String?>(null) }
-    var statusError by remember(title) { mutableStateOf(false) }
-    var busy by remember(title) { mutableStateOf(false) }
-    var pendingAction by remember(title) { mutableStateOf<String?>(null) }
+    var loaded by remember(cardKey) { mutableStateOf(false) }
+    var loadedOk by remember(cardKey) { mutableStateOf(false) }
+    var wifiOpen by remember(cardKey) { mutableStateOf(false) }
+    var wpsBlocked by remember(cardKey) { mutableStateOf(false) }
+    var wpsOn by remember(cardKey) { mutableStateOf(false) }
+    var savedWpsOn by remember(cardKey) { mutableStateOf(false) }
+    var meshLocked by remember(cardKey) { mutableStateOf(false) }
+    var pollJob by remember(cardKey) { mutableStateOf<Job?>(null) }
+    var pin by remember(cardKey) { mutableStateOf("") }
+    var randomPin by remember(cardKey) { mutableStateOf("") }
+    var status by remember(cardKey) { mutableStateOf<String?>(null) }
+    var statusError by remember(cardKey) { mutableStateOf(false) }
+    var busy by remember(cardKey) { mutableStateOf(false) }
+    var pendingAction by remember(cardKey) { mutableStateOf<String?>(null) }
 
     suspend fun load() {
         busy = true
@@ -1767,7 +2256,7 @@ internal fun WpsCard(client: ModemClient, subcmd: Int, title: String) {
         }
     }
 
-    LaunchedEffect(title) { load() }
+    LaunchedEffect(cardKey) { load() }
 
     fun run(action: String) {
         busy = true
@@ -1863,7 +2352,6 @@ internal fun WpsCard(client: ModemClient, subcmd: Int, title: String) {
                     color = Muted, fontSize = 13.sp
                 )
             }
-            Spacer(Modifier.height(6.dp))
         }
         Button(
             onClick = { pendingAction = "switch" },
@@ -1874,14 +2362,12 @@ internal fun WpsCard(client: ModemClient, subcmd: Int, title: String) {
         ) {
             Text(tr("ذخیره‌ی وضعیت WPS"))
         }
-        Spacer(Modifier.height(10.dp))
         EyePasswordField(
             value = pin, onValueChange = { pin = it },
             label = tr("PIN هشت‌رقمی دستگاه"),
             enabled = loadedOk && !busy && savedWpsOn && wpsOn == savedWpsOn &&
                 wifiOpen && !wpsBlocked && !meshLocked
         )
-        Spacer(Modifier.height(6.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
                 onClick = { pendingAction = "pin" },
@@ -1897,7 +2383,6 @@ internal fun WpsCard(client: ModemClient, subcmd: Int, title: String) {
                 Text(tr("اتصال دکمه‌ای (PBC)"))
             }
         }
-        Spacer(Modifier.height(6.dp))
         OutlinedButton(
             onClick = { pendingAction = "random" },
             enabled = !busy && loadedOk && savedWpsOn && wpsOn == savedWpsOn &&
@@ -1955,21 +2440,22 @@ internal fun WpsCard(client: ModemClient, subcmd: Int, title: String) {
 @Composable
 internal fun WifiMacListCard(client: ModemClient, subcmd: String, title: String) {
     val scope = rememberCoroutineScope()
+    val cardKey = listOf("wifiMacList", subcmd)
     // Triple(mac, remark, raw entry) so unknown fields survive.
-    val entries = remember(title) {
+    val entries = remember(cardKey) {
         mutableStateListOf<Triple<String, String, JSONObject?>>()
     }
-    var loadedDatas by remember(title) { mutableStateOf<JSONObject?>(null) }
-    var loaded by remember(title) { mutableStateOf(false) }
-    var loadedOk by remember(title) { mutableStateOf(false) }
-    var mode by remember(title) { mutableStateOf("close") }
-    var meshLocked by remember(title) { mutableStateOf(false) }
-    var newMac by remember(title) { mutableStateOf("") }
-    var newRemark by remember(title) { mutableStateOf("") }
-    var status by remember(title) { mutableStateOf<String?>(null) }
-    var statusError by remember(title) { mutableStateOf(false) }
-    var busy by remember(title) { mutableStateOf(false) }
-    var confirm by remember(title) { mutableStateOf(false) }
+    var loadedDatas by remember(cardKey) { mutableStateOf<JSONObject?>(null) }
+    var loaded by remember(cardKey) { mutableStateOf(false) }
+    var loadedOk by remember(cardKey) { mutableStateOf(false) }
+    var mode by remember(cardKey) { mutableStateOf("close") }
+    var meshLocked by remember(cardKey) { mutableStateOf(false) }
+    var newMac by remember(cardKey) { mutableStateOf("") }
+    var newRemark by remember(cardKey) { mutableStateOf("") }
+    var status by remember(cardKey) { mutableStateOf<String?>(null) }
+    var statusError by remember(cardKey) { mutableStateOf(false) }
+    var busy by remember(cardKey) { mutableStateOf(false) }
+    var confirm by remember(cardKey) { mutableStateOf(false) }
 
     suspend fun load() {
         busy = true
@@ -2024,7 +2510,7 @@ internal fun WifiMacListCard(client: ModemClient, subcmd: String, title: String)
         }
     }
 
-    LaunchedEffect(title) { load() }
+    LaunchedEffect(cardKey) { load() }
 
     SectionCard(title) {
         StatusLine(status, statusError)
@@ -2032,25 +2518,16 @@ internal fun WifiMacListCard(client: ModemClient, subcmd: String, title: String)
             Text(tr("در حال خواندن از مودم…"), color = Muted)
             return@SectionCard
         }
-        Text(tr("حالت لیست"), color = Muted, fontSize = 13.sp)
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            listOf(
-                "close" to "خاموش", "allow" to "لیست سفید (فقط این‌ها)",
-                "deny" to "لیست سیاه (به‌جز این‌ها)"
-            ).forEach { (value, label) ->
-                FilterChip(
-                    selected = mode == value, onClick = { mode = value },
-                    enabled = loadedOk && !busy && !meshLocked,
-                    label = { Text(tr(label)) },
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = Color(0xFF2563EB),
-                        selectedLabelColor = Color.White,
-                        containerColor = Color(0x99131E3A)
-                    )
-                )
-            }
-        }
-        Spacer(Modifier.height(6.dp))
+        AppDropdown(
+            label = "حالت لیست",
+            value = mode,
+            options = listOf(
+                "close" to "خاموش", "deny" to "لیست سیاه (به‌جز این‌ها)",
+                "allow" to "لیست سفید (فقط این‌ها)"
+            ),
+            enabled = loadedOk && !busy && !meshLocked,
+            onChange = { mode = it }
+        )
         val invalidEntries = entries.any { (mac, remark, _) ->
             isMulticastOrBroadcastMac(mac) || remark.length > 50
         } || entries.map { it.first.uppercase() }.distinct().size != entries.size
@@ -2059,7 +2536,6 @@ internal fun WifiMacListCard(client: ModemClient, subcmd: String, title: String)
                 tr("در لیست خوانده‌شده مک‌آدرس نامعتبر، چندپخشی/همگانی یا تکراری هست؛ اول آن را حذف کن تا ذخیره فعال شود."),
                 color = Color(0xFFFCA5A5), fontSize = 13.sp
             )
-            Spacer(Modifier.height(6.dp))
         }
         if (entries.isEmpty()) Text(tr("مک‌آدرسی ثبت نشده است."), color = Muted)
         entries.forEachIndexed { index, (mac, remark, _) ->
@@ -2082,14 +2558,12 @@ internal fun WifiMacListCard(client: ModemClient, subcmd: String, title: String)
             enabled = loadedOk && !busy && !meshLocked,
             modifier = Modifier.fillMaxWidth()
         )
-        Spacer(Modifier.height(6.dp))
         OutlinedTextField(
             value = newRemark, onValueChange = { newRemark = it },
             label = { Text(tr("توضیح (اختیاری)")) }, singleLine = true,
             enabled = loadedOk && !busy && !meshLocked,
             modifier = Modifier.fillMaxWidth()
         )
-        Spacer(Modifier.height(6.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(
                 onClick = {
@@ -2309,7 +2783,6 @@ internal fun WifiQrCard(client: ModemClient, cmd: Int) {
             Text(tr(label), color = Muted, fontSize = 13.sp)
             if (payload.startsWith("WIFI:")) {
                 QrImage(payload)
-                Spacer(Modifier.height(6.dp))
                 var showQrText by remember(payload) { mutableStateOf(false) }
                 Text(
                     if (showQrText) payload else tr("متن QR (حاوی رمز) مخفی است."),
@@ -2343,12 +2816,10 @@ internal fun WifiQrCard(client: ModemClient, cmd: Int) {
                     fontSize = 14.sp, color = Muted
                 )
             }
-            Spacer(Modifier.height(8.dp))
         }
         OutlinedButton(onClick = { scope.launch { load() } }, enabled = !busy) {
             Text(tr("خواندن دوباره"))
         }
-        Spacer(Modifier.height(6.dp))
         Text(
             tr("با دوربین گوشی این کد را اسکن کن تا به وای‌فای وصل شوی؛ رمز وای‌فای داخلش هست، مراقب اشتراک‌گذاری‌اش باش."),
             color = Muted, fontSize = 13.sp
@@ -2440,6 +2911,27 @@ internal fun NfcCard(client: ModemClient) {
 
 // ---------------------------------------------------------- Device settings
 
+/**
+ * Configured VLAN count from a cmd 290 answer. Real capture
+ * 2026-12-28: the firmware always sends all 16 indexed slots;
+ * unconfigured ones carry vlanId:"" (slots 0-3 with panel template
+ * defaults, 4-15 fully empty) and lanMark:"1". Presence of the key
+ * is therefore NOT a configured VLAN — a non-empty vlanId is.
+ */
+internal fun vlanCount(json: JSONObject?): Int {
+    if (json == null) return 0
+    var n = 0
+    for (i in 0 until 16) {
+        if (json.optString("vlanId$i").isNotBlank()) n = i + 1
+    }
+    val mark = norm(json.optString("lanMark"))
+        .removePrefix("0x").removePrefix("0X")
+        .toLongOrNull(16) ?: 0L
+    val fromMark = if (mark ushr 16 == 0L) 0
+    else 64 - java.lang.Long.numberOfLeadingZeros(mark ushr 16)
+    return maxOf(n, fromMark)
+}
+
 /** Multi-VLAN: cmd 290, indexed fields vlanId0.. etc. */
 @Composable
 internal fun VlanCard(client: ModemClient) {
@@ -2480,7 +2972,7 @@ internal fun VlanCard(client: ModemClient) {
     }
     DynamicIndexedCard(
         client = client, cmd = 290, title = "VLAN",
-        note = tr("هشدار: VLAN اشتباه می‌تواند دسترسی به پنل و اینترنت را قطع کند و برگرداندنش ممکن است فقط با ریست کارخانه‌ای ممکن باشد. شناسه‌ی VLAN بین ۱۰ تا ۴۰۹۵ و یکتا باشد؛ زمان اجاره با پسوند h مثل 24h."),
+        note = tr("هشدار: VLAN اشتباه می‌تواند دسترسی به پنل و اینترنت را قطع کند و برگرداندنش ممکن است فقط با ریست کارخانه‌ای ممکن باشد. نام VLAN خودکار است (VLAN1، VLAN2 و…) و قابل ویرایش نیست. شناسه‌ی VLAN بین ۱۰ تا ۴۰۹۵ و یکتا باشد؛ زمان اجاره با پسوند h مثل 24h."),
         indexBase = 0, allowAddRemove = true,
         maxCount = 16,
         getExtra = JSONObject().put("methods", "GET"),
@@ -2493,16 +2985,7 @@ internal fun VlanCard(client: ModemClient) {
         extraSaveBlock = if (networkMode == null) {
             tr("حالت شبکه از مودم خوانده نشد؛ ذخیره‌ی VLAN غیرفعال است.")
         } else null,
-        detectCount = { json ->
-            var n = 0
-            while (json != null && ModemClient.present(json, "vlanId$n")) n++
-            val mark = norm(json?.optString("lanMark"))
-                .removePrefix("0x").removePrefix("0X")
-                .toLongOrNull(16) ?: 0L
-            val fromMark = if (mark ushr 16 == 0L) 0
-            else 64 - java.lang.Long.numberOfLeadingZeros(mark ushr 16)
-            maxOf(n, fromMark)
-        },
+        detectCount = { json -> vlanCount(json) },
         fieldsFor = { i ->
             listOf(
                 nm("vlanId$i", tr("VLAN %s — شناسه (۱۰ تا ۴۰۹۵)").format(i + 1)),
@@ -2526,7 +3009,7 @@ internal fun VlanCard(client: ModemClient) {
                 tx("ipv6_endIp$i", tr("VLAN %s — پایان IPv6").format(i + 1)),
                 tx("ipv6_main_dns$i", tr("VLAN %s — DNS اصلی IPv6").format(i + 1)),
                 tx("ipv6_vice_dns$i", tr("VLAN %s — DNS دوم IPv6").format(i + 1)),
-                tx("vlanbindPort$i", tr("VLAN %s — پورت‌های متصل (هگز، بیت ۰=LAN1)").format(i + 1))
+                tx("vlanbindPort$i", tr("VLAN %s — پورت‌های متصل LAN1 تا LAN4 و USB (هگز: LAN1=1، LAN2=2، LAN3=4، LAN4=8، USB=1000000)").format(i + 1))
             )
         },
         validatorFor = { values, count, json ->
@@ -2540,7 +3023,9 @@ internal fun VlanCard(client: ModemClient) {
                     .removePrefix("0x").removePrefix("0X")
                 if (bind.isEmpty() || bind == "0") return false
                 val value = bind.toLongOrNull(16) ?: return true
-                return support != null && value and support.inv() != 0L
+                val allowed = 0xFL or (1L shl 24)
+                return value and allowed.inv() != 0L ||
+                    (support != null && value and support.inv() != 0L)
             }
             fun dhcpProblem(i: Int): Boolean {
                 if (values["vlanDhcpServer$i"] != "1") return false
@@ -2558,10 +3043,14 @@ internal fun VlanCard(client: ModemClient) {
                 return false
             }
             when {
-                // Unparseable lanMark/supprtList: the payload would
-                // silently rewrite lanMark from 0 / skip the port
-                // check, so saving is blocked instead.
-                lanMark == null || support == null ->
+                // Absent lanMark/supprtList = no VLAN configured yet
+                // (panel returns early on lanMark "0"); only a
+                // present-but-unparseable value blocks saving, since
+                // the payload would silently rewrite it from 0.
+                (json != null && ModemClient.present(json, "lanMark") &&
+                    lanMark == null) ||
+                    (json != null && ModemClient.present(json, "supprtList") &&
+                        support == null) ->
                     tr("اطلاعات VLAN از مودم کامل خوانده نشد؛ ذخیره غیرفعال است.")
                 count > 16 ->
                     tr("حداکثر ۱۶ VLAN مجاز است.")
@@ -2590,14 +3079,21 @@ internal fun VlanCard(client: ModemClient) {
                     values["ipv6_mode$i"].orEmpty().ifEmpty { "0" } !in
                         listOf("0", "1", "2")
                 } -> tr("حالت IPv6 یکی از VLANها معتبر نیست.")
+                // Pool bounds are host suffixes on this firmware
+                // (capture: "64"/"ffaa"), DNS must be full IPv6.
                 (0 until count).any { i ->
-                    listOf(
-                        "ipv6_startIp", "ipv6_endIp",
-                        "ipv6_main_dns", "ipv6_vice_dns"
-                    ).any { key ->
-                        val v = norm(values["$key$i"])
-                        v.isNotEmpty() && !isValidIpv6Loose(v)
-                    }
+                    val start = norm(values["ipv6_startIp$i"])
+                    val end = norm(values["ipv6_endIp$i"])
+                    (start.isNotEmpty() &&
+                        !isIpv6SuffixOrAddress(start)) ||
+                        (end.isNotEmpty() &&
+                            !isIpv6SuffixOrAddress(end)) ||
+                        (start.isNotEmpty() && end.isNotEmpty() &&
+                            ipv6RangeReversed(start, end)) ||
+                        listOf("ipv6_main_dns", "ipv6_vice_dns").any { key ->
+                            val v = norm(values["$key$i"])
+                            v.isNotEmpty() && !isValidIpv6Loose(v)
+                        }
                 } -> tr("یکی از آدرس‌های IPv6 VLAN درست نیست.")
                 (0 until count).any { bindProblem(it) } ->
                     tr("پورت‌های متصل یکی از VLANها هگز معتبر نیست یا پورتی خارج از پورت‌های پشتیبانی‌شده دارد.")
@@ -2655,7 +3151,10 @@ internal fun RouteCard(client: ModemClient) {
     WifiRulesCard(
         client = client, cmd = 164, title = tr("مسیریابی دستی (Static Route)"),
         fields = listOf(
-            RuleField("ifName", tr("رابط: WAN یا LAN"), "WAN"),
+            RuleField(
+                "ifName", tr("رابط"), "WAN",
+                options = listOf("WAN" to "WAN", "LAN" to "LAN", "GRE" to "GRE", "PPP" to "PPP")
+            ),
             RuleField("ip", tr("IP یا شبکه‌ی مقصد")),
             RuleField("netmask", tr("ماسک شبکه")),
             RuleField("gateway", tr("دروازه (Gateway)"))
@@ -2670,7 +3169,7 @@ internal fun RouteCard(client: ModemClient) {
         validateRule = { rule ->
             when {
                 norm(rule.optString("ifName")).uppercase() !in
-                    listOf("WAN", "LAN", "GRE", "PPP") ->
+                    listOf("WAN", "LAN", "GRE", "PPP", "APN1", "APN2", "APN3") ->
                     tr("رابط باید WAN یا LAN باشد.")
                 !Validators.isValidIpv4(norm(rule.optString("ip"))) ->
                     tr("IP یا شبکه‌ی مقصد درست نیست.")
@@ -2706,7 +3205,7 @@ internal fun RouteCard(client: ModemClient) {
             rule.put("netmask", norm(rule.optString("netmask")))
             rule.put("gateway", norm(rule.optString("gateway")))
             rule.remove("enableRule")
-            rule.put("valid", rule.optBoolean("valid", true))
+            rule.put("valid", checkboxValueOrDefault(rule.opt("valid")))
             rule.put("netmaskBits", bits)
             rule
         }
@@ -2724,13 +3223,21 @@ internal fun TemperatureCard(client: ModemClient) {
             fields = listOf(
                 ch(
                     "warmSwitch", "حالت کنترل دما",
-                    "0" to "خاموش", "1" to "همیشه روشن", "2" to "هوشمند با دمای هدف"
+                    "0" to "بسته (Close)", "1" to "همیشه باز (Always Open)", "2" to "کنترل هوشمند (Intelligent Control)"
                 ),
-                nm("warmValue", "دمای هدف (۵۰ تا ۹۰ درجه)", "60")
+                nm("warmValue", "دمای هدف (۵۰ تا ۹۰ درجه)", "60"),
+                ro("windSpeed", "سرعت فن (خواندنی)"),
+                ro("fanSpeedStatus", "وضعیت فن (خواندنی)")
             ),
-            note = "دمای هدف فقط در حالت هوشمند اثر دارد؛ در حالت‌های دیگر پنل ۶۰ می‌فرستد."
+            note = "دمای هدف فقط در حالت هوشمند اثر دارد؛ اگر مودم آن را نفرستد مقدار پیش‌فرض پنل (۶۰) نشان داده می‌شود. در حالت‌های دیگر پنل ۶۰ می‌فرستد."
         ),
-        requiredKeys = setOf("warmSwitch"),
+        // Absent warmSwitch reads as Close (panel default), not error.
+        requiredKeys = emptySet(),
+        postLoad = { values, _ ->
+            if (values["warmSwitch"].orEmpty().isEmpty()) {
+                values["warmSwitch"] = "0"
+            }
+        },
         validator = { values ->
             if (values["warmSwitch"] == "2")
                 wifiRangeError(values, "warmValue", "دمای هدف", 50..90)
@@ -2755,6 +3262,127 @@ internal fun TemperatureCard(client: ModemClient) {
                 )
         }
     )
+}
+
+/**
+ * Voice basic (cmd 295) save gate vs omitted fields: only the
+ * active section is sent. A dependent the modem did not send
+ * and the user left blank is omitted from the payload (stored
+ * value preserved), never written back as an invented blank/
+ * default; enabling a sub-section (VoIP/proxy/alternate/VoLTE)
+ * without its required dependents loaded or entered blocks.
+ */
+internal fun voiceBasicProblem(
+    values: Map<String, String>,
+    loaded: JSONObject?
+): String? {
+    fun absentBlank(key: String): Boolean =
+        (loaded == null || !ModemClient.present(loaded, key)) &&
+            values[key].orEmpty().isBlank()
+    val auto = values["voiceAutoSw"] == "1"
+    val sipActive = auto || values["voiceType"] == "1"
+    val volteActive = (auto || values["voiceType"] == "0") &&
+        values["volteSw"] == "1"
+    return when {
+        values["voiceType"] !in listOf("0", "1") ->
+            tr("نوع صدا از مودم خوانده نشد؛ اول «خواندن دوباره» را بزن.")
+        sipActive && values["voipSw"] == "1" &&
+            listOf("regAccount", "regAddress", "regDomain")
+                .any { absentBlank(it) } ->
+            tr("برای VoIP حساب ثبت و آدرس/دامنه‌ی سرور معتبر لازم است.")
+        sipActive && values["proxySw"] == "1" &&
+            listOf("proxyAddress", "proxyPort").any { absentBlank(it) } ->
+            tr("بعضی فیلدهای این بخش از مودم خوانده نشد؛ روشن ذخیره‌کردنش ممکن است تنظیمات ذخیره‌شده را پاک کند. فقط خاموش‌کردن مجاز است؛ اول «خواندن دوباره» را بزن.")
+        sipActive && values["altServerSw"] == "1" &&
+            listOf(
+                "altRegAddress", "altRegPort", "altRegDomain",
+                "altDomainPort", "altProxyAddress", "altProxyPort"
+            ).any { absentBlank(it) } ->
+            tr("بعضی فیلدهای این بخش از مودم خوانده نشد؛ روشن ذخیره‌کردنش ممکن است تنظیمات ذخیره‌شده را پاک کند. فقط خاموش‌کردن مجاز است؛ اول «خواندن دوباره» را بزن.")
+        volteActive && listOf("pdpType", "ims").any { absentBlank(it) } ->
+            tr("بعضی فیلدهای این بخش از مودم خوانده نشد؛ روشن ذخیره‌کردنش ممکن است تنظیمات ذخیره‌شده را پاک کند. فقط خاموش‌کردن مجاز است؛ اول «خواندن دوباره» را بزن.")
+        else -> null
+    }
+}
+
+/** Voice basic payload: active section only, omissions preserved. */
+internal fun voiceBasicPayload(
+    values: Map<String, String>,
+    loaded: JSONObject?
+): JSONObject {
+    fun present(key: String): Boolean =
+        loaded != null && ModemClient.present(loaded, key)
+    fun include(key: String): Boolean =
+        present(key) || values[key].orEmpty().isNotBlank()
+    val auto = values["voiceAutoSw"] == "1"
+    val payload = JSONObject()
+        .put("voiceType", values["voiceType"].orEmpty())
+        .put("voiceAutoSw", if (auto) "1" else "0")
+    if (include("volteSw") || values["volteSw"] == "1") {
+        payload.put("volteSw", sw01(values["volteSw"]))
+    }
+    if (present("callWaitSw") || values["callWaitSw"] == "1") {
+        payload.put("callWaitSw", sw01(values["callWaitSw"]))
+    }
+    if (auto || values["voiceType"] == "1") {
+        listOf(
+            "voipSw", "authName", "phoneName", "regAccount",
+            "regAddress", "regPort", "regDomain", "domainPort",
+            "proxySw", "altServerSw"
+        ).forEach { key ->
+            if (include(key) ||
+                (key in listOf("voipSw", "proxySw", "altServerSw") &&
+                    values[key] == "1")
+            ) {
+                payload.put(
+                    key,
+                    if (key in listOf("voipSw", "proxySw", "altServerSw")) {
+                        sw01(values[key])
+                    } else {
+                        normForKey(key, values[key])
+                    }
+                )
+            }
+        }
+        if (present("regPassword") ||
+            values["regPassword"].orEmpty().isNotEmpty()
+        ) {
+            payload.put("regPassword", values["regPassword"].orEmpty())
+        }
+        if (values["proxySw"] == "1") {
+            if (include("proxyAddress")) {
+                payload.put("proxyAddress", norm(values["proxyAddress"]))
+            }
+            if (include("proxyPort")) {
+                payload.put("proxyPort", norm(values["proxyPort"]))
+            }
+        }
+        if (values["altServerSw"] == "1") {
+            listOf(
+                "altRegAddress", "altRegPort", "altRegDomain",
+                "altDomainPort", "altProxyAddress", "altProxyPort"
+            ).forEach { key ->
+                if (include(key)) {
+                    payload.put(key, normForKey(key, values[key]))
+                }
+            }
+        }
+    }
+    if ((auto || values["voiceType"] == "0") &&
+        values["volteSw"] == "1"
+    ) {
+        if (include("pdpType")) {
+            payload.put(
+                "pdpType",
+                values["pdpType"].orEmpty()
+                    .let { if (it == "IPV4") "IP" else it }
+            )
+        }
+        if (include("ims")) {
+            payload.put("ims", norm(values["ims"]))
+        }
+    }
+    return payload
 }
 
 /** Voice: cmd 295 basic, 294 advance, 297 VoIP advanced. */
@@ -2795,19 +3423,20 @@ internal fun VoiceCard(client: ModemClient) {
                 nm("altProxyPort", "پورت پروکسی جایگزین"),
                 ro("voipRegStatus", "وضعیت ثبت VoIP"),
                 ro("voipAuthStatus", "وضعیت احراز VoIP"),
-                ro("volteRegStatus", "وضعیت ثبت VoLTE")
+                ro("volteRegStatus", "وضعیت ثبت VoLTE"),
+                sw("callWaitSw", "انتظار تماس (Call Waiting)"),
+                ro("voipVersion", "نسخه‌ی VoIP (خواندنی)")
             ),
             note = tr("اگر تلفن ثابت به مودم وصل نیست این بخش را دست نزن؛ ") + tr("تنظیم اشتباه تماس صوتی را قطع می‌کند.")
         ),
         confirmText = tr("هشدار: تنظیم صدا روی مودم اعمال می‌شود؛ تنظیم اشتباه تماس VoLTE/VoIP را قطع می‌کند."),
-        // Only the active section is sent; the panel may omit the
-        // inactive section's fields (proxy/alternate/PDP/IMS).
-        requiredKeys = setOf(
-            "voiceType", "voiceAutoSw", "volteSw", "voipSw",
-            "authName", "phoneName", "regAccount", "regPassword",
-            "regAddress", "regPort", "regDomain", "domainPort",
-            "proxySw", "altServerSw"
-        ),
+        // Only core switches must load; omitted dependents are
+        // preserved by omission and enabling a sub-section
+        // without them blocks (voiceBasicProblem).
+        requiredKeys = setOf("voiceType", "voiceAutoSw"),
+        validatorWithLoaded = { values, loaded ->
+            voiceBasicProblem(values, loaded)
+        },
         validator = { values ->
             val sipActive = values["voiceAutoSw"] == "1" ||
                 values["voiceType"] == "1"
@@ -2832,54 +3461,8 @@ internal fun VoiceCard(client: ModemClient) {
             }
         },
         successCheck = { wifiErrorCodeZero(it) },
-        buildPayload = { values, _ ->
-            // Only the active section is sent, exactly like the panel, so
-            // saving VoLTE cannot wipe stored SIP fields (and vice versa).
-            val auto = values["voiceAutoSw"] == "1"
-            val payload = JSONObject()
-                .put("voiceType", values["voiceType"].orEmpty().ifEmpty { "0" })
-                .put("voiceAutoSw", if (auto) "1" else "0")
-                .put(
-                    "volteSw",
-                    if (values["volteSw"] == "1") "1" else "0"
-                )
-            if (auto || values["voiceType"] == "1") {
-                listOf(
-                    "voipSw", "authName", "phoneName", "regAccount",
-                    "regAddress", "regPort", "regDomain", "domainPort",
-                    "proxySw", "altServerSw"
-                ).forEach { key ->
-                    payload.put(
-                        key,
-                        if (key in listOf("voipSw", "proxySw", "altServerSw")) {
-                            sw01(values[key])
-                        } else normForKey(key, values[key])
-                    )
-                }
-                payload.put("regPassword", values["regPassword"].orEmpty())
-                if (values["proxySw"] == "1") {
-                    payload.put("proxyAddress", norm(values["proxyAddress"]))
-                    payload.put("proxyPort", norm(values["proxyPort"]))
-                }
-                if (values["altServerSw"] == "1") {
-                    listOf(
-                        "altRegAddress", "altRegPort", "altRegDomain",
-                        "altDomainPort", "altProxyAddress", "altProxyPort"
-                    ).forEach { payload.put(it, normForKey(it, values[it])) }
-                }
-            }
-            if ((auto || values["voiceType"] == "0") &&
-                values["volteSw"] == "1"
-            ) {
-                payload.put(
-                    "pdpType",
-                    values["pdpType"].orEmpty().ifEmpty { "IP" }
-                        .replace("IPV4V6", "IPV4V6")
-                        .let { if (it == "IPV4") "IP" else it }
-                )
-                payload.put("ims", norm(values["ims"]))
-            }
-            payload
+        buildPayload = { values, loaded ->
+            voiceBasicPayload(values, loaded)
         }
     )
     WifiFormCard(
@@ -2907,10 +3490,20 @@ internal fun VoiceCard(client: ModemClient) {
             getExtra = JSONObject().put("method", "GET")
         ),
         confirmText = tr("هشدار: تنظیم پیشرفته‌ی صدا اعمال می‌شود؛ قانون شماره‌گیری یا خط مستقیم اشتباه تماس را مختل می‌کند."),
-        requiredKeys = setOf(
-            "digtiSw", "slicTxGain", "slicRxGain", "dialDelay",
-            "polaritySw", "hotLine"
-        ),
+        requiredKeys = setOf("digtiSw"),
+        validatorWithLoaded = { values, loaded ->
+            fun absentBlank(key: String): Boolean =
+                (loaded == null || !ModemClient.present(loaded, key)) &&
+                    values[key].orEmpty().isBlank()
+            when {
+                listOf("slicTxGain", "slicRxGain", "dialDelay")
+                    .any { absentBlank(it) } ->
+                    tr("بعضی فیلدهای این بخش از مودم خوانده نشد؛ روشن ذخیره‌کردنش ممکن است تنظیمات ذخیره‌شده را پاک کند. فقط خاموش‌کردن مجاز است؛ اول «خواندن دوباره» را بزن.")
+                values["digtiSw"] == "1" && absentBlank("digitRules") ->
+                    tr("بعضی فیلدهای این بخش از مودم خوانده نشد؛ روشن ذخیره‌کردنش ممکن است تنظیمات ذخیره‌شده را پاک کند. فقط خاموش‌کردن مجاز است؛ اول «خواندن دوباره» را بزن.")
+                else -> null
+            }
+        },
         validator = { values ->
             wifiRangeError(values, "dialDelay", "تأخیر شماره‌گیری", 3..10, false)
                 ?: if (norm(values["hotLine"]).isNotEmpty() &&
@@ -2918,19 +3511,33 @@ internal fun VoiceCard(client: ModemClient) {
                 ) tr("شماره‌ی خط مستقیم معتبر نیست.") else null
         },
         successCheck = { wifiErrorCodeZero(it) },
-        buildPayload = { values, _ ->
+        buildPayload = { values, loaded ->
             val payload = JSONObject()
             listOf(
                 "digtiSw", "slicTxGain", "slicRxGain", "dialDelay",
                 "hotLine", "polaritySw"
             ).forEach { key ->
-                payload.put(
-                    key,
-                    if (key in listOf("digtiSw", "polaritySw")) sw01(values[key])
-                    else norm(values[key])
-                )
+                val present = loaded != null &&
+                    ModemClient.present(loaded, key)
+                if (present || values[key].orEmpty().isNotBlank() ||
+                    key in listOf("digtiSw", "polaritySw") &&
+                    values[key] == "1"
+                ) {
+                    payload.put(
+                        key,
+                        if (key in listOf("digtiSw", "polaritySw")) {
+                            sw01(values[key])
+                        } else {
+                            norm(values[key])
+                        }
+                    )
+                }
             }
-            if (values["digtiSw"] == "1") {
+            if (values["digtiSw"] == "1" &&
+                ((loaded != null &&
+                    ModemClient.present(loaded, "digitRules")) ||
+                    values["digitRules"].orEmpty().isNotBlank())
+            ) {
                 payload.put("digitRules", norm(values["digitRules"]))
             }
             payload
@@ -2971,15 +3578,15 @@ internal fun VoiceCard(client: ModemClient) {
                 nm("minSe", "حداقل SE (۹۰ تا ۱۸۰۰)"),
                 ch(
                     "firstCompression", "کدک اول",
-                    "1" to "G.711 A-law", "0" to "G.711 Mu-law", "2" to "G.729"
+                    "1" to "G.711ALaw", "0" to "G.711MuLaw", "2" to "G.729"
                 ),
                 ch(
                     "secondCompression", "کدک دوم",
-                    "1" to "G.711 A-law", "0" to "G.711 Mu-law", "2" to "G.729"
+                    "1" to "G.711ALaw", "0" to "G.711MuLaw", "2" to "G.729"
                 ),
                 ch(
                     "thridCompression", "کدک سوم",
-                    "1" to "G.711 A-law", "0" to "G.711 Mu-law", "2" to "G.729"
+                    "1" to "G.711ALaw", "0" to "G.711MuLaw", "2" to "G.729"
                 ),
                 sw("cancellationSw", "حذف پژواک"),
                 sw("vadSw", "تشخیص سکوت (VAD)")
@@ -3040,16 +3647,26 @@ internal fun Tr069Card(client: ModemClient) {
                 pw("linkPasswd", "رمز اتصال"),
                 nm("connectionRequestPort", "پورت درخواست اتصال"),
                 ro("tr069_connect_status", "وضعیت اتصال (۱۰۰=متصل)"),
-                ro("tr069_auth_type", "نوع احراز هویت")
+                ro("tr069_auth_type", "نوع احراز هویت"),
+                tx("apn", "APN مدیریت از راه دور"),
+                sw("autoUpdate", "به‌روزرسانی خودکار از ACS"),
+                sw("needCa", "نیاز به گواهی CA"),
+                tx("caFile", "فایل گواهی CA"),
+                pw("caPwd", "رمز گواهی CA"),
+                ro("tr069_version", "نسخه‌ی TR-069 (خواندنی)"),
+                ro("editDisabled", "قفل ویرایش (خواندنی)")
             ),
             getExtra = JSONObject().put("methods", "GET"),
             note = tr("این بخش برای اپراتور است؛ فعال‌کردنش به سرور ناشناس یعنی ") + tr("دسترسی از راه دور به مودم تو.")
         ),
         confirmText = tr("هشدار جدی: TR-069 به سرور ACS دسترسی مدیریتی از راه دور به مودم می‌دهد؛ فقط سرور رسمی اپراتور را وارد کن."),
-        // Credentials included: an omitted userName/passwd/linkUserName/
-        // linkPasswd must never be written back as empty.
-        requiredKeys = setOf(
-            "enabled", "url", "noticeEnabled", "noticeInterval",
+        // Only the switch must load: when the modem omits dependent
+        // fields, turning TR-069 off stays allowed (only the switch
+        // is posted), but saving it on is blocked so omitted
+        // credentials are never written back as empty.
+        requiredKeys = setOf("enabled"),
+        onRequiredKeys = setOf(
+            "url", "noticeEnabled", "noticeInterval",
             "acsAuthEnabled", "userName", "passwd",
             "cpeAuthEnabled", "linkUserName", "linkPasswd",
             "connectionRequestPort"
@@ -3091,32 +3708,32 @@ internal fun Tr369Card(client: ModemClient) {
             omitWhenSwitchOff = "enabled",
             fields = listOf(
                 sw("enabled", "TR-369 فعال باشد"),
-                ch(
+                chd(
                     "mtp", "پروتکل انتقال",
                     "MQTT" to "MQTT", "CoAP" to "CoAP",
                     "STOMP" to "STOMP", "WebSocket" to "WebSocket"
                 ),
                 tx("url", "آدرس سرور"),
                 nm("port", "پورت"),
-                ch(
+                chd(
                     "version", "نسخه",
                     "3.1" to "3.1", "3.1.1" to "3.1.1", "5.0" to "5.0"
                 ),
                 tx("loginName", "نام کاربری"),
                 pw("loginPsw", "رمز"),
-                ch(
+                chd(
                     "transProto", "پروتکل اتصال",
                     "TCP/IP" to "TCP/IP", "TLS" to "TLS",
                     "WebSocket" to "WebSocket", "WebSocketTLS" to "WebSocket TLS"
                 ),
                 tx("endPointID", "شناسه‌ی نقطه‌ی پایانی"),
                 tx("subscriTopic", "موضوع اشتراک (Subscribe)"),
-                ch(
+                chd(
                     "subscriTopicFormat", "قالب موضوع اشتراک",
                     "TOPIC" to "TOPIC", "TOPIC-SN" to "TOPIC-SN"
                 ),
                 tx("publishTopic", "موضوع انتشار (Publish)"),
-                ch(
+                chd(
                     "publishTopicFormat", "قالب موضوع انتشار",
                     "TOPIC" to "TOPIC", "TOPIC-SN" to "TOPIC-SN"
                 )
@@ -3125,9 +3742,23 @@ internal fun Tr369Card(client: ModemClient) {
             note = "این بخش برای اپراتور است؛ به سرور ناشناس وصلش نکن."
         ),
         confirmText = tr("هشدار جدی: TR-369 به سرور USP دسترسی مدیریتی از راه دور به مودم می‌دهد؛ فقط سرور رسمی اپراتور را وارد کن."),
+        // Dependent fields absent: turn-off allowed, save-on blocked.
+        requiredKeys = setOf("enabled"),
+        onRequiredKeys = setOf(
+            "mtp", "url", "port", "version", "loginName", "loginPsw",
+            "transProto", "endPointID", "subscriTopic",
+            "subscriTopicFormat", "publishTopic", "publishTopicFormat"
+        ),
         validator = { values ->
             val on = values["enabled"] == "1"
             if (!on) null
+            else if (values["mtp"] !in setOf("MQTT", "CoAP", "STOMP", "WebSocket") ||
+                values["version"] !in setOf("3.1", "3.1.1", "5.0") ||
+                values["transProto"] !in
+                setOf("TCP/IP", "TLS", "WebSocket", "WebSocketTLS") ||
+                values["subscriTopicFormat"] !in setOf("TOPIC", "TOPIC-SN") ||
+                values["publishTopicFormat"] !in setOf("TOPIC", "TOPIC-SN")
+            ) tr("گزینه‌های TR-369 درست نیستند؛ فرم را دوباره بخوان.")
             else wifiRangeError(values, "port", "پورت", 1025..65535, on)
                 ?: if (on && (values["url"].orEmpty().trim().isEmpty() ||
                         values["url"].orEmpty().trim().any { it.isWhitespace() } ||
@@ -3246,14 +3877,14 @@ internal fun SnmpCard(client: ModemClient) {
                 tx("trapIp", "IP مقصد Trap"),
                 nm("trapPort", "پورت Trap"),
                 tx("authUsername", "نام کاربری احراز هویت"),
-                ch(
+                chd(
                     "authType", "نوع احراز هویت",
                     "None" to "هیچ‌کدام", "MD5" to "MD5", "SHA" to "SHA",
                     "SHA-224" to "SHA-224", "SHA-256" to "SHA-256",
                     "SHA-384" to "SHA-384", "SHA-512" to "SHA-512"
                 ),
                 pw("authPass", "رمز احراز هویت"),
-                ch(
+                chd(
                     "privType", "نوع رمزنگاری",
                     "None" to "هیچ‌کدام", "DES" to "DES", "AES-128" to "AES-128",
                     "AES-192" to "AES-192", "AES-256" to "AES-256"
@@ -3265,13 +3896,26 @@ internal fun SnmpCard(client: ModemClient) {
             note = tr("SNMP بدون رمز قوی یعنی اطلاعات مودم برای شبکه‌ی محلی خواناست؛ ") + tr("اگر لازمش نداری خاموش بماند.")
         ),
         confirmText = tr("هشدار: SNMP اطلاعات و کنترل مودم را روی شبکه‌ی محلی عرضه می‌کند؛ Community و رمز قوی بگذار یا خاموشش نگه دار."),
+        // Dependent fields absent: turn-off allowed, save-on blocked.
+        requiredKeys = setOf("enable"),
+        onRequiredKeys = setOf(
+            "port", "readCommunity", "writeCommunity", "trapIp",
+            "trapPort", "authUsername", "authType", "authPass",
+            "privType", "privPass"
+        ),
         validator = { values ->
             val on = values["enable"] == "1"
-            val auth = values["authType"].orEmpty().ifEmpty { "None" }
-            val priv = values["privType"].orEmpty().ifEmpty { "None" }
+            val auth = values["authType"].orEmpty()
+            val priv = values["privType"].orEmpty()
             when {
                 // Turning SNMP off is never blocked by dependents.
                 !on -> null
+                auth !in setOf(
+                    "None", "MD5", "SHA", "SHA-224", "SHA-256",
+                    "SHA-384", "SHA-512"
+                ) || priv !in setOf(
+                    "None", "DES", "AES", "AES-128", "AES-192", "AES-256"
+                ) -> tr("گزینه‌های SNMP درست نیستند؛ فرم را دوباره بخوان.")
                 priv != "None" && auth == "None" ->
                     tr("رمزنگاری SNMP بدون احراز هویت ممکن نیست.")
                 on && (values["readCommunity"].orEmpty().length < 5 ||
@@ -3376,13 +4020,19 @@ internal fun ExchangeCard(client: ModemClient) {
         FormSpec(
             title = "MQTT",
             cmd = 299,
+            omitWhenSwitchOff = "mqttSw",
             getExtra = JSONObject().put("methods", "GET"),
             fields = listOf(
                 sw("mqttSw", "MQTT فعال باشد"),
                 tx("mqttIp", "IP سرور MQTT"),
                 nm("mqttPort", "پورت MQTT"),
                 tx("mqttUsername", "نام کاربری MQTT"),
-                pw("mqttPassword", "رمز MQTT")
+                pw("mqttPassword", "رمز MQTT"),
+                sw("mqttSubscribeSw", "اشتراک MQTT (Subscribe)"),
+                tx("mqttSubscribeTopic", "موضوع اشتراک MQTT"),
+                sw("mqttPublishSw", "انتشار MQTT (Publish)"),
+                tx("mqttPublishTopic", "موضوع انتشار MQTT"),
+                nm("mqttPublishCount", "تعداد انتشار MQTT")
             ),
             note = tr("این پلتفرم‌ها برای مدیریت سازمانی/اپراتوری‌اند؛ ") + tr("به سرور ناشناس وصلشان نکن.")
         ),
@@ -3406,10 +4056,50 @@ internal fun ExchangeCard(client: ModemClient) {
                 payload.put("mqttPort", norm(values["mqttPort"]))
                 payload.put("mqttUsername", values["mqttUsername"].orEmpty().trim())
                 payload.put("mqttPassword", values["mqttPassword"].orEmpty())
+                payload.put(
+                    "mqttSubscribeSw",
+                    if (values["mqttSubscribeSw"] == "1") "1" else "0"
+                )
+                payload.put(
+                    "mqttSubscribeTopic",
+                    values["mqttSubscribeTopic"].orEmpty().trim()
+                )
+                payload.put(
+                    "mqttPublishSw",
+                    if (values["mqttPublishSw"] == "1") "1" else "0"
+                )
+                payload.put(
+                    "mqttPublishTopic",
+                    values["mqttPublishTopic"].orEmpty().trim()
+                )
+                payload.put("mqttPublishCount", norm(values["mqttPublishCount"]))
             }
             payload
         }
     )
+}
+
+/**
+ * IP-passthrough save gate for one path. Turning ON requires a
+ * known mode; in standard mode (0) a valid unicast MAC is required
+ * (panel checkMac/checkInvalidMac) — an empty/invalid MAC must not
+ * silently enable passthrough to nowhere. Compatibility mode (1)
+ * needs no MAC. Turning off is never blocked.
+ */
+internal fun ipPassthroughProblem(
+    turningOn: Boolean,
+    mode: String?,
+    mac: String?
+): String? {
+    if (!turningOn) return null
+    val m = norm(mode).ifEmpty { "0" }
+    return when {
+        m !in listOf("0", "1") ->
+            tr("حالت IP Passthrough از مودم خوانده نشد؛ روشن‌کردنش ممکن نیست. اول «خواندن دوباره» را بزن.")
+        m == "0" && !Validators.isValidUnicastMac(norm(mac)) ->
+            tr("برای روشن‌کردن IP Passthrough مک‌آدرس معتبر و غیر چندپخشی دستگاه مقصد لازم است.")
+        else -> null
+    }
 }
 
 /** IP passthrough: cmd 251 single + cmd 458 multi (indexed). */
@@ -3425,30 +4115,30 @@ internal fun IpPassthroughCard(client: ModemClient) {
             fields = listOf(
                 sw("ipPassSwitch", "IP Passthrough فعال باشد"),
                 ch(
-                    "mode", "حالت",
-                    "0" to "استاندارد (با مک‌آدرس)", "1" to "سازگاری"
+                    "mode", "حالت IP Passthrough",
+                    "0" to "استاندارد (با مک‌آدرس)", "1" to "حالت دوم پنل"
                 ),
                 tx("mac", "مک‌آدرس دستگاه مقصد"),
                 ro("curMode", "حالت فعلی شبکه"),
                 ro("networkMode", "حالت شبکه‌ی مودم")
             ),
-            note = tr("هشدار: در این حالت IP عمومی مستقیم به یک دستگاه می‌رسد و بقیه‌ی دستگاه‌ها و پنل ممکن است از دسترس خارج شوند. فقط وقتی روشنش کن که روتر دومی پشت مودم داری. نکته: پنل فیلد حالت (mode) را فقط روی بعضی فریمورها می‌فرستد و نشانه‌ی قطعی آن در پاسخ مودم نیست؛ اگر فریمور تو حالت را نشان نمی‌دهد، تغییرش ممکن است بی‌اثر باشد.")
+            note = tr("هشدار: در این حالت IP عمومی مستقیم به یک دستگاه می‌رسد و بقیه‌ی دستگاه‌ها و پنل ممکن است از دسترس خارج شوند. فقط وقتی روشنش کن که روتر دومی پشت مودم داری.")
         ),
         confirmText = tr("هشدار جدی: IP Passthrough اینترنت را مستقیم به یک دستگاه می‌دهد و بقیه‌ی دستگاه‌ها و پنل ممکن است از دسترس خارج شوند."),
         requiredKeys = setOf("ipPassSwitch", "mac", "networkMode"),
-        validator = { values ->
+        validatorWithLoaded = { values, loaded ->
+            val on = values["ipPassSwitch"] == "1"
             when {
-                values["ipPassSwitch"] == "1" &&
-                    norm(values["networkMode"]).isNotEmpty() &&
-                    norm(values["networkMode"]) != "1" ->
+                // Turning on needs the mobile network mode actually
+                // read as "1" — an empty/unknown mode is not a pass.
+                on && norm(values["networkMode"]) != "1" ->
                     tr("IP Passthrough فقط در حالت شبکه‌ی سیم‌کارت (موبایل) قابل روشن کردن است.")
-                values["ipPassSwitch"] == "1" && values["mode"] != "1" &&
-                    isMulticastOrBroadcastMac(values["mac"]) ->
-                    tr("در حالت استاندارد مک‌آدرس درست و غیر چندپخشی لازم است.")
-                values["ipPassSwitch"] == "1" &&
-                    values["mode"].orEmpty().ifEmpty { "0" } !in listOf("0", "1") ->
-                    tr("حالت IP Passthrough معتبر نیست.")
-                else -> null
+                else -> ipPassthroughProblem(
+                    on,
+                    values["mode"]?.takeIf { it.isNotEmpty() }
+                        ?: loaded?.optString("mode"),
+                    values["mac"]
+                )
             }
         },
         successCheck = { result ->
@@ -3466,20 +4156,27 @@ internal fun IpPassthroughCard(client: ModemClient) {
             val on = values["ipPassSwitch"] == "1"
             // Turning off preserves the loaded mode, never a
             // half-edited/invalid dependent value.
-            val mode = if (on) {
-                values["mode"].orEmpty().ifEmpty { "0" }
-            } else {
-                loaded?.optString("mode").orEmpty().ifEmpty { "0" }
-            }
+            // Panel shows switch+MAC only; loaded mode is preserved.
             val payload = JSONObject()
                 .put("ipPassSwitch", if (on) "1" else "0")
-                .put("mode", mode)
+            // mode only when the modem actually sent it (panel
+            // pageHideCheck(149)); never invent it.
+            if (loaded != null && ModemClient.present(loaded, "mode")) {
+                payload.put(
+                    "mode",
+                    if (on) {
+                        values["mode"].orEmpty()
+                            .ifEmpty { loaded.optString("mode") }
+                    } else {
+                        loaded.optString("mode")
+                    }
+                )
+            }
             when {
                 !on -> payload.put("mac", "")
-                mode == "0" -> payload.put(
+                norm(values["mac"]).isNotEmpty() -> payload.put(
                     "mac", Validators.normalizeMac(norm(values["mac"]))
                 )
-                // mode 1: mac omitted, like the panel
             }
             payload
         }
@@ -3493,27 +4190,38 @@ internal fun IpPassthroughCard(client: ModemClient) {
         confirmText = tr("هشدار جدی: IP Passthrough چندگانه اینترنت را مستقیم به دستگاه‌های انتخابی می‌دهد و پنل ممکن است از دسترس خارج شود."),
         detectCount = { normInt(it?.optString("multiPassNum")) ?: -1 },
         fieldsFor = { i ->
+            // Panel multi page shows only the switch per path;
+            // loaded mode/MAC are preserved in the payload below.
             listOf(
                 sw("ipPassFlag$i", tr("مسیر %s فعال باشد").format(i)),
                 ch(
-                    "mode$i", tr("مسیر %s — حالت").format(i),
-                    "0" to "استاندارد (با مک‌آدرس)", "1" to "سازگاری"
+                    "mode$i", tr("حالت مسیر %s").format(i),
+                    "0" to "استاندارد (با مک‌آدرس)", "1" to "حالت دوم پنل"
                 ),
-                tx("ipPassMac$i", tr("مسیر %s — مک‌آدرس مقصد").format(i))
+                tx("ipPassMac$i", tr("مک‌آدرس دستگاه مسیر %s").format(i))
             )
         },
-        validatorFor = { values, count, _ ->
-            if ((1..count).any { i ->
-                    val mode = values["mode$i"].orEmpty().ifEmpty { "0" }
-                    // Disabled paths never block turning them off.
-                    values["ipPassFlag$i"] == "1" &&
-                        (mode !in listOf("0", "1") ||
-                            (mode == "0" &&
-                                isMulticastOrBroadcastMac(values["ipPassMac$i"])))
+        validatorFor = { values, count, loaded ->
+            // Each enabled path needs a known mode and, in standard
+            // mode, the loaded MAC must be a valid unicast address;
+            // duplicate enabled MACs are rejected too.
+            val enabledMacs = mutableListOf<String>()
+            var problem: String? = null
+            for (i in 1..count) {
+                val on = values["ipPassFlag$i"] == "1"
+                val mode = values["mode$i"]
+                val mac = values["ipPassMac$i"]
+                problem = ipPassthroughProblem(on, mode, mac)
+                if (problem != null) break
+                if (on && norm(mode).ifEmpty { "0" } == "0") {
+                    enabledMacs.add(Validators.normalizeMac(norm(mac)))
                 }
-            ) {
-                tr("در حالت استاندارد هر مسیر فعال مک‌آدرس درست و غیر چندپخشی لازم است.")
-            } else null
+            }
+            problem ?: if (enabledMacs.distinct().size != enabledMacs.size) {
+                tr("مک‌آدرس تکراری در مسیرهای IP Passthrough هست.")
+            } else {
+                null
+            }
         },
         successCheck = { result ->
             val json = wifiStrictBase(result)
@@ -3530,21 +4238,14 @@ internal fun IpPassthroughCard(client: ModemClient) {
             val payload = JSONObject()
             for (i in 1..count) {
                 val pathOn = values["ipPassFlag$i"] == "1"
-                // Disabled paths preserve loaded mode/MAC.
-                val mode = if (pathOn) {
-                    values["mode$i"].orEmpty().ifEmpty { "0" }
-                } else {
-                    loaded?.optString("mode$i").orEmpty().ifEmpty { "0" }
-                }
                 payload.put("ipPassFlag$i", sw01(values["ipPassFlag$i"]))
-                payload.put("mode$i", mode)
+                payload.put("mode$i", values["mode$i"].orEmpty().ifEmpty { "0" })
                 payload.put(
                     "ipPassMac$i",
-                    when {
-                        !pathOn -> loaded?.optString("ipPassMac$i").orEmpty()
-                        mode == "0" ->
-                            Validators.normalizeMac(norm(values["ipPassMac$i"]))
-                        else -> ""
+                    if (pathOn) {
+                        Validators.normalizeMac(norm(values["ipPassMac$i"]))
+                    } else {
+                        values["ipPassMac$i"].orEmpty()
                     }
                 )
             }
@@ -3564,7 +4265,7 @@ internal fun DdnsCard(client: ModemClient) {
             omitWhenSwitchOff = "enable",
             fields = listOf(
                 sw("enable", "DDNS فعال باشد"),
-                ch(
+                chd(
                     "service", "سرویس DDNS",
                     "no-ip" to "No-IP", "changeip" to "ChangeIP",
                     "dyndns" to "DynDNS", "duckdns" to "DuckDNS"
@@ -3625,11 +4326,13 @@ internal fun AlgCard(client: ModemClient) {
         FormSpec(
             title = "SIP ALG",
             cmd = 426,
+            omitWhenSwitchOff = "sipSwich",
             fields = listOf(
                 sw("sipSwich", "SIP ALG فعال باشد"),
                 nm("sipPort", "پورت SIP"),
                 nm("sipStartPort", "شروع بازه‌ی پورت"),
-                nm("sipEndPort", "پایان بازه‌ی پورت")
+                nm("sipEndPort", "پایان بازه‌ی پورت"),
+                sw("sipRedirectSwitch", "هدایت SIP (Redirect)")
             ),
             note = "اگر تماس اینترنتی (VoIP) مشکل دارد، خاموش‌کردن ALG گاهی کمک می‌کند."
         ),
@@ -3652,6 +4355,10 @@ internal fun AlgCard(client: ModemClient) {
                 listOf("sipPort", "sipStartPort", "sipEndPort").forEach {
                     payload.put(it, norm(values[it]))
                 }
+                payload.put(
+                    "sipRedirectSwitch",
+                    if (values["sipRedirectSwitch"] == "1") "1" else "0"
+                )
             }
             payload
         }
@@ -3705,7 +4412,6 @@ internal fun ArpAgingCard(client: ModemClient) {
             enabled = loadedOk && !busy,
             modifier = Modifier.fillMaxWidth()
         )
-        Spacer(Modifier.height(6.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(onClick = { confirm = true }, enabled = !busy && loadedOk) { Text(tr("ذخیره")) }
             OutlinedButton(onClick = { scope.launch { load() } }, enabled = !busy) {
@@ -3869,6 +4575,23 @@ internal fun MultiWanCard(client: ModemClient) {
     )
 }
 
+/** WAN route binding value: Bridge n is bit n of the hex mask. */
+internal fun bridgeBindingValue(option: String): String = when (option) {
+    "Bridge0" -> "1"
+    "Bridge1" -> "2"
+    "Bridge2" -> "4"
+    else -> "0"
+}
+
+internal fun bridgeBindingOption(raw: String?): String =
+    when (raw?.trim()?.removePrefix("0x")?.removePrefix("0X")
+        ?.toLongOrNull(16)) {
+        1L -> "Bridge0"
+        2L -> "Bridge1"
+        4L -> "Bridge2"
+        else -> "none"
+    }
+
 /**
  * Network-mode / WAN switching: cmds 277 / 302 / 285 with the panel's full
  * payloads. Port bindings are rebuilt from the apnNum/wanNum counters
@@ -3919,6 +4642,9 @@ internal fun NetChangeCard(client: ModemClient) {
 
     fun snapshot(): String = buildString {
         append(targetMode).append('|').append(priorityStrategy)
+        bindings.toSortedMap().forEach { (k, v) ->
+            append('|').append(k).append('=').append(v)
+        }
         bbKeys.forEach { append('|').append(bb[it].orEmpty()) }
         append('|').append(vlanSw).append(dhcpSw).append(dhcpBackWs)
             .append(smsNoticeSw).append(voiceNoticeSw)
@@ -4214,38 +4940,47 @@ internal fun NetChangeCard(client: ModemClient) {
             tr("هشدار: این بخش تعیین می‌کند اینترنت از سیم‌کارت، کابل، وای‌فای یا حالت پل (Bridge) بیاید. انتخاب اشتباه اینترنت و پنل را قطع می‌کند و ممکن است مودم ری‌استارت شود."),
             color = Color(0xFFFCA5A5), fontSize = 13.sp
         )
-        Spacer(Modifier.height(6.dp))
-        Text(tr("منبع اینترنت"), color = Muted, fontSize = 13.sp)
-        Row(
-            modifier = Modifier.horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            val modes = listOf("1", "2", "3", "4", "5", "7").filter { mode ->
+        AppDropdown(
+            label = "منبع اینترنت",
+            value = targetMode,
+            options = listOf("1", "2", "3", "4", "5", "7").filter { mode ->
                 mode != "7" || showMobileBridge != false || currentMode == "7"
-            }
-            modes.forEach { mode ->
-                FilterChip(
-                    selected = targetMode == mode,
-                    enabled = loadedOk && !busy &&
-                        (mode != "7" || showMobileBridge != false),
-                    onClick = { targetMode = mode },
-                    label = { Text(modeLabel(mode)) },
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = Color(0xFF2563EB),
-                        selectedLabelColor = Color.White,
-                        containerColor = Color(0x99131E3A)
-                    )
-                )
-            }
+            }.map { it to modeLabel(it) },
+            enabled = loadedOk && !busy &&
+                (targetMode != "7" || showMobileBridge != false ||
+                    currentMode == "7"),
+            onChange = { targetMode = it }
+        )
+        // WAN route binding (panel): Primary APN + APN1..3 to bridges.
+        Text(
+            tr("اتصال مسیر WAN (Route Binding)"),
+            fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
+            color = Color.White
+        )
+        val apnCount = (normInt(apnNum) ?: 0).coerceIn(0, 3)
+        for (i in 0..apnCount) {
+            val key = "apnRouter$i"
+            AppDropdown(
+                label = if (i == 0) "APN اصلی (Primary APN)" else "APN$i",
+                value = bridgeBindingOption(bindings[key]),
+                options = listOf(
+                    "none" to tr("متصل نیست (Not bound)"),
+                    "Bridge0" to "Bridge0",
+                    "Bridge1" to "Bridge1",
+                    "Bridge2" to "Bridge2"
+                ),
+                enabled = loadedOk && !busy,
+                onChange = { option ->
+                    bindings = bindings + (key to bridgeBindingValue(option))
+                }
+            )
         }
-        Spacer(Modifier.height(6.dp))
         if (targetMode in listOf("2", "5", "7")) {
             Text(
                 tr("اینترنت کابلی (Broadband)"),
                 fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
                 color = Color.White
             )
-            Spacer(Modifier.height(6.dp))
             val fields = listOf(
                 sw("NatEnable", "NAT فعال باشد"),
                 ch("IpVersion", "نسخه‌ی IP", *ipVersionOptions),
@@ -4365,7 +5100,6 @@ internal fun NetChangeCard(client: ModemClient) {
                     tr("تنظیمات وای‌فای به‌عنوان اینترنت خوانده نشد؛ این حالت‌ها فعلاً غیرفعال‌اند."),
                     color = Color(0xFFFCA5A5), fontSize = 13.sp
                 )
-                Spacer(Modifier.height(6.dp))
             }
             OutlinedTextField(
                 value = wlanSsid[sub].orEmpty(),
@@ -4375,7 +5109,6 @@ internal fun NetChangeCard(client: ModemClient) {
                 enabled = loadedOk && loaded285Ok && !busy,
                 modifier = Modifier.fillMaxWidth()
             )
-            Spacer(Modifier.height(6.dp))
             OutlinedTextField(
                 value = wlanEncry[sub].orEmpty(),
                 onValueChange = { wlanEncry[sub] = it },
@@ -4384,14 +5117,12 @@ internal fun NetChangeCard(client: ModemClient) {
                 enabled = loadedOk && loaded285Ok && !busy,
                 modifier = Modifier.fillMaxWidth()
             )
-            Spacer(Modifier.height(6.dp))
             EyePasswordField(
                 value = wlanPassword[sub].orEmpty(),
                 onValueChange = { wlanPassword[sub] = it },
                 label = tr("رمز شبکه‌ی مقصد"),
                 enabled = loadedOk && loaded285Ok && !busy
             )
-            Spacer(Modifier.height(6.dp))
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
@@ -4440,14 +5171,11 @@ internal fun NetChangeCard(client: ModemClient) {
                     val vpn = withContext(Dispatchers.IO) {
                         client.getCmd(425, tr("وضعیت VPNها"))
                     }
-                    val vpnKeys = listOf(
-                        "l2tpv3Switch", "vxlanSwitch", "ipsecSwitch",
-                        "greSwitch", "vpn_switch"
-                    )
+                    val vpnKeys = VPN_SWITCH_KEYS
                     val vpnJson = vpn.json
                     if (!vpn.ok || vpnJson == null ||
                         ModemClient.hasErrorIndicators(vpnJson) ||
-                        !vpnKeys.all { vpnJson.has(it) }
+                        !vpnSwitchesValid(vpnJson)
                     ) {
                         busy = false
                         status = tr("وضعیت VPNها خوانده نشد؛ تغییر حالت شبکه متوقف شد.")
@@ -4455,7 +5183,7 @@ internal fun NetChangeCard(client: ModemClient) {
                         return@launch
                     }
                     if (targetMode == "7" &&
-                        vpnKeys.any { vpnJson.optString(it) == "1" }
+                        vpnKeys.any { vpnSwitchValue(vpnJson, it) == "1" }
                     ) {
                         busy = false
                         status = tr("یک VPN یا تونل روشن است؛ در حالت پل اول آن را خاموش کن.")
@@ -4609,13 +5337,94 @@ internal fun NetChangeCard(client: ModemClient) {
     }
 }
 
+/** cmd 425 switch keys (VPN_ONLY_ONE). */
+internal val VPN_SWITCH_KEYS = listOf(
+    "l2tpv3Switch", "vxlanSwitch", "ipsecSwitch", "greSwitch", "vpn_switch"
+)
+
+/**
+ * Normalized cmd 425 switch value: "1"/"0" for 1/0/"1"/"0"/true/false,
+ * null for missing, JSON null or non-numeric junk. A null/non-numeric
+ * switch must fail closed, never read as "off".
+ */
+internal fun vpnSwitchValue(json: JSONObject, key: String): String? {
+    if (!ModemClient.present(json, key)) return null
+    return when (val raw = json.opt(key)) {
+        is Boolean -> if (raw) "1" else "0"
+        is Number -> when (raw.toString()) {
+            "1", "1.0" -> "1"
+            "0", "0.0" -> "0"
+            else -> null
+        }
+        is String -> when (raw.trim().lowercase()) {
+            "1", "true" -> "1"
+            // cmd 425 real capture 2026-12-28: vxlanSwitch:"" = off.
+            "0", "false", "" -> "0"
+            else -> null
+        }
+        else -> null
+    }
+}
+
+/** Every cmd 425 switch present with a real 0/1 value. */
+internal fun vpnSwitchesValid(json: JSONObject?): Boolean =
+    json != null && VPN_SWITCH_KEYS.all { vpnSwitchValue(json, it) != null }
+
+/**
+ * Conflicting switches for [selfKey] from a cmd 425 answer, panel
+ * rules (vpn.js / ipSec.js / gre.js): GRE, VXLAN and L2TPv3 conflict
+ * with everything; IPSec conflicts with PPTP only, L2TP+IPSec is
+ * allowed. [vpnMode] is the L2TP/PPTP mode ("0"/"1") relevant to the
+ * check: the selected mode for the VPN card, the modem's current
+ * mode for the IPSec card. Null when the answer is malformed or the
+ * mode needed for the IPSec/PPTP decision is unknown (fail closed).
+ */
+internal fun vpnConflictOthers(
+    json: JSONObject?,
+    selfKey: String,
+    vpnMode: String? = null
+): List<String>? {
+    if (!vpnSwitchesValid(json) || json == null) return null
+    fun on(key: String) = vpnSwitchValue(json, key) == "1"
+    val tunnels = listOf("greSwitch", "vxlanSwitch", "l2tpv3Switch")
+    return when (selfKey) {
+        "vpn_switch" -> {
+            val others = tunnels.filter { on(it) }.toMutableList()
+            if (on("ipsecSwitch")) {
+                when (vpnMode) {
+                    "1" -> others.add("ipsecSwitch")
+                    "0" -> Unit // L2TP+IPSec is allowed by the panel.
+                    else -> return null
+                }
+            }
+            others
+        }
+        "ipsecSwitch" -> {
+            val others = tunnels.filter { on(it) }.toMutableList()
+            if (on("vpn_switch")) {
+                when (vpnMode) {
+                    "1" -> others.add("vpn_switch")
+                    "0" -> Unit
+                    else -> return null
+                }
+            }
+            others
+        }
+        else -> VPN_SWITCH_KEYS.filter { it != selfKey && on(it) }
+    }
+}
+
 /**
  * Panel blocks these tunnels in bridge mode (networkMode 7) or while
- * another VPN (cmd 425 switches) is on. Returns a Persian error or null.
+ * a conflicting VPN (cmd 425 switches) is on. Returns a Persian
+ * error or null. [vpnMode] is only needed for the VPN/IPSec cards
+ * (IPSec+PPTP forbidden, L2TP+IPSec ok); for IPSec it is read from
+ * the modem (cmd 425 vpnMode, else cmd 272) when not supplied.
  */
-private suspend fun vpnConflictError(
+internal suspend fun vpnConflictError(
     client: ModemClient,
-    selfKey: String
+    selfKey: String,
+    vpnMode: String? = null
 ): String? {
     val mode = withContext(Dispatchers.IO) { client.getCmd(277, tr("حالت شبکه")) }
     val modeJson = mode.json
@@ -4630,15 +5439,31 @@ private suspend fun vpnConflictError(
     }
     val vpn = withContext(Dispatchers.IO) { client.getCmd(425, tr("وضعیت VPNها")) }
     val json = vpn.json
-    val keys = listOf(
-        "l2tpv3Switch", "vxlanSwitch", "ipsecSwitch", "greSwitch", "vpn_switch"
-    )
     if (!vpn.ok || json == null || ModemClient.hasErrorIndicators(json) ||
-        !keys.all { json.has(it) }
+        !vpnSwitchesValid(json)
     ) {
         return tr("وضعیت VPNهای دیگر خوانده نشد؛ روشن کردن متوقف شد.")
     }
-    val others = keys.filter { it != selfKey && json.optString(it) == "1" }
+    var effectiveMode = vpnMode
+    if (selfKey == "ipsecSwitch" && effectiveMode == null &&
+        vpnSwitchValue(json, "vpn_switch") == "1"
+    ) {
+        // PPTP+IPSec is forbidden, L2TP+IPSec is not: the current
+        // VPN mode decides. cmd 425 may carry it; else cmd 272 does.
+        effectiveMode = json.optString("vpnMode").takeIf { it in listOf("0", "1") }
+        if (effectiveMode == null) {
+            val vpnConfig = withContext(Dispatchers.IO) {
+                client.getCmd(272, tr("VPN مودم"))
+            }
+            effectiveMode = vpnConfig.json?.optString("vpn_mode")
+                ?.takeIf { vpnConfig.ok && it in listOf("0", "1") }
+        }
+        if (effectiveMode == null) {
+            return tr("وضعیت VPNهای دیگر خوانده نشد؛ روشن کردن متوقف شد.")
+        }
+    }
+    val others = vpnConflictOthers(json, selfKey, effectiveMode)
+        ?: return tr("وضعیت VPNهای دیگر خوانده نشد؛ روشن کردن متوقف شد.")
     return if (others.isEmpty()) null
     else tr("یک VPN یا تونل دیگر روشن است؛ اول آن را خاموش کن.")
 }
@@ -4657,7 +5482,11 @@ internal fun GreCard(client: ModemClient) {
                 sw("greSwitch", "تونل GRE فعال باشد"),
                 tx("url", "آدرس سرور GRE"),
                 tx("peerIpValue", "IP طرف مقابل"),
-                tx("greIpValue", "IP داخل تونل")
+                tx("greIpValue", "IP داخل تونل"),
+                sw("greDefaultGW", "دروازه‌ی پیش‌فرض GRE"),
+                tx("greNatSwitch", "NAT تونل GRE"),
+                tx("workLevel", "سطح کاری GRE"),
+                ro("greStatus", "وضعیت GRE (خواندنی)")
             ),
             note = tr("هشدار: تونل اشتباه ترافیک را به مقصد نامعلوم می‌فرستد یا ") + tr("اینترنت را قطع می‌کند؛ هم‌زمان با VPNهای دیگر روشنش نکن.")
         ),
@@ -4665,7 +5494,9 @@ internal fun GreCard(client: ModemClient) {
         requiredKeys = setOf("greSwitch"),
         validator = { values ->
             if (values["greSwitch"] != "1") null
-            else if (!Validators.isValidHost(values["url"].orEmpty().trim()))
+            else if (!Validators.isValidHost(
+                    Validators.normalizeHost(values["url"].orEmpty())
+                ))
                 tr("آدرس سرور GRE معتبر نیست.")
             else if (!Validators.isValidIpv4(norm(values["peerIpValue"])) ||
                 !Validators.isValidIpv4(norm(values["greIpValue"])))
@@ -4681,14 +5512,69 @@ internal fun GreCard(client: ModemClient) {
             val payload = JSONObject()
                 .put("greSwitch", if (values["greSwitch"] == "1") "1" else "0")
             if (values["greSwitch"] == "1") {
-                payload.put("url", values["url"].orEmpty().trim())
+                // IP-like host with Persian digits -> ASCII before sending.
+                payload.put("url", Validators.normalizeHost(values["url"].orEmpty()))
                 payload.put("tunnel", "tunnel_gre")
                 payload.put("peerIpValue", norm(values["peerIpValue"]))
                 payload.put("greIpValue", norm(values["greIpValue"]))
+                payload.put(
+                    "greDefaultGW",
+                    if (values["greDefaultGW"] == "1") "1" else "0"
+                )
+                payload.put("greNatSwitch", norm(values["greNatSwitch"]))
+                payload.put("workLevel", norm(values["workLevel"]))
             }
             payload
         }
     )
+}
+
+/**
+ * One L2TPv3 tunnel against the panel rules (l2tpv3.js): name
+ * required with no whitespace, both IPs real host addresses
+ * (ipFormat), IDs unsigned 1..65536, and no duplicate
+ * local+peer pair, name, or tunnel ID (either direction) against
+ * [others].
+ */
+internal fun l2tpv3TunnelProblem(
+    rule: JSONObject,
+    others: List<JSONObject>
+): String? {
+    val name = rule.optString("name").trim()
+    val localIp = norm(rule.optString("localIP"))
+    val peerIp = norm(rule.optString("peerIP"))
+    val idKeys = listOf(
+        "tunnelID", "peertunnelID", "sessionID", "peersessionID"
+    )
+    fun idOf(obj: JSONObject, key: String): Int? =
+        Validators.parseUnsignedInt(obj.optString(key))
+    return when {
+        name.isEmpty() || name.any { it.isWhitespace() } ->
+            tr("نام تونل لازم است و نباید فاصله داشته باشد.")
+        !Validators.isValidHostIpv4(localIp) ||
+            !Validators.isValidHostIpv4(peerIp) ->
+            tr("IP محلی یا IP طرف مقابل تونل درست نیست.")
+        localIp == peerIp ->
+            tr("IP محلی و IP طرف مقابل تونل نباید یکی باشد.")
+        idKeys.any { key ->
+            val n = idOf(rule, key)
+            n == null || n !in 1..65536
+        } -> tr("شناسه‌های تونل و جلسه باید بین ۱ تا ۶۵۵۳۶ باشند.")
+        others.any { other ->
+            norm(other.optString("localIP")) == localIp &&
+                norm(other.optString("peerIP")) == peerIp
+        } -> tr("تونلی با همین IP محلی و طرف مقابل قبلاً ثبت شده است.")
+        others.any { it.optString("name").trim() == name } ->
+            tr("نام تونل تکراری است.")
+        others.any { other ->
+            val otherIds = listOf(
+                idOf(other, "tunnelID"), idOf(other, "peertunnelID")
+            )
+            idOf(rule, "tunnelID") in otherIds ||
+                idOf(rule, "peertunnelID") in otherIds
+        } -> tr("شناسه‌ی تونل تکراری است.")
+        else -> null
+    }
 }
 
 /**
@@ -4737,11 +5623,30 @@ internal fun L2tpv3Card(client: ModemClient) {
         // Panel: datas||[] and switch=="1" (missing = off + empty).
         val datasArray = ModemClient.datasList(result.json)
         val hasNonObject = result.ok && datasArray == null
+        // A present-but-unknown main switch blocks saving instead
+        // of reading as off (absent = off, like the panel). Tunnel
+        // fields must be scalar when present.
+        val switchOk = result.json == null ||
+            !ModemClient.present(result.json, "l2tpv3Switch") ||
+            isKnownSwitchValue(result.json.opt("l2tpv3Switch"))
+        val tunnelFieldsOk = datasArray != null &&
+            (0 until datasArray.length()).all { i ->
+                val tunnel = datasArray.optJSONObject(i)
+                tunnel != null && listOf(
+                    "name", "localIP", "peerIP", "tunnelID",
+                    "peertunnelID", "sessionID", "peersessionID", "state"
+                ).all { key ->
+                    !ModemClient.present(tunnel, key) ||
+                        isScalarFieldValue(tunnel.opt(key))
+                }
+            }
         loadedOk = result.ok && result.json != null &&
             !ModemClient.hasErrorIndicators(result.json) &&
-            datasArray != null
+            datasArray != null && switchOk && tunnelFieldsOk
         if (loadedOk) {
-            switchOn = result.json?.optString("l2tpv3Switch") == "1"
+            switchOn = knownSwitchOn(
+                result.json?.opt("l2tpv3Switch")
+            ) == true
             tunnels.clear()
             val datas = result.json?.optJSONArray("datas")
             if (datas != null) {
@@ -4785,8 +5690,11 @@ internal fun L2tpv3Card(client: ModemClient) {
                 enabled = loadedOk && !busy
             )
         }
-        if (statusText.isNotEmpty()) {
-            KeyValueRow(tr("وضعیت تونل‌ها (کد مودم)"), statusText)
+        // Panel decodes cmd 398 status as a bitmask: bit i (LSB first)
+        // is tunnel i connected state.
+        val tunnelStates = remember(statusText) {
+            val mask = statusText.toLongOrNull() ?: 0L
+            (0 until 32).map { i -> (mask shr i) and 1L == 1L }
         }
         if (tunnels.isEmpty()) Text(tr("قانونی ثبت نشده است."), color = Muted)
         tunnels.forEachIndexed { index, tunnel ->
@@ -4796,7 +5704,9 @@ internal fun L2tpv3Card(client: ModemClient) {
             ) {
                 Text(
                     "${tunnel.optString("name")} ${tunnel.optString("localIP")} ←→ " +
-                        tunnel.optString("peerIP"),
+                        tunnel.optString("peerIP") + " • " +
+                        if (tunnelStates.getOrElse(index) { false }) tr("متصل")
+                        else tr("قطع"),
                     modifier = Modifier.weight(1f), fontSize = 14.sp
                 )
                 TextButton(
@@ -4809,7 +5719,6 @@ internal fun L2tpv3Card(client: ModemClient) {
                 ) { Text(tr("حذف"), color = Color(0xFFFCA5A5)) }
             }
         }
-        Spacer(Modifier.height(8.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(
                 onClick = { adding = true },
@@ -4847,21 +5756,12 @@ internal fun L2tpv3Card(client: ModemClient) {
             fields = fields,
             rule = draft,
             validateRule = { rule ->
-                val idKeys = listOf(
-                    "tunnelID", "peertunnelID", "sessionID", "peersessionID"
+                l2tpv3TunnelProblem(
+                    rule,
+                    tunnels.filterIndexed { index, _ ->
+                        adding || index != editingIndex
+                    }
                 )
-                when {
-                    rule.optString("name").isBlank() ->
-                        tr("نام تونل و هر دو IP لازم است.")
-                    !Validators.isValidIpv4(norm(rule.optString("localIP"))) ||
-                        !Validators.isValidIpv4(norm(rule.optString("peerIP"))) ->
-                        tr("IP محلی یا IP طرف مقابل تونل درست نیست.")
-                    idKeys.any {
-                        val n = normInt(rule.optString(it))
-                        n == null || n !in 1..65536
-                    } -> tr("شناسه‌های تونل و جلسه باید بین ۱ تا ۶۵۵۳۶ باشند.")
-                    else -> null
-                }
             },
             onDismiss = {
                 adding = false
@@ -4887,6 +5787,24 @@ internal fun L2tpv3Card(client: ModemClient) {
                     status = tr("بدون هیچ تونلی نمی‌شود L2TPv3 را روشن کرد؛ اول یک تونل اضافه کن.")
                     statusError = true
                     return@ConfirmDialog
+                }
+                // Loaded tunnels are revalidated before enabling:
+                // an invalid/duplicate tunnel from the modem must
+                // not be switched on unexamined. Turning off stays
+                // allowed with the list preserved as loaded.
+                if (switchOn) {
+                    val problem = tunnels.withIndex()
+                        .firstNotNullOfOrNull { (index, tunnel) ->
+                            l2tpv3TunnelProblem(
+                                tunnel,
+                                tunnels.filterIndexed { i, _ -> i != index }
+                            )
+                        }
+                    if (problem != null) {
+                        status = problem
+                        statusError = true
+                        return@ConfirmDialog
+                    }
                 }
                 busy = true
                 scope.launch {
@@ -5014,6 +5932,7 @@ internal fun SliceCard(client: ModemClient) {
         FormSpec(
             title = "برش شبکه‌ی 5G (Slice)",
             cmd = 254,
+            omitWhenSwitchOff = "slice_sw",
             disconnectRisk = true,
             fields = listOf(
                 sw("slice_sw", "برش شبکه فعال باشد"),
@@ -5166,7 +6085,6 @@ internal fun EsimCard(client: ModemClient) {
             tr("اگر سیم‌کارت فیزیکی استفاده می‌کنی، این بخش را دست نزن."),
             color = Muted, fontSize = 13.sp
         )
-        Spacer(Modifier.height(6.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(
                 onClick = { scope.launch { loadInfo() } },
@@ -5177,7 +6095,6 @@ internal fun EsimCard(client: ModemClient) {
                 enabled = !busy && infoOk
             ) { Text(tr("دانلود و نصب eSIM")) }
         }
-        Spacer(Modifier.height(6.dp))
         Button(
             onClick = { confirmAction = "reset" },
             enabled = !busy && infoOk && hasProfile
@@ -5313,21 +6230,18 @@ internal fun SimUnlockCard(client: ModemClient) {
                 tr("تلاش‌های آنلاک تمام شده است؛ دیگر کد وارد نکن، مودم ممکن است برای همیشه قفل شده باشد."),
                 color = Color(0xFFFCA5A5), fontSize = 13.sp
             )
-            Spacer(Modifier.height(6.dp))
         }
         if (loadedOk && !stateKnown) {
             Text(
                 tr("وضعیت تلاش‌ها یا قابلیت آنلاک مشخص نیست؛ آنلاک غیرفعال است."),
                 color = Color(0xFFFCA5A5), fontSize = 13.sp
             )
-            Spacer(Modifier.height(6.dp))
         }
         if (featureOff) {
             Text(
                 tr("قابلیت آنلاک روی این مودم خاموش است."),
                 color = Color(0xFFFCA5A5), fontSize = 13.sp
             )
-            Spacer(Modifier.height(6.dp))
         }
         OutlinedTextField(
             value = code,
@@ -5340,13 +6254,11 @@ internal fun SimUnlockCard(client: ModemClient) {
             enabled = loadedOk && !busy && stateKnown && !exhausted && !featureOff,
             modifier = Modifier.fillMaxWidth()
         )
-        Spacer(Modifier.height(6.dp))
         Text(
             tr("هشدار: کد اشتباه از تلاش‌های باقی‌مانده کم می‌کند و ممکن است ") +
                 tr("مودم برای همیشه روی اپراتور قفل شود. فقط کد رسمی را وارد کن."),
             color = Color(0xFFFCA5A5), fontSize = 13.sp
         )
-        Spacer(Modifier.height(6.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
                 onClick = { confirm = true },
@@ -5540,7 +6452,6 @@ internal fun MeshCard(client: ModemClient) {
                 tr("MESH الان خاموش است؛ جفت‌سازی تا روشن و ذخیره‌کردن MESH غیرفعال است و خودش MESH را روشن نمی‌کند."),
                 color = Color(0xFFFCA5A5), fontSize = 13.sp
             )
-            Spacer(Modifier.height(6.dp))
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
@@ -5596,7 +6507,6 @@ internal fun MeshCard(client: ModemClient) {
             tr("داده‌ی خام توپولوژی از مودم؛ اگر MESH خاموش باشد ممکن است خالی باشد."),
             color = Muted, fontSize = 13.sp
         )
-        Spacer(Modifier.height(6.dp))
         OutlinedButton(
             onClick = { scope.launch { loadTopology() } },
             enabled = !topologyBusy
@@ -5660,19 +6570,15 @@ internal fun AntennaCard(client: ModemClient) {
                     else -> antennaStatus
                 }
             )
-            KeyValueRow(
-                tr("وضعیت دستی"),
-                when (manualStatus.lowercase()) {
-                    "auto", "0", "" -> tr("خودکار (Auto)")
-                    else -> manualStatus
-                }
-            )
+            KeyValueRow(tr("حالت آنتن"), tr("خودکار (Auto)"))
+            if (manualStatus.isNotBlank()) {
+                KeyValueRow(tr("وضعیت دستی آنتن"), manualStatus)
+            }
         }
         Text(
-            tr("این قابلیت در پنل برای مدل‌های X25/X12 است و روی X28 Pro به احتمال زیاد پشتیبانی نمی‌شود؛ وضعیت بالا فقط خواندنی است و ذخیره‌ای انجام نمی‌شود."),
+            tr("در پنل این مودم آنتن فقط حالت خودکار (Auto) دارد و گزینه‌ی دستی ندارد؛ وضعیت بالا فقط خواندنی است."),
             color = Muted, fontSize = 13.sp
         )
-        Spacer(Modifier.height(6.dp))
         OutlinedButton(
             onClick = { scope.launch { load() } },
             enabled = !busy
@@ -5712,7 +6618,15 @@ internal fun WanLinkDetectCard(client: ModemClient) {
                 tx("dnsv6_server1", "DNS IPv6 اول"),
                 tx("dnsv6_server2", "DNS IPv6 دوم"),
                 tx("dnsv6_server3", "DNS IPv6 سوم"),
-                ro("wan_mode", "حالت WAN فعلی")
+                ro("wan_mode", "حالت WAN فعلی"),
+                // Reported by the GET (capture 2026-12-28) but
+                // not in the panel's POST payload
+                // (wanLinkDetectSetting.js): read-only, never
+                // editable-but-not-sent.
+                ro("dial_wait_time", "انتظار شماره‌گیری (ثانیه، خواندنی)"),
+                ro("selectType", "نوع انتخاب WAN (خواندنی)"),
+                ro("LinkMode", "حالت پیوند (LinkMode، خواندنی)"),
+                ro("IpVersion", "نسخه‌ی IP بررسی (خواندنی)")
             ),
             getExtra = JSONObject().put("methods", "GET"),
             note = tr("اگر اقدام را روی ری‌استارت بگذاری، قطع موقت اینترنت اپراتور ") + tr("مودم را خودکار ری‌استارت می‌کند.")
@@ -5745,7 +6659,8 @@ internal fun WanLinkDetectCard(client: ModemClient) {
                         "wanLinkDetectIP3"
                     ).any { key ->
                         val ip = norm(values[key])
-                        ip.isNotEmpty() && !Validators.isValidIpv4(ip)
+                        // Capture: IP3 is a hostname (www.qq.com).
+                        ip.isNotEmpty() && !Validators.isValidHost(ip)
                     }
                 ) tr("IP بررسی قطع اینترنت درست نیست.")
                 else if (values["dnsv4_server_sw"] == "1" &&
@@ -5848,7 +6763,7 @@ internal fun MultiApnCard(client: ModemClient) {
             sw("apnNat$i", tr("APN %s — NAT").format(i)),
             tx("apnName$i", tr("APN %s — نام APN").format(i)),
             nm("apnMTU$i", tr("APN %s — MTU").format(i)),
-            ch("pppType$i", tr("APN %s — نوع IP").format(i), *ipVersionOptions),
+            ch("pppType$i", tr("APN %s — نوع IP").format(i), "IP" to "IPv4", "IPV6" to "IPv6", "IPV4V6" to "IPv4+IPv6"),
             ch("authType$i", tr("APN %s — احراز هویت").format(i),
                 "0" to "بدون احراز هویت", "1" to "PAP", "2" to "CHAP", "3" to "PAP/CHAP"),
             tx("pppUsername$i", tr("APN %s — نام کاربری").format(i)),
@@ -5903,6 +6818,91 @@ internal fun multiDhcpLanMark(loaded: String?, count: Int): String {
     return (vlanHex + low).toLongOrNull(16)?.toString(16) ?: low
 }
 
+/**
+ * Multiple-DHCP save gate: every LAN's address/mask, pool (ordered,
+ * inside its subnet, excluding the LAN address and network/
+ * broadcast), DNS, lease time, IPv6 set and bind-port hex are
+ * validated because all of them are written back on save; LAN
+ * subnets must not overlap each other.
+ */
+internal fun multiDhcpProblem(
+    values: Map<String, String>,
+    count: Int
+): String? {
+    val subnets = mutableListOf<Pair<Long, Long>>()
+    for (i in 1..count) {
+        val lanIp = norm(values["lanIp$i"])
+        val mask = norm(values["netMask$i"])
+        val on = values["dhcpServer$i"] == "1"
+        val begin = norm(values["ipBegin$i"])
+        val end = norm(values["ipEnd$i"])
+        val expire = Validators.parseUnsignedInt(
+            norm(values["expireTime$i"]).removeSuffix("h")
+        )
+        val bindPort = norm(values["bindPort$i"])
+        val ipv6Mode = norm(values["ipv6_mode$i"])
+        val ipv6Any = listOf(
+            "ipv6_startIp$i", "ipv6_endIp$i",
+            "ipv6_main_dns$i", "ipv6_vice_dns$i"
+        ).any { norm(values[it]).isNotEmpty() }
+        val problem = when {
+            !Validators.isValidIpv4(lanIp) || !isValidNetmask(mask) ->
+                tr("IP یا ماسک یکی از LANها درست نیست.")
+            isLanNetworkOrBroadcast(lanIp, lanIp, mask) ->
+                tr("IP مودم در یکی از LANها آدرس شبکه یا پخش است.")
+            expire == null || expire !in 1..168 ->
+                tr("مدت اجاره‌ی یکی از LANها باید بین ۱ تا ۱۶۸ ساعت باشد.")
+            listOf("mainDns$i", "viceDns$i").any { key ->
+                val dns = norm(values[key])
+                dns.isNotEmpty() && !Validators.isValidIpv4(dns)
+            } -> tr("DNS یکی از LANها درست نیست.")
+            on && (begin.isEmpty() || end.isEmpty()) ->
+                tr("بازه‌ی DHCP یا مدت اجاره‌ی یکی از LANها درست نیست.")
+            (begin.isEmpty() != end.isEmpty()) ->
+                tr("بازه‌ی DHCP یا مدت اجاره‌ی یکی از LANها درست نیست.")
+            begin.isNotEmpty() &&
+                (!Validators.isValidIpv4(begin) ||
+                    !Validators.isValidIpv4(end) ||
+                    !Validators.isIpRangeOrdered(begin, end)) ->
+                tr("بازه‌ی DHCP یا مدت اجاره‌ی یکی از LANها درست نیست.")
+            begin.isNotEmpty() &&
+                (ipInLanSubnet(begin, lanIp, mask) != true ||
+                    ipInLanSubnet(end, lanIp, mask) != true) ->
+                tr("بازه‌ی DHCP یکی از LANها باید داخل زیرشبکه‌ی خودش باشد.")
+            begin.isNotEmpty() &&
+                (ipRangeContains(begin, end, lanIp) ||
+                    isLanNetworkOrBroadcast(begin, lanIp, mask) ||
+                    isLanNetworkOrBroadcast(end, lanIp, mask)) ->
+                tr("بازه‌ی DHCP یکی از LANها نباید شامل IP مودم یا آدرس شبکه/پخش باشد.")
+            bindPort.isNotEmpty() &&
+                (bindPort.length > 8 ||
+                    bindPort.any { it !in "0123456789abcdefABCDEF" }) ->
+                tr("پورت‌های متصل یکی از LANها باید هگز باشد.")
+            // An absent IPv6 set (mode and fields all empty) stays
+            // absent-compatible; anything present must validate.
+            ipv6Mode.isNotEmpty() || ipv6Any -> dhcpIpv6Problem(
+                ipv6Mode, values["ipv6_startIp$i"],
+                values["ipv6_endIp$i"], values["ipv6_main_dns$i"],
+                values["ipv6_vice_dns$i"]
+            )
+            else -> null
+        }
+        if (problem != null) return problem
+        val lanLong = Validators.ipv4ToLong(lanIp) ?: return tr("IP یا ماسک یکی از LANها درست نیست.")
+        val maskLong = Validators.ipv4ToLong(mask) ?: return tr("IP یا ماسک یکی از LANها درست نیست.")
+        val network = lanLong and maskLong
+        val broadcast = network or (maskLong.inv() and 0xFFFFFFFFL)
+        if (subnets.any { (otherNetwork, otherBroadcast) ->
+                network <= otherBroadcast && otherNetwork <= broadcast
+            }
+        ) {
+            return tr("زیرشبکه‌های LANها نباید با هم هم‌پوشانی داشته باشند.")
+        }
+        subnets.add(network to broadcast)
+    }
+    return null
+}
+
 @Composable
 internal fun MultiDhcpCard(client: ModemClient) {
     DynamicIndexedCard(
@@ -5931,20 +6931,7 @@ internal fun MultiDhcpCard(client: ModemClient) {
             tx("bindPort$i", tr("LAN %s — پورت‌های متصل (هگز، مثل پنل)").format(i))
         ) },
         validatorFor = { values, count, _ ->
-            (1..count).firstNotNullOfOrNull { i ->
-                val exp = norm(values["expireTime$i"]).removeSuffix("h").toIntOrNull()
-                when {
-                    !Validators.isValidIpv4(norm(values["lanIp$i"])) ||
-                        !isValidNetmask(values["netMask$i"]) ->
-                        tr("IP یا ماسک یکی از LANها درست نیست.")
-                    values["dhcpServer$i"] == "1" &&
-                        (!Validators.isValidIpv4(norm(values["ipBegin$i"])) ||
-                            !Validators.isValidIpv4(norm(values["ipEnd$i"])) ||
-                            exp == null || exp !in 1..168) ->
-                        tr("بازه‌ی DHCP یا مدت اجاره‌ی یکی از LANها درست نیست.")
-                    else -> null
-                }
-            }
+            multiDhcpProblem(values, count)
         },
         successCheck = { wifiFlagIs(it, "0") },
         buildPayloadFor = { values, count, loaded ->
@@ -5974,6 +6961,42 @@ internal fun MultiDhcpCard(client: ModemClient) {
     )
 }
 
+/**
+ * IPSec dependents that must be known before saving ON: every
+ * field the payload sends for the chosen connect type. Absent
+ * from the GET and still blank here blocks saving ON (turning
+ * OFF, which posts only the switch, is always allowed); no
+ * panel-default values are invented for omitted fields.
+ */
+internal fun ipsecSaveOnBlocked(
+    values: Map<String, String>,
+    loaded: JSONObject?
+): Boolean {
+    if (values["ipsecSwitch"] != "1") return false
+    val keys = mutableSetOf(
+        "ruleName", "connectType", "mtu", "peerIp", "ikeVersion",
+        "ikeEncrypt", "ikeDic", "preshare", "ikeGroup",
+        "ikeLifeTime", "ikeDpdSwitch", "ikeDpddelay",
+        "ikeDpdtimeout", "lifeTime", "encrypt", "dic", "group"
+    )
+    if (values["connectType"] == "tunnel") {
+        keys += setOf(
+            "localIp", "localSubnetIp", "localMask",
+            "peerSubnetIp", "peerMask"
+        )
+    }
+    // ikeDpdSwitch blank in the capture while off: a switch the
+    // user leaves off needs no loaded value (payload sends "0"
+    // only as the explicit off state of a form being turned on
+    // with every other dependent known).
+    return keys.any { key ->
+        key != "ikeDpdSwitch" &&
+            (loaded == null || !ModemClient.present(loaded, key) ||
+                !isScalarFieldValue(loaded.opt(key))) &&
+            values[key].orEmpty().isBlank()
+    }
+}
+
 /** IPSec VPN (panel Device > VPN > IPSec), cmd 281 subcmd 0; success flag=="1". */
 @Composable
 internal fun IpsecCard(client: ModemClient) {
@@ -5988,31 +7011,84 @@ internal fun IpsecCard(client: ModemClient) {
             note = "با GRE/L2TPv3/VXLAN و VPN دیگر هم‌زمان فعال نمی‌شود؛ پنل خودش جلوی تداخل را می‌گیرد.",
             fields = listOf(
                 sw("ipsecSwitch", "IPSec فعال باشد"),
+                ro("vpnSwitch", "وضعیت VPN عمومی (خواندنی)"),
+                ro("vpnMode", "حالت VPN عمومی (خواندنی)"),
                 tx("ruleName", "نام قانون"),
-                ch("connectType", "نوع اتصال", "tunnel" to "تونل", "transport" to "انتقال"),
+                ch("connectType", "نوع اتصال", "tunnel" to "Tunnel", "transport" to "Transport"),
                 nm("mtu", "MTU"),
                 tx("localIp", "IP محلی"), tx("localSubnetIp", "زیرشبکه‌ی محلی"),
-                tx("localMask", "ماسک محلی", "255.255.255.0"),
+                tx("localMask", "ماسک محلی"),
                 tx("peerIp", "IP طرف مقابل"), tx("peerSubnetIp", "زیرشبکه‌ی طرف مقابل"),
-                tx("peerMask", "ماسک طرف مقابل", "255.255.255.0"),
-                ch("ikeVersion", "نسخه‌ی IKE", "1" to "IKEv1", "2" to "IKEv2"),
-                tx("ikeEncrypt", "رمزنگاری IKE"), tx("ikeDic", "احراز IKE"),
+                tx("peerMask", "ماسک طرف مقابل"),
+                ch("ikeVersion", "نسخه‌ی IKE", "1" to "IKE V1", "2" to "IKE V2"),
+                ch(
+                    "ikeEncrypt", "رمزنگاری IKE",
+                    "des" to "des", "3des" to "3des", "aes128" to "aes-128",
+                    "aes192" to "aes-192", "aes256" to "aes-256"
+                ),
+                ch(
+                    "ikeDic", "احراز IKE",
+                    "md5" to "md5", "sha1" to "sha1", "sha256" to "sha256"
+                ),
                 pw("preshare", "کلید مشترک (PSK)"),
-                tx("ikeGroup", "گروه IKE"), nm("ikeLifeTime", "عمر IKE (ساعت)"),
+                ch(
+                    "ikeGroup", "گروه IKE (Diffie-Hellman)",
+                    "modp768" to "Group1(768 Bit)",
+                    "modp1024" to "Group2(1024 Bit)",
+                    "modp1536" to "Group5(1536 Bit)",
+                    "modp2048" to "Group14(2048 Bit)"
+                ),
+                nm("ikeLifeTime", "عمر IKE (ساعت)"),
                 sw("ikeDpdSwitch", "تشخیص قطع همتا (DPD)"),
                 nm("ikeDpddelay", "فاصله‌ی DPD"), nm("ikeDpdtimeout", "مهلت DPD"),
                 nm("lifeTime", "عمر IPsec (ساعت)"),
-                tx("encrypt", "رمزنگاری IPsec"), tx("dic", "احراز IPsec"),
-                tx("group", "گروه PFS")
+                ch(
+                    "encrypt", "رمزنگاری IPsec",
+                    "des" to "des", "3des" to "3des", "aes128" to "aes-128",
+                    "aes192" to "aes-192", "aes256" to "aes-256"
+                ),
+                ch(
+                    "dic", "احراز IPsec",
+                    "md5" to "md5", "sha1" to "sha1", "sha256" to "sha256"
+                ),
+                ch(
+                    "group", "گروه PFS",
+                    "modp768" to "Group1(768 Bit)",
+                    "modp1024" to "Group2(1024 Bit)",
+                    "modp1536" to "Group5(1536 Bit)",
+                    "modp2048" to "Group14(2048 Bit)",
+                    "none" to "None"
+                )
             )
         ),
         validator = { v ->
             if (v["ipsecSwitch"] != "1") null else {
-                val mtu = normInt(v["mtu"])
+                val mtu = normUnsignedInt(v["mtu"])
+                val encryptOptions = setOf("des", "3des", "aes128", "aes192", "aes256")
+                val dicOptions = setOf("md5", "sha1", "sha256")
+                val groupOptions = setOf("modp768", "modp1024", "modp1536", "modp2048")
                 when {
+                    // Dropdown values must be real panel options;
+                    // an empty/unknown "" is never saved.
+                    v["connectType"] !in setOf("tunnel", "transport") ||
+                        v["ikeVersion"] !in setOf("1", "2") ||
+                        v["ikeEncrypt"] !in encryptOptions ||
+                        v["encrypt"] !in encryptOptions ||
+                        v["ikeDic"] !in dicOptions ||
+                        v["dic"] !in dicOptions ||
+                        v["ikeGroup"] !in groupOptions ||
+                        v["group"] !in groupOptions + "none" ->
+                        tr("گزینه‌های IPSec درست نیستند؛ فرم را دوباره بخوان.")
                     v["ruleName"].orEmpty().isBlank() -> tr("نام قانون IPSec لازم است.")
                     v["preshare"].orEmpty().isBlank() -> tr("کلید مشترک (PSK) برای IPSec لازم است.")
                     mtu == null || mtu !in 1..1500 -> tr("MTU باید بین ۱ تا ۱۵۰۰ باشد.")
+                    normUnsignedInt(v["ikeLifeTime"])?.let { it !in 0..24 } != false ||
+                        normUnsignedInt(v["lifeTime"])?.let { it !in 0..24 } != false ->
+                        tr("عمر IKE و IPsec باید بین ۰ تا ۲۴ ساعت باشد.")
+                    normUnsignedInt(v["ikeDpddelay"])?.let { it !in 10..999 } != false ->
+                        tr("فاصله‌ی DPD باید بین ۱۰ تا ۹۹۹ ثانیه باشد.")
+                    normUnsignedInt(v["ikeDpdtimeout"])?.let { it !in 30..1000 } != false ->
+                        tr("مهلت DPD باید بین ۳۰ تا ۱۰۰۰ ثانیه باشد.")
                     !Validators.isValidIpv4(norm(v["peerIp"])) ->
                         tr("IP طرف مقابل IPSec درست نیست.")
                     v["connectType"] == "tunnel" &&
@@ -6027,7 +7103,105 @@ internal fun IpsecCard(client: ModemClient) {
             }
         },
         successCheck = { wifiFlagIs(it, "1") },
-        requiredKeys = setOf("ipsecSwitch")
+        // Only the switch must load: omitted dependents (capture
+        // 2026-12-28 sends them blank while off; other firmware
+        // may omit them) never block turning IPSec off, and
+        // saving ON is blocked until every dependent is known
+        // (loaded or entered) instead of inventing panel defaults.
+        requiredKeys = setOf("ipsecSwitch"),
+        validatorWithLoaded = { values, loaded ->
+            if (ipsecSaveOnBlocked(values, loaded)) {
+                tr("بعضی فیلدهای این بخش از مودم خوانده نشد؛ روشن ذخیره‌کردنش ممکن است تنظیمات ذخیره‌شده را پاک کند. فقط خاموش‌کردن مجاز است؛ اول «خواندن دوباره» را بزن.")
+            } else {
+                null
+            }
+        },
+        preSave = { values ->
+            if (values["ipsecSwitch"] == "1") {
+                vpnConflictError(client, "ipsecSwitch")
+            } else {
+                null
+            }
+        },
+        buildPayload = { values, _ ->
+            // Exact panel payload (ipSec.js clickBtnSave): transport
+            // mode omits every tunnel field.
+            val payload = JSONObject().put("subcmd", 0)
+            if (values["ipsecSwitch"] != "1") {
+                payload.put("ipsecSwitch", "0")
+            } else {
+                payload.put("ipsecSwitch", "1")
+                    .put("ruleName", values["ruleName"].orEmpty().trim())
+                    .put("connectType", values["connectType"].orEmpty())
+                    .put("mtu", norm(values["mtu"]))
+                if (values["connectType"] == "tunnel") {
+                    payload.put("localIp", norm(values["localIp"]))
+                        .put("localSubnetIp", norm(values["localSubnetIp"]))
+                        .put("localMask", norm(values["localMask"]))
+                        .put("peerSubnetIp", norm(values["peerSubnetIp"]))
+                        .put("peerMask", norm(values["peerMask"]))
+                }
+                payload.put("peerIp", norm(values["peerIp"]))
+                    .put("ikeVersion", values["ikeVersion"].orEmpty())
+                    .put("ikeEncrypt", values["ikeEncrypt"].orEmpty())
+                    .put("ikeDic", values["ikeDic"].orEmpty())
+                    .put("preshare", values["preshare"].orEmpty())
+                    .put("ikeGroup", values["ikeGroup"].orEmpty())
+                    .put("ikeLifeTime", norm(values["ikeLifeTime"]))
+                    .put("ikeDpdSwitch", sw01(values["ikeDpdSwitch"]))
+                    .put("ikeDpddelay", norm(values["ikeDpddelay"]))
+                    .put("ikeDpdtimeout", norm(values["ikeDpdtimeout"]))
+                    .put("lifeTime", norm(values["lifeTime"]))
+                    .put("encrypt", values["encrypt"].orEmpty())
+                    .put("dic", values["dic"].orEmpty())
+                    .put("group", values["group"].orEmpty())
+            }
+            payload
+        }
     )
-    InfoCard(client, 281, "وضعیت IPSec", JSONObject().put("subcmd", 1))
+    IpsecStatusCard(client)
+}
+
+/** IPSec status: cmd 281 subcmd 1, exact panel fields (ipSecStatus.js). */
+@Composable
+internal fun IpsecStatusCard(client: ModemClient) {
+    var result by remember { mutableStateOf<CmdResult?>(null) }
+    var reloadTick by remember { mutableStateOf(0) }
+    LaunchedEffect(reloadTick) {
+        result = withContext(Dispatchers.IO) {
+            client.getCmd(281, tr("وضعیت IPSec"), JSONObject().put("subcmd", 1))
+        }
+    }
+    SectionCard(tr("وضعیت IPSec")) {
+        val r = result
+        when {
+            r == null -> Text(tr("در حال خواندن از مودم…"), color = Muted)
+            !r.ok && r.json == null -> StatusLine(r.error, true)
+            else -> {
+                val json = r.json
+                // Panel: a "message" field means no tunnel; all "-".
+                val empty = json == null || json.has("message")
+                fun field(key: String): String =
+                    if (empty) "-" else json?.optString(key).orEmpty().ifEmpty { "-" }
+                KeyValueRow(tr("نام قانون IPSec"), field("ipsec_policy_name"))
+                KeyValueRow(tr("آدرس محلی"), field("left"))
+                KeyValueRow(tr("آدرس طرف مقابل"), field("right"))
+                KeyValueRow(tr("جریان داده"), field("data_stream"))
+                KeyValueRow(tr("الگوریتم IKE"), field("ike"))
+                KeyValueRow(tr("الگوریتم ESP"), field("esp"))
+                KeyValueRow(tr("مدت اتصال"), field("ipsec_uptime"))
+                KeyValueRow(
+                    tr("وضعیت اتصال IPSec"),
+                    if (empty) "-"
+                    else if (json?.optString("ipsec_status") == "1") tr("متصل")
+                    else tr("قطع")
+                )
+                KeyValueRow(tr("داده‌ی دریافتی"), field("ipsec_rx_data"))
+                KeyValueRow(tr("داده‌ی ارسالی"), field("ipsec_tx_data"))
+            }
+        }
+        OutlinedButton(onClick = { result = null; reloadTick++ }) {
+            Text(tr("خواندن دوباره"))
+        }
+    }
 }

@@ -61,25 +61,7 @@ private fun ExtraChoiceRow(
     enabled: Boolean = true,
     onChange: (String) -> Unit
 ) {
-    Text(tr(label), color = Muted, fontSize = 13.sp)
-    Row(
-        modifier = Modifier.horizontalScroll(rememberScrollState()),
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        options.forEach { (optValue, optLabel) ->
-            FilterChip(
-                selected = value == optValue,
-                enabled = enabled,
-                onClick = { onChange(optValue) },
-                label = { Text(tr(optLabel)) },
-                colors = FilterChipDefaults.filterChipColors(
-                    selectedContainerColor = Color(0xFF2563EB),
-                    selectedLabelColor = Color.White,
-                    containerColor = Color(0x99131E3A)
-                )
-            )
-        }
-    }
+    AppDropdown(label = label, value = value, options = options, enabled = enabled, onChange = onChange)
 }
 
 private fun formatFlowMb(mb: Double): String = when {
@@ -172,8 +154,14 @@ private fun InternetFormCard(
                 client.getCmd(spec.loadCmd ?: spec.cmd, spec.title, spec.getExtra)
             }
             val json = result.json
+            // Scalar + known-switch checks run alongside a custom
+            // loadedCheck too: it only names key fields, so without
+            // these an object/array value (or an unknown switch
+            // value read as off) would enable saving it back.
             loadedOk = result.ok && json != null &&
                 !ModemClient.hasErrorIndicators(json) &&
+                formScalarFieldsOk(spec, json) &&
+                (normalizeSwitch != null || formSwitchFieldsOk(spec, json)) &&
                 (loadedCheck?.invoke(json) ?: formPayloadOk(spec, json))
             if (loadedOk) {
                 loadedJson = json
@@ -250,13 +238,11 @@ private fun InternetFormCard(
                         },
                         modifier = Modifier.fillMaxWidth()
                     )
-                    Spacer(Modifier.height(6.dp))
                 }
             }
         }
         if (spec.note != null) {
             Text(tr(spec.note), color = Muted, fontSize = 13.sp)
-            Spacer(Modifier.height(6.dp))
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
@@ -367,8 +353,9 @@ internal fun trafficLoadedOk(
     unit: String?,
     startDate: String?
 ): Boolean {
-    if (limitSwitch.isNullOrBlank()) return false
-    val on = limitSwitch.trim() == "1" || limitSwitch.trim() == "true"
+    // Unknown switch values block saving, never read as off.
+    if (!isKnownSwitchValue(limitSwitch)) return false
+    val on = knownSwitchOn(limitSwitch) == true
     if (!on) return true
     return !limitSize.isNullOrBlank() && !unit.isNullOrBlank() &&
         !startDate.isNullOrBlank()
@@ -460,6 +447,7 @@ internal fun TrafficCard(client: ModemClient) {
     var loadedUnit by remember { mutableStateOf("") }
     var loadedStartDate by remember { mutableStateOf("") }
     var usedMb by remember { mutableStateOf<Double?>(null) }
+    var rawTraffic by remember { mutableStateOf<JSONObject?>(null) }
     var calibrateValue by remember { mutableStateOf("") }
     var calibrateUnit by remember { mutableStateOf("1") }
     var status by remember { mutableStateOf<String?>(null) }
@@ -486,6 +474,7 @@ internal fun TrafficCard(client: ModemClient) {
                     json.str("startDate").ifEmpty { null }
                 )
             if (loadedOk && json != null) {
+                rawTraffic = json
                 limitOn = json.switchOn("limitSwitch")
                 loadedLimitSize = json.str("limitSize")
                 loadedUnit = json.str("flow_limit_unit")
@@ -554,7 +543,6 @@ internal fun TrafficCard(client: ModemClient) {
         }
         usedMb?.let { KeyValueRow(tr("مصرف این دوره"), formatFlowMb(it)) }
         ExtraSwitchRow(tr("سقف مصرف فعال باشد"), limitOn) { limitOn = it }
-        Spacer(Modifier.height(6.dp))
         OutlinedTextField(
             value = limitSize,
             onValueChange = { limitSize = it },
@@ -562,12 +550,10 @@ internal fun TrafficCard(client: ModemClient) {
             singleLine = true,
             modifier = Modifier.fillMaxWidth()
         )
-        Spacer(Modifier.height(6.dp))
         ExtraChoiceRow(
             tr("واحد سقف"), unit,
             listOf("0" to "MB", "1" to "GB", "2" to "TB")
         ) { unit = it }
-        Spacer(Modifier.height(6.dp))
         OutlinedTextField(
             value = startDate,
             onValueChange = { startDate = it },
@@ -579,7 +565,6 @@ internal fun TrafficCard(client: ModemClient) {
             tr("تغییر روز شروع دوره، مصرف ثبت‌شده را پاک می‌کند."),
             color = Muted, fontSize = 13.sp
         )
-        Spacer(Modifier.height(8.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
                 onClick = {
@@ -596,9 +581,7 @@ internal fun TrafficCard(client: ModemClient) {
                 Text(tr("خواندن دوباره"))
             }
         }
-        Spacer(Modifier.height(12.dp))
         Text(tr("کالیبره کردن مصرف"), fontWeight = FontWeight.Bold, color = Color.White)
-        Spacer(Modifier.height(6.dp))
         OutlinedTextField(
             value = calibrateValue,
             onValueChange = { calibrateValue = it },
@@ -606,12 +589,10 @@ internal fun TrafficCard(client: ModemClient) {
             singleLine = true,
             modifier = Modifier.fillMaxWidth()
         )
-        Spacer(Modifier.height(6.dp))
         ExtraChoiceRow(
             tr("واحد کالیبره"), calibrateUnit,
             listOf("0" to "MB", "1" to "GB", "2" to "TB")
         ) { calibrateUnit = it }
-        Spacer(Modifier.height(8.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(
                 onClick = {
@@ -670,11 +651,16 @@ internal fun TrafficCard(client: ModemClient) {
                                     loadedLimitSize, loadedUnit,
                                     loadedStartDate
                                 )
-                            JSONObject()
-                                .put("limitSwitch", if (limitOn) 1 else 0)
-                                .put("limitSize", size)
-                                .put("flow_limit_unit", unitValue)
-                                .put("startDate", dayValue)
+                            // National/roaming/SMS-notice fields
+                            // round-trip unchanged.
+                            mergePreserved(
+                                JSONObject()
+                                    .put("limitSwitch", if (limitOn) 1 else 0)
+                                    .put("limitSize", size)
+                                    .put("flow_limit_unit", unitValue)
+                                    .put("startDate", dayValue),
+                                rawTraffic
+                            )
                         }
                     }
                     val result = withContext(Dispatchers.IO) {
@@ -802,7 +788,7 @@ internal fun SimPinCard(client: ModemClient) {
 
     @Composable
     fun pinField(label: String, value: String, onChange: (String) -> Unit) {
-        var showPin by remember(label) { mutableStateOf(false) }
+        var showPin by remember { mutableStateOf(false) }
         OutlinedTextField(
             value = value,
             onValueChange = { onChange(Validators.normalizeDigits(it).filter { c -> c in '0'..'9' }.take(8)) },
@@ -816,7 +802,6 @@ internal fun SimPinCard(client: ModemClient) {
             trailingIcon = { PasswordEyeToggle(showPin) { showPin = !showPin } },
             modifier = Modifier.fillMaxWidth()
         )
-        Spacer(Modifier.height(6.dp))
     }
 
     SectionCard(tr("PIN سیم‌کارت")) {
@@ -855,7 +840,6 @@ internal fun SimPinCard(client: ModemClient) {
                 color = Color(0xFFFCA5A5), fontSize = 13.sp
             )
         }
-        Spacer(Modifier.height(8.dp))
         pinField(tr("PIN فعلی"), pin) { pin = it }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
@@ -870,24 +854,19 @@ internal fun SimPinCard(client: ModemClient) {
                 }
             }
         }
-        Spacer(Modifier.height(12.dp))
         Text(tr("تغییر PIN"), fontWeight = FontWeight.Bold, color = Color.White)
-        Spacer(Modifier.height(6.dp))
         pinField(tr("PIN جدید"), newPin) { newPin = it }
         pinField(tr("تکرار PIN جدید"), confirmPin) { confirmPin = it }
         Button(onClick = { requestConfirm("change") }, enabled = !busy && loadedOk && pinActionEnabled) {
             Text(tr("تغییر PIN"))
         }
         if (pukLocked) {
-            Spacer(Modifier.height(12.dp))
             Text(tr("باز کردن با PUK"), fontWeight = FontWeight.Bold, color = Color.White)
-            Spacer(Modifier.height(6.dp))
             pinField(tr("کد PUK (۸ رقم)"), puk) { puk = it }
             Button(onClick = { requestConfirm("puk") }, enabled = !busy && loadedOk && pukActionEnabled) {
                 Text(tr("باز کردن قفل با PUK و ثبت PIN جدید"))
             }
         }
-        Spacer(Modifier.height(6.dp))
         OutlinedButton(onClick = { scope.launch { load() } }, enabled = !busy) {
             Text(tr("خواندن دوباره"))
         }
@@ -957,7 +936,11 @@ internal fun SimSwitchCard(client: ModemClient) {
                         "1" to tr("سیم داخلی (eSIM)")
                     ),
                     defaultValue = "0"
-                )
+                ),
+                FField("current_card_cfg_mode", tr("حالت پیکربندی سیم (خواندنی)"), FType.READONLY),
+                FField("sim_auto_change_sw", tr("تعویض خودکار سیم (خواندنی)"), FType.READONLY),
+                FField("sim_support_cap", tr("قابلیت سیم (خواندنی)"), FType.READONLY),
+                FField("sim_change_status", tr("وضعیت تعویض سیم (خواندنی)"), FType.READONLY)
             ),
             note = tr("هشدار: تعویض سیم اتصال را قطع می‌کند و مودم ممکن است ری‌استارت شود. اگر سیم داخلی فعال نیست، اینترنت قطع می‌ماند.")
         ),
@@ -1021,12 +1004,10 @@ internal fun DisplaySolutionCard(client: ModemClient) {
             tr("حالت نمایش"), value,
             listOf("A" to "A", "B" to "B", "C" to "C", "D" to "D")
         ) { value = it }
-        Spacer(Modifier.height(6.dp))
         Text(
             tr("این تنظیم فقط تعیین می‌کند مودم در چه شرایطی نشان 5G نشان دهد؛ سرعت واقعی را عوض نمی‌کند. A سخت‌گیرانه‌ترین و D خوش‌بینانه‌ترین حالت است."),
             color = Muted, fontSize = 13.sp
         )
-        Spacer(Modifier.height(8.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(onClick = { confirm = true }, enabled = !busy && loadedOk) { Text(tr("ذخیره")) }
             OutlinedButton(onClick = { scope.launch { load() } }, enabled = !busy) {
@@ -1174,7 +1155,6 @@ internal fun NetworkExtrasCard(client: ModemClient) {
             tr("حالت پرواز اینترنت و پیامک را کامل قطع می‌کند. رومینگ ممکن است هزینه‌ی اضافه داشته باشد."),
             color = Muted, fontSize = 13.sp
         )
-        Spacer(Modifier.height(8.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
                 onClick = {
@@ -1196,13 +1176,11 @@ internal fun NetworkExtrasCard(client: ModemClient) {
                 Text(tr("خواندن دوباره"))
             }
         }
-        Spacer(Modifier.height(12.dp))
         Text(tr("جست‌وجوی دوباره‌ی شبکه"), fontWeight = FontWeight.Bold, color = Color.White)
         Text(
             tr("تاریخچه‌ی شبکه پاک و جست‌وجو از اول انجام می‌شود؛ اتصال چند دقیقه قطع می‌شود."),
             color = Muted, fontSize = 13.sp
         )
-        Spacer(Modifier.height(6.dp))
         OutlinedButton(onClick = { confirmAction = "rescan" }, enabled = !busy) {
             Text(tr("جست‌وجوی دوباره"))
         }
@@ -1445,7 +1423,6 @@ internal fun PlmnCard(client: ModemClient) {
                 }
             }
         }
-        Spacer(Modifier.height(8.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(onClick = { confirmAction = "scan" }, enabled = !busy && plmnLocked == false) {
                 Text(tr("اسکن اپراتورها"))
@@ -1606,6 +1583,7 @@ internal fun PhonebookTab(client: ModemClient) {
     // Add/edit payload awaiting the confirm-before-change dialog.
     var pendingSave by remember { mutableStateOf<JSONObject?>(null) }
     var pendingIsEdit by remember { mutableStateOf(false) }
+    var groupFilter by remember { mutableStateOf("all") }
 
     suspend fun load(keepStatus: Boolean = false) {
         busy = true
@@ -1767,10 +1745,24 @@ internal fun PhonebookTab(client: ModemClient) {
                 if (capacity.isNotEmpty()) "$total / $capacity" else total
             )
         }
-        if (contacts.isEmpty()) {
+        AppDropdown(
+            label = "گروه",
+            value = groupFilter,
+            options = listOf(
+                "all" to "همه", "common" to "عمومی", "family" to "خانواده",
+                "friend" to "دوستان", "colleague" to "همکاران"
+            ),
+            enabled = !busy,
+            onChange = { groupFilter = it }
+        )
+        val visibleContacts = contacts.filter {
+            groupFilter == "all" ||
+                it.str("group").ifEmpty { "common" } == groupFilter
+        }
+        if (visibleContacts.isEmpty()) {
             Text(tr("مخاطبی ثبت نشده است."), color = Muted)
         }
-        contacts.forEach { contact ->
+        visibleContacts.forEach { contact ->
             // Edit/delete need a valid numeric Id: a missing/blank/
             // comma-carrying Id could edit or delete the wrong (or
             // several) contacts, so those rows stay read-only.
@@ -1815,7 +1807,6 @@ internal fun PhonebookTab(client: ModemClient) {
                 }
             }
         }
-        Spacer(Modifier.height(8.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(
                 onClick = {
@@ -1946,7 +1937,7 @@ private fun PhonebookEditDialog(
             Text(if (contact == null) tr("افزودن مخاطب") else tr("ویرایش مخاطب"))
         },
         text = {
-            Column {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 StatusLine(error, true)
                 OutlinedTextField(
                     value = name,
@@ -1955,7 +1946,6 @@ private fun PhonebookEditDialog(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
-                Spacer(Modifier.height(6.dp))
                 OutlinedTextField(
                     value = mobile,
                     onValueChange = { mobile = it.take(25) },
@@ -1963,7 +1953,6 @@ private fun PhonebookEditDialog(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
-                Spacer(Modifier.height(6.dp))
                 OutlinedTextField(
                     value = home,
                     onValueChange = { home = it.take(25) },
@@ -1971,7 +1960,6 @@ private fun PhonebookEditDialog(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
-                Spacer(Modifier.height(6.dp))
                 OutlinedTextField(
                     value = office,
                     onValueChange = { office = it.take(25) },
@@ -1979,7 +1967,6 @@ private fun PhonebookEditDialog(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
-                Spacer(Modifier.height(6.dp))
                 OutlinedTextField(
                     value = email,
                     onValueChange = { email = it.take(99) },
@@ -1987,7 +1974,6 @@ private fun PhonebookEditDialog(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
-                Spacer(Modifier.height(6.dp))
                 ExtraChoiceRow(
                     tr("گروه"), group,
                     listOf(
@@ -2234,7 +2220,6 @@ internal fun NeighborCard(client: ModemClient) {
             fun showCells(title: String, raw: String, isWcdma: Boolean) {
                 val cells = raw.split(";").map { it.trim() }.filter { it.isNotEmpty() }
                 if (cells.isEmpty()) return
-                Spacer(Modifier.height(8.dp))
                 Text(tr(title), fontWeight = FontWeight.Bold, color = Color.White)
                 cells.forEach { cell ->
                     val parts = cell.split(",").map { it.trim() }
@@ -2260,7 +2245,6 @@ internal fun NeighborCard(client: ModemClient) {
                 Text(tr("دکل همسایه‌ای گزارش نشده است."), color = Muted)
             }
         }
-        Spacer(Modifier.height(8.dp))
         OutlinedButton(
             onClick = {
                 result = null
