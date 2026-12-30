@@ -11,6 +11,12 @@ Persian/English UI with the Vazirmatn font. Some actions are
 deliberately web-panel only (below), and some advanced sections
 are not tested on every firmware.
 
+## Screenshots
+
+| Login | Dashboard | APN | Band lock | Firewall |
+|---|---|---|---|---|
+| <img src="docs/screenshots/en-login.jpg" width="170"> | <img src="docs/screenshots/en-dashboard.jpg" width="170"> | <img src="docs/screenshots/en-apn.jpg" width="170"> | <img src="docs/screenshots/en-advanced.jpg" width="170"> | <img src="docs/screenshots/en-firewall.jpg" width="170"> |
+
 - Login works exactly like the panel itself: a one-time challenge
   plus a SHA-256 hash of the password; the raw password is never
   sent. Optional password storage on the phone uses the Android

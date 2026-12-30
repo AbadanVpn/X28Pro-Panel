@@ -9,6 +9,12 @@
 پنل وب انجام می‌شوند (پایین) و بعضی بخش‌های پیشرفته روی همه‌ی
 فریمورها تست نشده‌اند.
 
+## اسکرین‌شات‌ها
+
+| ورود | داشبورد | APN | قفل باند | فایروال |
+|---|---|---|---|---|
+| <img src="docs/screenshots/fa-login.jpg" width="170"> | <img src="docs/screenshots/fa-dashboard.jpg" width="170"> | <img src="docs/screenshots/fa-apn.jpg" width="170"> | <img src="docs/screenshots/fa-advanced.jpg" width="170"> | <img src="docs/screenshots/fa-firewall.jpg" width="170"> |
+
 - ورود با همان روش خود پنل: چالش موقت + هش SHA-256 رمز؛ رمز خام
   فرستاده نمی‌شود. ذخیره‌ی اختیاری رمز روی گوشی با Android Keystore.
 - گوشی باید روی وای‌فای همان مودم باشد و VPN خاموش باشد.
