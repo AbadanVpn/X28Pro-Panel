@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/banner.svg" alt="X28Pro Panel — اپ اندرویدی مودم ZLT X28 Pro" width="100%">
+  <img src="docs/banner-fa.svg" alt="X28Pro Panel — اپ اندرویدی مودم ZLT X28 Pro" width="100%">
 </p>
 
 <h1 align="center">X28Pro Panel</h1>

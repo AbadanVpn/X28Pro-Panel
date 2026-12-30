@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="640" viewBox="0 0 1280 640" role="img" aria-label="X28Pro Panel — اپ اندرویدی مودم ZLT X28 Pro">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#07142e"/>
+      <stop offset=".55" stop-color="#0a1f45"/>
+      <stop offset="1" stop-color="#150b33"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#38bdf8"/>
+      <stop offset=".55" stop-color="#818cf8"/>
+      <stop offset="1" stop-color="#fb923c"/>
+    </linearGradient>
+    <linearGradient id="glass" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity=".14"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity=".04"/>
+    </linearGradient>
+    <radialGradient id="glowB"><stop offset="0" stop-color="#2563eb" stop-opacity=".55"/><stop offset="1" stop-color="#2563eb" stop-opacity="0"/></radialGradient>
+    <radialGradient id="glowP"><stop offset="0" stop-color="#7c3aed" stop-opacity=".5"/><stop offset="1" stop-color="#7c3aed" stop-opacity="0"/></radialGradient>
+    <radialGradient id="glowO"><stop offset="0" stop-color="#f97316" stop-opacity=".35"/><stop offset="1" stop-color="#f97316" stop-opacity="0"/></radialGradient>
+  </defs>
+
+  <rect width="1280" height="640" fill="url(#bg)"/>
+  <circle cx="1100" cy="90" r="340" fill="url(#glowB)"/>
+  <circle cx="160" cy="560" r="380" fill="url(#glowP)"/>
+  <circle cx="520" cy="40" r="260" fill="url(#glowO)"/>
+  <g stroke="#ffffff" stroke-opacity=".05">
+    <path d="M0 160H1280M0 320H1280M0 480H1280M320 0V640M640 0V640M960 0V640"/>
+  </g>
+
+  <!-- right copy (RTL) -->
+  <g font-family="Vazirmatn, Tahoma, Arial, sans-serif" direction="rtl">
+    <rect x="928" y="74" width="280" height="38" rx="19" fill="url(#glass)" stroke="#38bdf8" stroke-opacity=".45"/>
+    <circle cx="1182" cy="93" r="5" fill="#34d399"/>
+    <text x="1164" y="100" text-anchor="start" font-size="16" fill="#bae6fd">اپ اندروید · فارسی / انگلیسی</text>
+
+    <text x="1208" y="196" text-anchor="start" font-size="84" font-weight="800" fill="#f8fafc">پنل <tspan fill="url(#accent)">X28Pro</tspan></text>
+    <text x="1206" y="246" text-anchor="start" font-size="30" fill="#cbd5e1">مودم ZLT X28 Pro تو، توی جیبت.</text>
+    <text x="1206" y="286" text-anchor="start" font-size="19" fill="#94a3b8">داشبورد · اینترنت و APN · QR وای‌فای · پیامک · فایروال · VPN</text>
+
+    <g font-size="17" fill="#e2e8f0">
+      <g><rect x="1012" y="322" width="196" height="46" rx="23" fill="url(#glass)" stroke="#ffffff" stroke-opacity=".18"/><text x="1186" y="352" text-anchor="start">سیگنال و باندها 📶</text></g>
+      <g><rect x="820" y="322" width="176" height="46" rx="23" fill="url(#glass)" stroke="#ffffff" stroke-opacity=".18"/><text x="974" y="352" text-anchor="start">QR وای‌فای 📷</text></g>
+      <g><rect x="608" y="322" width="196" height="46" rx="23" fill="url(#glass)" stroke="#ffffff" stroke-opacity=".18"/><text x="782" y="352" text-anchor="start">پیامک و USSD 💬</text></g>
+      <g><rect x="1012" y="384" width="196" height="46" rx="23" fill="url(#glass)" stroke="#ffffff" stroke-opacity=".18"/><text x="1186" y="414" text-anchor="start">فایروال 🛡️</text></g>
+      <g><rect x="820" y="384" width="176" height="46" rx="23" fill="url(#glass)" stroke="#ffffff" stroke-opacity=".18"/><text x="974" y="414" text-anchor="start">تونل‌های VPN 🔐</text></g>
+      <g><rect x="608" y="384" width="196" height="46" rx="23" fill="url(#glass)" stroke="#ffffff" stroke-opacity=".18"/><text x="782" y="414" text-anchor="start">کنترل والدین 👨‍👩‍👧</text></g>
+    </g>
+
+    <rect x="608" y="478" width="600" height="2" fill="url(#accent)" opacity=".7"/>
+    <text x="1208" y="524" text-anchor="start" font-size="18" fill="#94a3b8">فقط شبکه‌ی محلی · بدون حساب · بدون ردیابی · رمز خام فرستاده نمی‌شود</text>
+    <text x="1208" y="566" text-anchor="end" direction="ltr" font-size="17" fill="#64748b">github.com/AbadanVpn/X28Pro-Panel</text>
+  </g>
+
+  <!-- phone mock (left) -->
+  <g transform="rotate(-4 270 320)">
+    <rect x="132" y="58" width="276" height="524" rx="42" fill="#0b1226" stroke="url(#accent)" stroke-width="2.5"/>
+    <rect x="148" y="76" width="244" height="488" rx="30" fill="#0d1b3e"/>
+    <rect x="228" y="88" width="84" height="10" rx="5" fill="#1e293b"/>
+    <text x="368" y="140" text-anchor="start" font-family="Vazirmatn, Tahoma, Arial, sans-serif" direction="rtl" font-size="21" font-weight="700" fill="#f8fafc">مودم X28 Pro</text>
+    <text x="368" y="166" text-anchor="start" font-family="Vazirmatn, Tahoma, Arial, sans-serif" direction="rtl" font-size="13" fill="#94a3b8">مدیر ارشد · 192.168.70.1</text>
+
+    <circle cx="270" cy="262" r="62" fill="none" stroke="#1e3a5f" stroke-width="13"/>
+    <circle cx="270" cy="262" r="62" fill="none" stroke="url(#accent)" stroke-width="13" stroke-linecap="round" stroke-dasharray="312 390" transform="rotate(-90 270 262)"/>
+    <text x="270" y="258" text-anchor="middle" font-family="Arial, sans-serif" font-size="30" font-weight="800" fill="#f8fafc">5G</text>
+    <text x="270" y="284" text-anchor="middle" font-family="Arial, sans-serif" font-size="13" fill="#94a3b8">RSRP −89 dBm</text>
+
+    <g font-family="Vazirmatn, Tahoma, Arial, sans-serif" direction="rtl" font-size="14" fill="#e2e8f0">
+      <rect x="168" y="352" width="204" height="52" rx="16" fill="url(#glass)" stroke="#ffffff" stroke-opacity=".14"/>
+      <text x="352" y="384" text-anchor="start">4G+ / 5G NSA 📶</text>
+      <rect x="168" y="416" width="204" height="52" rx="16" fill="url(#glass)" stroke="#ffffff" stroke-opacity=".14"/>
+      <text x="352" y="448" text-anchor="start">وای‌فای · QR آماده 📷</text>
+      <rect x="168" y="480" width="204" height="52" rx="16" fill="url(#glass)" stroke="#ffffff" stroke-opacity=".14"/>
+      <text x="352" y="512" text-anchor="start">صندوق پیامک 💬</text>
+    </g>
+  </g>
+</svg>
